@@ -279,6 +279,7 @@ impl Template {
             held: self.values.iter().map(|_| Held::default()).collect(),
             rows: Vec::new(),
             size: 0,
+            end,
         };
         let mut state = &self.states["Start"];
         let mut ended = None;
@@ -328,7 +329,12 @@ struct Run<'t> {
     rows: Vec<Vec<Cell>>,
     /// The memory the rows take, about.
     size: usize,
+    /// When it has taken too long.
+    end: Instant,
 }
+
+/// After how many rules of a line the time is looked at again.
+const RULES_AT_ONCE: usize = 16;
 
 impl<'t> Run<'t> {
     /// Takes `line` through the rules of a state: the one that ended it.
@@ -338,7 +344,10 @@ impl<'t> Run<'t> {
         line: &str,
         number: usize,
     ) -> Result<Option<&'t Rule>, ReadError> {
-        for rule in rules {
+        for (tried, rule) in rules.iter().enumerate() {
+            if tried % RULES_AT_ONCE == RULES_AT_ONCE - 1 && Instant::now() > self.end {
+                return Err(ReadError::TooLong { line: number });
+            }
             let too_hard = || ReadError::TooHard {
                 line: number,
                 rule: rule.line,
@@ -349,6 +358,9 @@ impl<'t> Run<'t> {
             for (group, value) in &rule.fills {
                 if let Some(text) = found.get(*group) {
                     self.assign(*value, text).ok_or_else(too_hard)?;
+                    if self.size > MAX_TABLE {
+                        return Err(ReadError::TooLarge);
+                    }
                 }
             }
             match rule.record_op {
@@ -382,7 +394,7 @@ impl<'t> Run<'t> {
                 Choice::Filldown => self.held[index].kept = Some(cell.clone()),
                 Choice::Fillup if !text.is_empty() => {
                     for row in self.rows.iter_mut().rev() {
-                        if !row[index].is_empty() {
+                        if !row[index].is_empty() || self.size > MAX_TABLE {
                             break;
                         }
                         row[index] = cell.clone();

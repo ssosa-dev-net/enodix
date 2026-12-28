@@ -123,28 +123,25 @@ fn a_highlights_file_with_many_entries_opens_at_once() {
 
 #[test]
 fn a_platforms_file_with_very_many_entries_opens_at_once() {
-    let text = many(|n| format!("p{n}: {{prompt: x, other_names: a{n}}}\n")) + "P0: {prompt: x}\n";
-    let twice = "platform `P0` is defined twice";
-    let (_temp, workspace) = open_many("_platforms.yaml", text, twice);
-    assert!(workspace.platforms().len() >= MANY);
+    let text = many(|n| format!("p{n}: {{prompt: x, other_names: a{n}}}\n"));
+    let limit = "it has more than 200 platforms of its own: those from `p200` on are left out";
+    let (_temp, workspace) = open_many("_platforms.yaml", text, limit);
+    assert!((200..300).contains(&workspace.platforms().len()));
 }
 
 #[test]
 fn a_platform_with_very_many_other_names_opens_at_once() {
     let names = many(|n| format!("    - a{n}\n"));
-    let text = format!("mine:\n  prompt: x\n  other_names:\n{names}    - A0\n    - eos\n");
-    let taken = "platform `mine`: the other name `eos` finds platform `eos`";
-    let (_temp, workspace) = open_many("_platforms.yaml", text, taken);
-    let mut platforms = workspace.platforms().iter();
-    let mine = platforms.find(|listed| listed.definition.name == "mine");
-    assert_eq!(mine.unwrap().definition.other_names.len(), MANY + 1);
+    let text = format!("mine:\n  prompt: x\n  other_names:\n{names}");
+    let limit = "platform `mine`: `other_names` has more than 100 names";
+    open_many("_platforms.yaml", text, limit);
 }
 
 #[test]
-fn button_lists_find_a_platform_with_very_many_other_names_at_once() {
+fn very_many_button_lists_find_a_platform_by_every_name_at_once() {
     let temp = tempfile::tempdir().unwrap();
     write(temp.path(), HOST, "address: 10.0.0.1\nplatform: mine\n");
-    let names = many(|n| format!("    - a{n}\n"));
+    let names: String = (0..100).map(|n| format!("    - a{n}\n")).collect();
     let platform = format!("mine:\n  prompt: x\n  other_names:\n{names}");
     write(temp.path(), "_platforms.yaml", &platform);
     let lists = many(|n| format!("x{n}: other\n")) + "A7: by its other name\nMINE: by its name\n";

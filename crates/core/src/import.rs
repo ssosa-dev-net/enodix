@@ -165,6 +165,25 @@ pub struct ImportedHost {
     pub rename: bool,
 }
 
+impl ImportedHost {
+    /// About how much memory it takes, for a [`Budget`].
+    pub(crate) fn held(&self) -> usize {
+        let texts = [&self.name, &self.address, &self.folder];
+        let fields = self.fields.iter().map(|field| VALUE + field.value.len());
+        let tags = self.tags.iter().map(|tag| VALUE + tag.len());
+        let custom = self
+            .custom
+            .iter()
+            .map(|field| VALUE + field.key.len() + field.value.len());
+        let forwards = self.settings.forwards.iter();
+        HOST + texts.iter().map(|text| text.len()).sum::<usize>()
+            + fields.chain(tags).chain(custom).sum::<usize>()
+            + forwards
+                .map(|set| VALUE + set.name.len() + set.forward.len())
+                .sum::<usize>()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FieldValue {
@@ -183,6 +202,43 @@ pub(crate) fn read_reason(error: &std::io::Error) -> String {
         "there is no such file; check the path".into()
     } else {
         error.to_string()
+    }
+}
+
+/// About what a value takes in memory beside its text, and a host beside its
+/// values.
+pub(crate) const VALUE: usize = 64;
+const HOST: usize = 512;
+
+/// How much one import may hold of what its file says once for many hosts: a
+/// range of hosts, a group's data, a line for every `Host`. Far more than
+/// ten thousand hosts with a hundred values each take.
+const MOST_HELD: usize = 256 * 1024 * 1024;
+
+/// An import whose hosts and values take more memory than an import may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "its hosts and their values would take more than {} MB: import a smaller part of it",
+    MOST_HELD / (1024 * 1024)
+)]
+pub struct TooMuch;
+
+/// What is left of [`MOST_HELD`] for an import, whose copies are counted
+/// before they are made or as they are kept.
+#[derive(Debug, Clone)]
+pub(crate) struct Budget(usize);
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self(MOST_HELD)
+    }
+}
+
+impl Budget {
+    /// Counts `bytes` more, unless they are more than is left.
+    pub(crate) fn take(&mut self, bytes: usize) -> Result<(), TooMuch> {
+        self.0 = self.0.checked_sub(bytes).ok_or(TooMuch)?;
+        Ok(())
     }
 }
 
@@ -214,6 +270,18 @@ pub(crate) fn read_found(path: &Path, most: u64) -> Result<Vec<u8>, String> {
         std::io::ErrorKind::FileTooLarge => check_size(u64::MAX, most).unwrap_err(),
         _ => read_reason(&error),
     })
+}
+
+/// `text` with its lines joined and its tabs as blanks: in a snippet, a line
+/// break is an Enter and a tab completes a command.
+pub(crate) fn on_one_line(text: &str) -> String {
+    if !text.contains(['\r', '\n', '\t']) {
+        return text.to_string();
+    }
+    let text = text.replace('\t', " ");
+    let lines = text.split(['\r', '\n']).map(str::trim);
+    let lines: Vec<&str> = lines.filter(|line| !line.is_empty()).collect();
+    lines.join(" ")
 }
 
 /// Whether a field called `name` holds a password or another secret (a
@@ -788,13 +856,20 @@ pub(crate) fn plan_profiles<'a>(
     // Suggestions: the username, kept apart from every other suggestion and
     // from profiles of other usernames.
     let mut suggested: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The last number given to each username (ignoring case): counting from 1
+    // for each would take the square of those that differ only in case.
+    let mut numbers: HashMap<String, usize> = HashMap::new();
     for profile in &mut proposed {
         let mut name = profile.username.clone();
-        let mut number = 1;
+        let number = numbers.entry(names::folded(&name)).or_insert(1);
+        if *number > 1 {
+            *number += 1;
+            name = format!("{}-{number}", profile.username);
+        }
         while suggested.contains(&names::folded(&name))
             || taken_by_other(&name, &profile.username).is_some()
         {
-            number += 1;
+            *number += 1;
             name = format!("{}-{number}", profile.username);
         }
         suggested.insert(names::folded(&name));
@@ -903,11 +978,16 @@ const LOOP_NAMED: usize = 4;
 
 /// `reason`, cut to [`MAX_REASON`] characters.
 pub(crate) fn cap_reason(reason: &str) -> String {
-    if reason.chars().count() <= MAX_REASON {
-        return reason.to_string();
+    cut(reason, MAX_REASON)
+}
+
+/// `text`, cut to `most` characters.
+pub(crate) fn cut(text: &str, most: usize) -> String {
+    let mut ends = text.char_indices().map(|(at, _)| at);
+    match (ends.nth(most - 1), ends.next()) {
+        (Some(last), Some(_)) => format!("{}…", &text[..last]),
+        _ => text.to_string(),
     }
-    let cut: String = reason.chars().take(MAX_REASON - 1).collect();
-    format!("{cut}…")
 }
 
 /// Where the jump host of an entry is.

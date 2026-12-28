@@ -151,7 +151,13 @@ hidden files included, each with its size, time and permissions.
   you pick. Nothing moves first: the tab asks with the number of files and
   folders and their total size, what it will leave out and why (a link is
   never followed, and a name from the device that cannot be one local file
-  is skipped), and the device's free space where it says it. Each file then
+  is skipped), and the device's free space where it says it. A download also
+  names the hidden files and folders it brings (names with a leading dot),
+  since programs read their settings from some of them, and leaves out what a
+  program acts on by itself: a `.git` folder or file inside the one you
+  download, and shortcuts and folder settings of Windows (`.lnk`, `.url`,
+  `desktop.ini`). Download such a file by itself if you want it. Each file
+  then
   goes as any transfer does (same-name files are replaced, the checks of an
   upload on the device and of the free space apply). A download replaces only
   the files that are there as it starts: a name that another download is on its
@@ -190,7 +196,8 @@ hidden files included, each with its size, time and permissions.
   are never followed, copied or deleted; names that differ only in capital
   letters or in how an accent is written (a composed and a decomposed é), names
   that cannot be local files and a file on one side where
-  the other has a folder are left alone).
+  the other has a folder are left alone; so is, unless you mirror up, a `.git`
+  folder or file, a shortcut or a `desktop.ini` that the device has).
 
   **Clocks.** Which file is newer is read from the modification times, so
   both ways trusts the clock of the device as much as this computer's. The
@@ -460,7 +467,8 @@ direction, name, progress and speed.
   deleted afterwards, the transfer says it is kept under its other name.
 - The replacing file keeps the old file's permissions (a script stays
   executable, a private file stays private, its hidden copy too), but not
-  its owner: a login that is not root cannot give a file away.
+  its owner: a login that is not root cannot give a file away. The setuid,
+  setgid and sticky bits are not kept, as the new file is your login's.
 - A symbolic link at the name stays, and the file it leads to is replaced
   the same way; the hidden copy is then in that file's folder. A link whose
   file is gone gets it back where the link leads, if that folder is there. If
@@ -720,7 +728,11 @@ Where a file lands:
 
 - In `<folder>/<host name>/`, under the name it has on the device. The
   folder is made when the host is reached, and taken away again if the
-  host gave nothing.
+  host gave nothing. On Linux and macOS only you can open the folders and the
+  files a job makes; a file it replaces keeps its permissions.
+- A transfer of a job (a send too) of which less than 64 KB moves in 30
+  minutes is stopped, and that host fails: a device cannot keep a job from
+  ending.
 - A host name that is not a plain folder name is made one: a `/`, `\`,
   `:` or another character Windows refuses becomes `_`, a name left empty
   or made of dots becomes `host`, a trailing dot or space goes, and a name
@@ -868,7 +880,9 @@ palette (Ctrl+K) opens its panel:
 - **Let devices send files**: off by default, so it is read only. On, a
   device can send a file into the folder (or a folder in it that exists);
   a file already there is never replaced: the upload is saved as
-  `name (2).ext`, then `name (3).ext`, and the log says which. An upload is
+  `name (2).ext`, then `name (3).ext`, and the log says which. A name that
+  begins with a dot, or a shortcut Windows acts on by itself (`.lnk`, `.url`),
+  is refused. An upload is
   limited to 64 MB, and the uploads to one server to 1 GB and 200 files
   in all; one is refused if the disk lacks the room. While it comes in it
   is `<name>.enodix-partial`, renamed once whole; one that does not
@@ -1071,7 +1085,9 @@ What a device cannot do:
   held for 6 seconds or more without trying a password counts as a failure.
 - Make the server connect elsewhere, or take another's file: a data
   connection goes only to the device's own address, and only a port above
-  1023, and a passive port takes only a connection from that address. The
+  1023, and a passive port takes only a connection from that address.
+  Devices behind one address (address translation) cannot be told apart: one
+  of them that connects first can take the other's file. The
   log shows the first 8 such attempts of a connection, and the first
   connection to a passive port from another address in each 10 seconds.
 - Leave the folder: `/` is the folder, and `..` above it, a drive, a
@@ -1123,7 +1139,8 @@ Which device platforms and versions this was tried on is in the
   the same rule.
 - A downloaded file is a plain file where you put it, as readable as any
   other file there. An image or a config is as sensitive on your disk as
-  on the device.
+  on the device. On Windows it is marked as coming from the internet, as a
+  browser marks a download, so Windows warns before it runs a program.
 - A file job's kept run holds the file's name, size and hashes and each
   host's outcome, as plain files beside the other job results. It does not
   hold the file.
@@ -1194,6 +1211,10 @@ Which device platforms and versions this was tried on is in the
   says which of them a device answers over an exec channel, and a device
   that does not run its command shows Not verified with the device's words.
   NX-OS's was never tried on a device.
+- **Over SCP a new file is readable by all on the device** (mode 0644), or on
+  Linux by those only who may read the local file (0600 for a private one).
+  Windows files have no such mode. With **Send file times over SCP** a file
+  that is there may get that mode too.
 - **Permissions are SFTP only, and only the mode.** The app does not change
   an owner or group (SFTP v3 gives their numbers, rarely names, so the dialog
   shows what the device says), and runs no `chmod` on a device that offers

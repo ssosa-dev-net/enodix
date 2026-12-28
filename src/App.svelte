@@ -322,6 +322,7 @@
   } from "./lib/keymapDispatch";
   import {
     allHosts,
+    approveSnippetHere,
     expandSnippet,
     findHost,
     folderKind,
@@ -331,6 +332,7 @@
     type EffectiveSettings,
     restoreWorkspace,
     type Host,
+    type LocalSnippetQuestion,
     type PasteSafety,
     type Protocol,
     type Role,
@@ -502,6 +504,10 @@
     group: boolean;
     /** The workspace whose snippet it is, by its root (#518). */
     workspace: WorkspaceRoot;
+    /** Set: asked is not a value, but whether it may run on this computer;
+     * `answers` are what the user gave before. */
+    here?: LocalSnippetQuestion;
+    answers?: Record<string, string>;
   } | null>(null);
   /** Tabs waiting for the user's yes before joining the group (#36). */
   let joining = $state<{
@@ -2810,7 +2816,7 @@
   /** What the window holds about `tab`'s session that a move would lose. */
   function windowQuestionOf(tab: TabId): string | null {
     if (asking?.tab === tab)
-      return "Not while the snippet's variables are asked";
+      return "Not while a question about the snippet is open";
     if (groupPasteQuestion?.tab === tab || closing === tab)
       return "Not while a question about the session is open";
     return null;
@@ -3171,7 +3177,8 @@
     workspace: WorkspaceRoot = workspaceHere(),
   ) {
     const session = tab === null ? undefined : sessions[tab];
-    if (tab === null || !session || states[tab] !== "connected") {
+    const id = tab === null ? undefined : terminals[tab]?.sessionId();
+    if (tab === null || !session || id == null || states[tab] !== "connected") {
       inventory.editError = `Cannot send ${name}: no connected session.`;
       return;
     }
@@ -3185,12 +3192,18 @@
       // A host of another workspace gives no values: all are asked for.
       expansion = await expandSnippet(
         workspace,
+        id,
         name,
         liveHost(session),
         answers,
       );
     } catch (error) {
       inventory.editError = `Cannot send ${name}: ${error}`;
+      return;
+    }
+    if (expansion.kind === "askHere") {
+      const here = expansion.question;
+      asking = { tab, name, names: [], group: false, workspace, here, answers };
       return;
     }
     if (expansion.kind === "missing") {
@@ -3640,6 +3653,20 @@
                 asking = null;
                 requestKeys();
                 void sendSnippet(snippet, answers, tab, group, workspace);
+              }}
+              onrunhere={async () => {
+                if (!asking?.here) return;
+                const { here, name: snippet, workspace } = asking;
+                const answers = asking.answers;
+                asking = null;
+                requestKeys();
+                try {
+                  await approveSnippetHere(workspace, here);
+                } catch (error) {
+                  inventory.editError = `Cannot send ${snippet}: ${error}`;
+                  return;
+                }
+                await sendSnippet(snippet, answers, tab, false, workspace);
               }}
               oncancel={() => {
                 asking = null;

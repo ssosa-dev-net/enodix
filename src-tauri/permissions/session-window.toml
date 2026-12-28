@@ -133,6 +133,7 @@ commands.allow = [
     "shared_jumps_list",
     "smoke_run",
     "snippet_buttons",
+    "snippet_approve_here",
     "snippet_expand_group",
     "snippet_find",
     "steps_preview",

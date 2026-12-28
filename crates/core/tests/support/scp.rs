@@ -390,6 +390,8 @@ async fn receive(
     } else {
         target.to_path_buf()
     };
+    #[cfg(unix)]
+    let sets_mode = preserve || !file_path.exists();
     let mut file = if write_fails {
         None
     } else {
@@ -401,6 +403,12 @@ async fn receive(
             }
         }
     };
+    #[cfg(unix)]
+    if let (true, Some(file), Ok(mode)) = (sets_mode, &file, u32::from_str_radix(&mode[1..], 8)) {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .unwrap();
+    }
     link.send(&[0]).await;
     let mut left = size;
     while left > 0 {

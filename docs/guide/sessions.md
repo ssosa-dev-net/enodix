@@ -845,6 +845,8 @@ more follows the tab (`rebo`, a tab, `-f`). It does not see:
 - a line pasted with no line break: it runs nothing until you press
   Enter, and pressing Enter is typing;
 - a command split over two pastes, or over two lines;
+- what already stands at the prompt before the paste, typed by you or left
+  there by a script that sent it without Enter;
 - a line edited with keys that move the cursor (`^A`, an Escape and a
   letter) and then text typed in the middle;
 - text brought back by a key or by a shell's history: after a line `re`,
@@ -879,7 +881,9 @@ more follows the tab (`rebo`, a tab, `-f`). It does not see:
 ## Session logs
 
 Every session is saved as a plain text file on your computer, outside the
-workspace so it can never end up in a shared repository. A host's logs go
+workspace so it can never end up in a shared repository, unless **Logging**
+is off for its host: whoever writes the workspace can turn it off, and your
+organisation can [require it](policy.md#session-logs). A host's logs go
 under the log folder in
 `workspaces/<workspace folder>-<short id>/<folders>/<host>/`, one file per
 connection, named after its start time (`2026-11-23_09-15-02.log`) unless you
@@ -899,7 +903,9 @@ Both are in **Settings → Session logs**, and are per computer.
 
 - **Log folder.** A full path, such as `D:\logs` or `/srv/logs`. Empty: the
   app's own folder (`logs` in its local data folder). Logs are kept below it,
-  in a folder per workspace.
+  in a folder per workspace. It may be a link to another place, but no folder
+  below it may: behind one nothing is logged, moved or deleted, and the
+  session says **Not logging**.
 - A workspace can **suggest** a log folder with a `log_folder` line in its
   `_workspace.yaml` (a full path on this computer: a network share such as
   `\\server\logs` is refused, as merely looking at it would send your
@@ -1291,7 +1297,8 @@ The check reads the versions kept on this computer and names what is wrong as
   once it can: when you open a workspace, after a backup that keeps a version
   (at most once a minute), and before **Check the logs**. Until then they are
   missing, and the check says why. A note waits a year, as that of a job run
-  does.
+  does. One for a log folder on a network share is written only while that is
+  the log folder in use.
 - When a workspace's logs go to **another log folder**, versions kept from then on
   are in the record there, and so is what happens to the ones before. The record
   of the folder before gets a line that says so. Its check still finds a version
@@ -1554,6 +1561,8 @@ Some hosts can only be reached through a proxy: a corporate web proxy, or a
 SOCKS proxy in front of a lab. Set the host's (or a folder's) **Proxy**
 setting to `socks5://host:port` or `http://host:port` (an HTTP proxy's
 `CONNECT`; an IPv6 address goes in brackets, `socks5://[2001:db8::1]:1080`).
+The proxy's name holds letters, digits, `.`, `-` and `_` only; write a name in
+another alphabet in its `xn--` form.
 `off` connects directly, whatever a folder above says. The host's details
 and the session's header show `via proxy` and the proxy.
 
@@ -1635,7 +1644,9 @@ write `C:\Users\me\.ssh\id_ed25519`; on Windows write `NUL`, not
 is refused without being opened: install it on this computer. So is a path
 naming a Windows device (`COM1`, `LPT1`, `CON`, `PRN`, `AUX`, `NUL`, with
 or without an extension), which would open the device; a bare `NUL`
-argument is fine. A file an argument names (a script, a CA file, a key) is
+argument is fine. A link that leads to a share is refused too, and on Linux a
+path that means another file to each program, such as `/proc/self/...`,
+`/dev/fd/...` and `/dev/stdin`. A file an argument names (a script, a CA file, a key) is
 hashed into the approval, so when that file changes the app asks again,
 and jobs, config backups and script tunnels fail on that host until you
 approve the command again. Such a file may be up to 16 MiB. An argument that
@@ -2075,11 +2086,15 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   or `<>:"|?*`, invisible or blank-looking characters (such as one that
   turns text right to left, so that `exe.pdf` shows), a leading blank, a
   trailing dot or blank, or more than 236 bytes is skipped (YMODEM, the
-  TFTP server and the Files tab use the same rule), and the bar lists it; the
+  TFTP server and the Files tab use the same rule), and so is a shortcut or
+  settings file that Windows acts on by itself (`.lnk`, `.url`,
+  `desktop.ini`); the bar lists it, and the
   other files still
   come. A name that begins with a dot is saved with `_` before it:
   `.profile` becomes `_.profile`. A file never replaces one already there: `config.txt` becomes
-  `config (2).txt`. A device that asks to run a command on your computer
+  `config (2).txt`. On Linux only you can read a received file; on Windows it
+  is marked as coming from the internet, so that Windows warns before it
+  opens one. A device that asks to run a command on your computer
   (ZMODEM can) has the transfer cancelled.
 - **Resuming.** Sending, a device that already has the start of the file
   (`rz` with resume) is sent the rest only. Receiving, tick **Keep a file
@@ -2135,7 +2150,8 @@ the host and its address and port:
   about again on this computer. The answer is kept in the app's data
   folder (`agent_forwarding.json`), never in the workspace, and covers only
   that workspace open from that folder, that host, address and port: if
-  the host's address or port changes, another host asks, the same files
+  the host's address or port changes, or the jump hosts or the proxy on the
+  way to it, another host asks, the same files
   are opened as another workspace, or a copy of the workspace (the same
   id, a colleague's handed over, say) is open from another folder, you are
   asked again. Settings lists the answer and
@@ -2248,7 +2264,8 @@ Everything you allowed for good because a workspace asked is listed in
 X11 always forwarded, port
 forwards always opened, proxy commands, anti-idle texts, break sequences and
 CA files, and with them log folders, platform definitions, backups on login, retentions
-that delete old history, saved jobs that move files of this computer and folders
+that delete old history, saved jobs that move files of this computer, snippets
+that run in a shell on this computer and folders
 inside another git repository for config backups. Open a row to read exactly what it covers. Each
 says when you gave it, or "date not recorded" for one given before the app
 kept dates.

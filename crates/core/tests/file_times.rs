@@ -339,3 +339,24 @@ async fn an_scp_time_line_with_no_line_break_fails_that_fetch_only() {
     let (first, _, _) = fetch_after(&line).await;
     assert_failed(first, "longer than");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_private_file_sent_over_scp_stays_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let (_server, browsers, id, _events) = scp(remote.path()).await;
+    for (name, here, there) in [("key", 0o600, 0o600), ("a.cfg", 0o664, 0o644)] {
+        let path = local.path().join(name);
+        std::fs::write(&path, "text").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(here)).unwrap();
+        let (_, watch) = browsers.send(id, path, &format!("/{name}")).unwrap();
+        assert!(matches!(last(watch).await, TransferState::Done { .. }));
+        let mode = std::fs::metadata(remote.path().join(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, there, "{name}");
+    }
+}

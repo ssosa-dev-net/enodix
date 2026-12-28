@@ -578,3 +578,31 @@ fn a_session_too_many_folders_deep_fails_by_itself() {
     assert_eq!(outcome(&preview, "kept"), "create");
     assert_eq!(outcome(&preview, "lost"), "fail");
 }
+
+#[test]
+fn a_folder_with_a_very_long_name_is_not_kept_for_each_of_many_sessions() {
+    let text = format!(
+        "[Bookmarks]\nSubRep={}\n{}",
+        "x".repeat(1_000_000),
+        "a=\n".repeat(20_000)
+    );
+    let refused = MobaXterm::parse(&text).unwrap_err().to_string();
+    assert!(refused.contains("more than 256 MB"), "{refused}");
+}
+
+#[test]
+fn many_sessions_with_one_address_find_their_gateway_at_once() {
+    let started = std::time::Instant::now();
+    let lines: String = (0..100_000)
+        .map(|n| ssh_line(&format!("s{n}"), "h", "u", Some(("h", "nobody"))))
+        .collect();
+    let sessions = MobaXterm::parse(&format!("[Bookmarks]\n{lines}")).unwrap();
+    assert!(sessions
+        .sessions
+        .iter()
+        .all(|session| session.jump.is_none()));
+    let note = &sessions.sessions[0].left_out[0];
+    assert!(note.contains("not as nobody"), "{note}");
+    let took = started.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}

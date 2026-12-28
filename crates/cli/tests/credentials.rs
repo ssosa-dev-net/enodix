@@ -1023,6 +1023,7 @@ fn with_a_vault_and_no_app_it_asks_on_the_terminal() {
         .expect("r1's place kept");
     let (_, kept) = after.remove(places);
     assert!(String::from_utf8(kept).unwrap().contains("site/r1.yaml"));
+    after.retain(|(path, _)| !path.ends_with("login-places.json.lock"));
     assert_eq!(after, before);
 }
 

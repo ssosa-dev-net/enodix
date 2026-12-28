@@ -19,33 +19,26 @@
 //! expanded; Vault-encrypted values (`!vault`) are never decrypted and never
 //! kept: they are removed and reported like any secret.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_norway::{Mapping, Value};
 
 use super::nornir::{
-    mapping, scalar_text, yaml_value, Entry, NornirError, NornirFile, NornirInventory,
+    mapping, read_text, scalar_text, yaml_value, Entry, NornirError, NornirFile, NornirInventory,
 };
+use super::{Budget, TooMuch, VALUE};
 
 /// The most hosts one range makes, and the deepest `children` followed.
 const MAX_RANGE: usize = 4096;
 /// The most hosts an inventory may make (the session imports' limit).
 const MAX_HOSTS: usize = 200_000;
 const MAX_DEPTH: usize = 64;
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 impl NornirInventory {
     /// Reads the Ansible inventory file at `path` (YAML or INI).
     pub fn read_ansible(path: &Path) -> Result<Self, NornirError> {
-        let io = |reason: String| NornirError::Io {
-            file: NornirFile::Ansible,
-            reason,
-        };
-        let bytes = super::read_capped(path, MAX_BYTES).map_err(io)?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| io("stream did not contain valid UTF-8".into()))?;
-        Self::parse_ansible(&text)
+        Self::parse_ansible(&read_text(path, NornirFile::Ansible)?)
     }
 
     /// Reads the text of an Ansible inventory, YAML or INI.
@@ -73,6 +66,12 @@ impl NornirInventory {
             return Err(NornirError::TooManyHosts {
                 file: NornirFile::Ansible,
                 max: MAX_HOSTS,
+            });
+        }
+        if let Some(reason) = builder.too_much {
+            return Err(NornirError::TooMuch {
+                file: NornirFile::Ansible,
+                reason,
             });
         }
         Ok(builder.finish())
@@ -171,8 +170,16 @@ struct Builder {
     groups: Vec<GroupEntry>,
     group_index: HashMap<String, usize>,
     defaults: Mapping,
+    /// The groups each host is in, and the parents each group has, by their
+    /// places.
+    members: HashSet<(usize, usize)>,
+    parents: HashSet<(usize, usize)>,
     /// More hosts than [`MAX_HOSTS`] were named; the rest are not kept.
     too_many: bool,
+    /// What the copies that ranges make may still take, and that they took
+    /// more: the rest are not kept.
+    budget: Budget,
+    too_much: Option<TooMuch>,
 }
 
 impl Builder {
@@ -212,19 +219,32 @@ impl Builder {
     /// Puts a host in a group (`all` and `ungrouped` are no groups) with the
     /// variables it is given there; the first value of a variable stays.
     fn place(&mut self, host: &str, line: Option<usize>, group: &str, vars: &Mapping) {
-        for name in expand(host) {
+        let place = (!matches!(group, "all" | "ungrouped")).then(|| self.group(group));
+        let vars: Vec<(&Value, &Value, usize)> = vars
+            .iter()
+            .map(|(key, value)| (key, value, held(key) + held(value)))
+            .collect();
+        for (copy, name) in expand(host).into_iter().enumerate() {
             let Some(at) = self.host(&name, line) else {
                 return;
             };
-            for (key, value) in vars {
-                if !self.hosts[at].vars.contains_key(key) {
-                    self.hosts[at].vars.insert(key.clone(), value.clone());
+            let mut copied = name.len();
+            for (key, value, size) in &vars {
+                if !self.hosts[at].vars.contains_key(*key) {
+                    copied += size;
+                    self.hosts[at].vars.insert((*key).clone(), (*value).clone());
                 }
             }
-            if !matches!(group, "all" | "ungrouped")
-                && !self.hosts[at].groups.contains(&group.to_string())
-            {
+            if place.is_some_and(|place| self.members.insert((at, place))) {
+                copied += VALUE + group.len();
                 self.hosts[at].groups.push(group.to_string());
+            }
+            // The first is as long as the file has it.
+            if copy > 0 {
+                if let Err(all) = self.budget.take(copied) {
+                    self.too_much = Some(all);
+                    return;
+                }
             }
         }
     }
@@ -243,8 +263,11 @@ impl Builder {
 
     fn child(&mut self, parent: &str, child: &str) {
         let at = self.group(child);
-        if parent != "all" && !self.groups[at].parents.contains(&parent.to_string()) {
-            self.groups[at].parents.push(parent.to_string());
+        if parent != "all" {
+            let above = self.group(parent);
+            if self.parents.insert((at, above)) {
+                self.groups[at].parents.push(parent.to_string());
+            }
         }
     }
 
@@ -267,6 +290,9 @@ impl Builder {
         }
         if let Some(Value::Mapping(hosts)) = body.get("hosts") {
             for (name, vars) in hosts {
+                if self.too_much.is_some() {
+                    return;
+                }
                 let Some(name) = scalar_text(name) else {
                     continue;
                 };
@@ -296,6 +322,9 @@ impl Builder {
         }
         let mut section = Section::Hosts("ungrouped".into());
         for (index, line) in text.lines().enumerate() {
+            if self.too_much.is_some() {
+                return;
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
@@ -325,7 +354,7 @@ impl Builder {
                     let mut vars = Mapping::new();
                     for token in rest {
                         if let Some((key, value)) = token.split_once('=') {
-                            vars.insert(key.into(), Value::String(value.to_string()));
+                            vars.insert(key.into(), ini_value(value));
                         }
                     }
                     let group = group.clone();
@@ -334,10 +363,7 @@ impl Builder {
                 Section::Vars(group) => {
                     if let Some((key, value)) = without_comment(line).split_once('=') {
                         let mut vars = Mapping::new();
-                        vars.insert(
-                            key.trim().into(),
-                            Value::String(unquote(value.trim()).to_string()),
-                        );
+                        vars.insert(key.trim().into(), ini_value(unquote(value.trim())));
                         let group = group.clone();
                         self.vars(&group, &vars);
                     }
@@ -399,6 +425,42 @@ impl Builder {
             defaults: Some(convert(&self.defaults)),
         }
     }
+}
+
+/// About how much memory `value` takes, for a [`Budget`].
+fn held(value: &Value) -> usize {
+    VALUE
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Sequence(items) => items.iter().map(held).sum(),
+            Value::Mapping(mapping) => mapping.iter().map(|(k, v)| held(k) + held(v)).sum(),
+            Value::Tagged(tagged) => held(&tagged.value),
+            _ => 0,
+        }
+}
+
+/// The value of a variable of an INI inventory. Ansible reads one that is
+/// written as a dictionary (or a list of them) as one, so it is taken apart
+/// as in a YAML inventory; any other is its text, a template (`{{ x }}`) too.
+fn ini_value(text: &str) -> Value {
+    fn plain_keys(value: &Value) -> bool {
+        match value {
+            Value::Mapping(mapping) => mapping.iter().all(|(key, value)| {
+                // `{a:b}` is no dictionary: YAML reads one key, `a:b`.
+                scalar_text(key).is_some_and(|key| !key.contains(':')) && plain_keys(value)
+            }),
+            Value::Sequence(items) => items.iter().all(plain_keys),
+            _ => true,
+        }
+    }
+    if text.starts_with(['{', '[']) && text.contains('{') && !text.contains("{{") {
+        if let Ok(value @ (Value::Mapping(_) | Value::Sequence(_))) = yaml_value(text) {
+            if plain_keys(&value) {
+                return value;
+            }
+        }
+    }
+    Value::String(text.to_string())
 }
 
 /// Ansible variables in the keys of a Nornir entry: `ansible_host` is the

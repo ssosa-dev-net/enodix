@@ -338,16 +338,23 @@ fn name_text(mut name: &[u8]) -> String {
                 _ => continue,
             };
             if let Some((_, text, _)) = element(value) {
-                parts.push(format!("{label}={}", String::from_utf8_lossy(text)));
+                // Whoever made the certificate wrote it: it must not pass for
+                // the lines of the question around it.
+                let text = String::from_utf8_lossy(text);
+                let text = super::device_text(&text, super::MAX_DEVICE_NAME, false);
+                parts.push(format!("{label}={text}"));
             }
         }
     }
     if parts.is_empty() {
         "(no name that can be shown)".to_owned()
     } else {
-        parts.join(", ")
+        super::device_text(&parts.join(", "), MAX_SUBJECT, false)
     }
 }
+
+/// The most characters of a certificate's subject that are shown.
+const MAX_SUBJECT: usize = 300;
 
 /// The RSA keys `ring` takes signatures of, in bits. It rounds the length up
 /// to whole bytes, so a key of 2047 bits passes.
@@ -827,5 +834,30 @@ fn handshake_failure(error: &std::io::Error, passed: bool) -> String {
             format!("the TLS handshake failed: {tls}")
         }
         _ => "the TLS handshake failed".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_subject_is_shown_short_and_without_hidden_characters() {
+        let long = |tag: u8, inner: &[u8]| {
+            let length = u16::try_from(inner.len()).unwrap().to_be_bytes();
+            [&[tag, 0x82, length[0], length[1]][..], inner].concat()
+        };
+        let attribute = |last: u8, text: &str| {
+            let oid = [0x06, 3, 0x55, 0x04, last];
+            let value = long(0x0c, text.as_bytes());
+            long(0x31, &long(0x30, &[&oid[..], &value].concat()))
+        };
+        let hidden = "Lab\u{202E} CA\u{2800}\r\n";
+        let name = [attribute(3, hidden), attribute(10, "Example")].concat();
+        assert_eq!(name_text(&name), "CN=Lab CA , O=Example");
+        let endless: Vec<u8> = (0..50)
+            .flat_map(|_| attribute(11, &"x".repeat(900)))
+            .collect();
+        assert!(name_text(&endless).chars().count() <= MAX_SUBJECT + 1);
     }
 }

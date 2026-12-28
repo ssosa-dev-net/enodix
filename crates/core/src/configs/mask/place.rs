@@ -18,6 +18,9 @@ pub(super) const CONTAINER_ENV: &str = "container-env: ";
 /// global`.
 pub(super) const UMBRELLA: &str = "umbrella: ";
 
+/// What stands before the `key` of a TACACS+ or RADIUS server's block.
+const SERVER_KEY: &str = "radius-server ";
+
 /// What stands before a line whose own name is a secret: a community of
 /// SONiC's `SNMP_COMMUNITY` table or of NVUE's YAML.
 pub(super) const SECRET_NAME: &str = "secret-name: ";
@@ -57,6 +60,54 @@ impl Places {
         before
     }
 
+    /// [`Self::of`] a line typed at `prompt`. Nothing is indented there: a
+    /// line that enters a mode counts for those after it, until one leaves it.
+    pub(super) fn of_typed(&mut self, prompt: &str, line: &str) -> &'static str {
+        let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lower = words.to_ascii_lowercase();
+        // RouterOS shows its menu: `[admin@r1] /snmp/community> `.
+        if let Some((_, menu)) = prompt.trim_end().trim_end_matches('>').split_once("] /") {
+            self.menu = menu_of(&format!("/{menu}"));
+            self.parents.clear();
+        }
+        let enters = [
+            "config ",
+            "hsrp ",
+            "interface ",
+            "key chain ",
+            "parameter-map ",
+            "radius server ",
+            "snmp-server vrf ",
+            "tacacs server ",
+        ];
+        if enters.iter().any(|mode| lower.starts_with(mode)) {
+            // FortiOS's tables inside a community have an `end` of their own.
+            if !(lower.starts_with("config ") && self.in_fortios_community()) {
+                self.parents.clear();
+            }
+            self.menu.clear();
+            self.parents.push((self.parents.len(), lower));
+            return "";
+        }
+        if matches!(lower.as_str(), "end" | "exit" | "quit" | "abort" | "root") {
+            self.parents.pop();
+            return "";
+        }
+        if words.starts_with('/') {
+            self.parents.clear();
+            if !words.contains('=') {
+                self.menu = menu_of(&words);
+            }
+        }
+        self.before(usize::from(!self.parents.is_empty()), &words)
+    }
+
+    fn in_fortios_community(&self) -> bool {
+        self.parents
+            .first()
+            .is_some_and(|(_, line)| line == "config system snmp community")
+    }
+
     fn before(&self, indent: usize, words: &str) -> &'static str {
         let first = words.split_whitespace().next().unwrap_or("");
         let is = |word: &str| first.eq_ignore_ascii_case(word);
@@ -89,6 +140,13 @@ impl Places {
         } else if is("authentication") && parent.starts_with("hsrp ") {
             // IOS-XR and NX-OS.
             "standby "
+        } else if is("key")
+            && ["tacacs server ", "radius server "]
+                .iter()
+                .any(|server| parent.starts_with(server))
+        {
+            // IOS: a number alone is the key there, not a key chain's.
+            SERVER_KEY
         } else if is("set")
             && self
                 .parents

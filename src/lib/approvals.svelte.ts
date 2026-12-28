@@ -15,6 +15,7 @@ export type ApprovalKind =
   | "retention"
   | "fileJob"
   | "gitFolder"
+  | "localSnippet"
   | "agentForwarding"
   | "x11Forwarding"
   | "portForward";

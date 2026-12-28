@@ -736,6 +736,7 @@ describe("a login with a security key's file (#124)", () => {
 
 describe("the backup on login's question (#89)", () => {
   const question = {
+    id: 7,
     name: "edge-1",
     commands: ["enable", "terminal length 0", "show running-config"],
     enableSecretOf: "lab",
@@ -798,7 +799,7 @@ describe("the backup on login's question (#89)", () => {
     await settle();
     expect(
       shell.called("session_decide_login_backup").map((call) => call.args),
-    ).toEqual([{ id: ID, decision: "always" }]);
+    ).toEqual([{ id: ID, question: 7, decision: "always" }]);
 
     tab.events.backup({ kind: "started" });
     await settle();
@@ -862,7 +863,7 @@ describe("the backup on login's question (#89)", () => {
     await settle();
     expect(
       shell.called("session_decide_login_backup").map((call) => call.args),
-    ).toEqual([{ id: ID, decision: "notNow" }]);
+    ).toEqual([{ id: ID, question: 7, decision: "notNow" }]);
     tab.events.backup({ kind: "declined" });
     await settle();
     expect(bar()).toBe(null);
@@ -1997,6 +1998,36 @@ describe("the login's questions are answered by their id (#98)", () => {
     ]);
   });
 
+  test("what a reconnect notes shows control characters, and never acts on them", async () => {
+    shell.answer("session_reconnect", () => ({
+      consumer: 2,
+      note: "--- r1\u{1b}[2J is elsewhere now ---",
+    }));
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.closed();
+    await settle();
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await vi.waitFor(() => {
+      const { active } = (
+        document.querySelector(".terminal") as unknown as {
+          xterm: {
+            buffer: {
+              active: {
+                length: number;
+                getLine(i: number): { translateToString(t: boolean): string };
+              };
+            };
+          };
+        }
+      ).xterm.buffer;
+      const lines = Array.from({ length: active.length }, (_, i) =>
+        active.getLine(i)!.translateToString(true),
+      );
+      expect(lines.join("")).toContain("r1\\u{001B}[2J is elsewhere now");
+    });
+  });
+
   test("after a reconnect, the card sends the new connection's question id", async () => {
     let channels: SessionChannels | null = null;
     shell.answer("session_reconnect", (args) => {
@@ -2040,6 +2071,7 @@ describe("the forwarding questions are answered by their id (#350)", () => {
     name: "r1",
     host: "192.0.2.1",
     port: 22,
+    through: [],
     forward,
     spec,
     kind: "remote" as const,
@@ -2063,6 +2095,7 @@ describe("the forwarding questions are answered by their id (#350)", () => {
       name: "r1",
       host: "192.0.2.1",
       port: 22,
+      through: [],
     });
     await pastCardHold();
     button("alwaysForward")!.click();

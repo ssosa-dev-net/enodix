@@ -48,8 +48,11 @@ use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
 use super::{entries, plain, scalar_text};
-use crate::steps::{Answer, Capture, Condition, Step, Steps, Wait, DEFAULT_WAIT_TIMEOUT_SECS};
-use crate::template::{MissingVariables, Template, Variables};
+use crate::steps::{
+    Answer, Capture, Condition, FillError, ReadySteps, Step, Steps, StepsPlan, Wait,
+    DEFAULT_WAIT_TIMEOUT_SECS,
+};
+use crate::template::{MissingVariables, Template, Unfilled, Variables};
 
 /// The file at the workspace root holding the snippets.
 pub const SNIPPETS_FILE: &str = "_snippets.yaml";
@@ -131,7 +134,7 @@ impl Snippet {
     /// split at each line break (`\r\n`, `\n` or `\r`), a break at the very
     /// end ending the last line rather than starting an empty one. A value
     /// holding line breaks gives lines of its own.
-    pub fn expand(&self, values: &Variables) -> Result<Vec<String>, MissingVariables> {
+    pub fn expand(&self, values: &Variables) -> Result<Vec<String>, Unfilled> {
         let text = Template::parse(&self.text).fill(values)?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = text.strip_suffix('\n').unwrap_or(&text);
@@ -174,10 +177,74 @@ pub enum ExpandError {
     /// A pattern of its steps cannot be used.
     #[error("the snippet {name}: {problem}")]
     BadSteps { name: String, problem: String },
+    /// Its text with the values filled in is longer than any that is sent.
+    #[error("the snippet {name} is not sent: {problem}")]
+    TooLong { name: String, problem: String },
     /// Some variables have no value: the user is to be asked for them.
     #[error(transparent)]
     Missing(MissingVariables),
 }
+
+impl ExpandError {
+    /// Why the steps of the snippet `name` could not be made ready.
+    pub(super) fn of_steps(name: &str, error: FillError) -> Self {
+        match error {
+            FillError::Missing(missing) => Self::Missing(missing),
+            FillError::Invalid(problem) => Self::BadSteps {
+                name: name.to_string(),
+                problem,
+            },
+        }
+    }
+}
+
+/// See [`super::Workspace::ready_snippet_steps`].
+pub(crate) struct ReadySnippetSteps<'a> {
+    pub(super) workspace: &'a super::Workspace,
+    pub(super) name: &'a str,
+    pub(super) steps: ReadySteps<'a>,
+}
+
+impl ReadySnippetSteps<'_> {
+    /// As [`super::Workspace::plan_snippet_steps`].
+    pub(crate) fn plan(
+        &mut self,
+        host: Option<&super::HostId>,
+        answers: &Variables,
+    ) -> Result<StepsPlan, ExpandError> {
+        let values = self.workspace.snippet_values(host, answers)?;
+        let prompt = host
+            .and_then(|id| self.workspace.host_platform(id))
+            .map(|platform| platform.prompt.as_str());
+        self.steps
+            .fill(&values, prompt)
+            .map(|plan| plan.named(self.name))
+            .map_err(|error| ExpandError::of_steps(self.name, error))
+    }
+}
+
+/// The most memory a snippet filled for many hosts may take: room for ten
+/// thousand of them with a thousand lines each.
+const MOST_FOR_ALL: usize = 512 << 20;
+
+/// Refuses the snippet `name` when it takes `held` bytes filled for the hosts
+/// so far, and that is more than [`MOST_FOR_ALL`].
+pub(crate) fn refuse_too_much(name: &str, held: usize) -> Result<(), ExpandError> {
+    if held <= MOST_FOR_ALL {
+        return Ok(());
+    }
+    Err(ExpandError::TooLong {
+        name: name.to_string(),
+        problem: format!(
+            "filled for all of its hosts it takes more than {} MB; choose fewer hosts",
+            MOST_FOR_ALL >> 20
+        ),
+    })
+}
+
+/// The most patterns the steps of all snippets of a workspace may have: each
+/// is compiled as the workspace opens.
+const MAX_PATTERNS_IN_ALL: usize = 5000;
 
 /// The snippets of the snippets file (`document`), in file order, and a
 /// message for each one defined badly (it is left out).
@@ -185,13 +252,23 @@ pub(super) fn load(document: &Mapping) -> (Vec<Snippet>, Vec<String>) {
     let mut snippets: Vec<Snippet> = Vec::new();
     let mut seen = HashSet::new();
     let mut errors = Vec::new();
+    let mut patterns = 0;
     for (key, definition) in document {
         let Some(name) = scalar_text(key) else {
             errors.push("snippet names must be text".into());
             continue;
         };
         let name = name.trim();
-        match parse(name, definition).and_then(|snippet| clean(&snippet)) {
+        let parsed = parse(name, definition).and_then(|snippet| {
+            patterns += snippet.steps.as_ref().map_or(0, Steps::pattern_count);
+            if patterns > MAX_PATTERNS_IN_ALL {
+                return Err(format!(
+                    "the steps of the file's snippets have more than {MAX_PATTERNS_IN_ALL} patterns with this one"
+                ));
+            }
+            clean(&snippet)
+        });
+        match parsed {
             Ok(snippet) if !seen.insert(crate::names::trimmed_key(&snippet.name)) => {
                 errors.push(format!("snippet `{name}` is defined twice"));
             }

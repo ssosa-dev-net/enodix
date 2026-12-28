@@ -716,8 +716,9 @@ impl Place {
         let ended = async {
             loop {
                 match next(&mut events).await {
-                    SessionEvent::Backup(LoginBackupOutcome::Asking { .. }) => {
-                        gate.decide(id, LoginBackupDecision::Always).unwrap();
+                    SessionEvent::Backup(LoginBackupOutcome::Asking { question }) => {
+                        gate.decide_question(id, question.id, LoginBackupDecision::Always)
+                            .unwrap();
                     }
                     SessionEvent::Backup(
                         LoginBackupOutcome::Started | LoginBackupOutcome::NotKept { .. },
@@ -805,8 +806,9 @@ async fn a_backup_on_login_that_could_not_begin_is_recorded_as_failed() {
     let ended = async {
         loop {
             match next(&mut events).await {
-                SessionEvent::Backup(LoginBackupOutcome::Asking { .. }) => {
-                    gate.decide(id, LoginBackupDecision::Always).unwrap();
+                SessionEvent::Backup(LoginBackupOutcome::Asking { question }) => {
+                    gate.decide_question(id, question.id, LoginBackupDecision::Always)
+                        .unwrap();
                 }
                 SessionEvent::Backup(LoginBackupOutcome::Failed { reason }) => return reason,
                 _ => {}

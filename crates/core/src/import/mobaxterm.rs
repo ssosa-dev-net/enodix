@@ -31,8 +31,10 @@
 
 use std::path::Path;
 
-use super::sessions::{capped, decode_text, description, source_of, Session};
-use super::{cap_reason, read_capped, read_reason};
+use super::sessions::{
+    capped, decode_text, description, place_held, source_of, Endpoints, Session,
+};
+use super::{cap_reason, read_capped, read_reason, Budget, TooMuch};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
 use crate::workspace::Settings;
@@ -53,6 +55,8 @@ pub enum MobaXtermError {
     NoBookmarks,
     #[error("the file holds more than {MAX_SESSIONS} sessions: import a smaller export")]
     TooMany,
+    #[error("the file cannot be imported: {0}")]
+    TooMuch(#[from] TooMuch),
 }
 
 /// The sessions of a MobaXterm export or `MobaXterm.ini`.
@@ -82,6 +86,7 @@ impl MobaXterm {
         let mut in_bookmarks = false;
         let mut saw_bookmarks = false;
         let mut has_passwords = false;
+        let mut budget = Budget::default();
         for (index, line) in text.lines().enumerate() {
             let line = line.trim_start_matches('\u{FEFF}').trim_end_matches('\r');
             let trimmed = line.trim();
@@ -122,6 +127,7 @@ impl MobaXterm {
                     if sessions.len() >= MAX_SESSIONS {
                         return Err(MobaXtermError::TooMany);
                     }
+                    budget.take(place_held(&folders, name))?;
                     let (session, gateway) = map_session(name, value, &folders, index + 1);
                     sessions.push(session);
                     gateways.push(gateway);
@@ -404,46 +410,24 @@ fn type_name(kind: i32) -> String {
 /// the file has that host and port (and that username, when the gateway names
 /// one); else says why not.
 fn link_gateways(sessions: &mut [Session], gateways: &[Option<Gateway>]) {
-    use std::collections::HashMap;
-    // The SSH sessions of each host and port: their key and username.
-    type Candidate = (String, Option<String>);
-    let mut by_endpoint: HashMap<(String, u16), Vec<Candidate>> = HashMap::new();
-    for session in sessions.iter() {
-        if session.unsupported.is_none()
-            && session.settings.protocol == Some(crate::workspace::Protocol::Ssh)
-        {
-            by_endpoint
-                .entry((
-                    session.address.to_lowercase(),
-                    session.settings.port.unwrap_or(22),
-                ))
-                .or_default()
-                .push((session.key.clone(), session.username.clone()));
-        }
-    }
+    let found = Endpoints::of(sessions);
     for (session, gateway) in sessions.iter_mut().zip(gateways) {
         let Some(gateway) = gateway else { continue };
         let at = format!("{}:{}", gateway.host, gateway.port);
-        let all = by_endpoint
-            .get(&(gateway.host.to_lowercase(), gateway.port))
-            .map_or(&[][..], Vec::as_slice);
-        let matching: Vec<&String> = all
-            .iter()
-            .filter(|(_, user)| gateway.user.is_none() || *user == gateway.user)
-            .map(|(key, _)| key)
-            .collect();
-        let note = match matching.as_slice() {
-            [key] if **key == session.key => {
+        let known = found.at(&gateway.host, gateway.port, None).0 > 0;
+        let user = gateway.user.as_deref().map(Some);
+        let note = match found.at(&gateway.host, gateway.port, user) {
+            (1, key) if key == session.key => {
                 format!("the SSH gateway {at} is this session itself: set its Jump host by hand")
             }
-            [key] => {
-                session.jump = Some((*key).clone());
+            (1, key) => {
+                session.jump = Some(key.to_string());
                 continue;
             }
-            [] if all.is_empty() => format!(
+            (0, _) if !known => format!(
  "the SSH gateway {at} is not a session of the file: add it as a host and set this host's Jump host"
  ),
-            [] => format!(
+            (0, _) => format!(
  "the SSH gateway {at} is a session of the file, but not as {}: set this host's Jump host by hand",
  gateway.user.as_deref().unwrap_or("the same user")
  ),

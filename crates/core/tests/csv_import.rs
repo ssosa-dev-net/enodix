@@ -2191,3 +2191,94 @@ fn a_host_whose_file_cannot_be_written_fails_its_row_and_leaves_nothing() {
         ]
     );
 }
+
+#[test]
+fn a_file_of_very_many_values_is_refused() {
+    let commas = ",".repeat(12_000_000);
+    let refused = CsvTable::parse(commas.as_bytes()).unwrap_err().to_string();
+    assert!(refused.contains("too many values"), "{refused}");
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("large.csv");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(65 * 1024 * 1024).unwrap();
+    let refused = CsvTable::read(&path).unwrap_err().to_string();
+    assert!(refused.contains("larger than 64 MiB"), "{refused}");
+}
+
+#[test]
+fn usernames_that_differ_only_in_case_get_names_of_their_own_at_once() {
+    let started = std::time::Instant::now();
+    let word = "administratorofall";
+    let rows: String = (0..50_000)
+        .map(|n| {
+            let user: String = word
+                .char_indices()
+                .map(|(at, c)| match n >> at & 1 {
+                    1 => c.to_ascii_uppercase(),
+                    _ => c,
+                })
+                .collect();
+            format!("10.0.0.1,h{n},{user}\n")
+        })
+        .collect();
+    let table = CsvTable::parse(format!("address,name,username\n{rows}").as_bytes()).unwrap();
+    let mapping = suggest_mapping(&table.headers);
+    let (_temp, _root, workspace) = workspace();
+    let preview = CsvImport::new(table, mapping, "")
+        .preview(&workspace)
+        .unwrap();
+    let proposed = &preview.proposed_profiles;
+    assert_eq!(proposed.len(), 50_000);
+    assert_eq!(proposed[0].suggested_name, word);
+    assert!(proposed[49_999].suggested_name.ends_with("-50000"));
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+}
+
+/// A cell of several lines gives a value of one: a snippet would press Enter
+/// at each.
+#[test]
+fn a_value_of_several_lines_is_put_on_one() {
+    let (_temp, root, mut workspace) = workspace();
+    let import = import(
+        "name,address,notes\nr1,10.0.0.1,\"first\r\nsecond\n\nthird\rlast\"\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            custom("notes"),
+        ],
+        "",
+    );
+    import.run(&mut workspace, &[]).unwrap();
+    assert!(read(&root, "r1.yaml").contains("notes: first second third last"));
+}
+
+#[test]
+fn names_of_everyday_writing_come_back_and_folders_that_are_there_are_used() {
+    let (_temp, root, _) = workspace();
+    let odd = "Lab\u{200B}";
+    std::fs::create_dir(root.join(odd)).unwrap();
+    let workspace = Workspace::open(&root).unwrap();
+    let cloud = "\u{2601}\u{FE0F} Cloud";
+    let persian = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}";
+    let csv = format!(
+        "name,address,folder\n{persian},10.0.0.1,{cloud}\nr2,10.0.0.2,{odd}\n\
+         r3,10.0.0.3,New\u{200B}\ncore1\u{200B},10.0.0.4,\n"
+    );
+    let table = CsvTable::parse(csv.as_bytes()).unwrap();
+    let mapping = suggest_mapping(&table.headers);
+    let preview = CsvImport::new(table, mapping, "")
+        .preview(&workspace)
+        .unwrap();
+    let folder = |at: usize| {
+        preview.rows[at]
+            .host
+            .as_ref()
+            .map(|host| host.folder.as_str())
+    };
+    assert_eq!(folder(0), Some(cloud));
+    assert_eq!(folder(1), Some(odd));
+    assert_eq!(folder(2), None);
+    assert_eq!(folder(3), None);
+    assert_eq!(preview.new_folders, [cloud]);
+}

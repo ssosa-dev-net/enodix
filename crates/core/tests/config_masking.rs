@@ -508,8 +508,89 @@ fn sr_linux_secrets() {
     );
 }
 
+/// EOS `show running-config | json`: the commands are names.
+#[test]
+fn commands_that_are_names_in_json_are_masked() {
+    for (line, expected) in [
+        (
+            r#"        "shared-key 7 08224F4A": null,"#,
+            r#"        "shared-key 7 <masked>": null,"#,
+        ),
+        (
+            r#""key 1234abcd 7 0822455D0A16": null"#,
+            r#""key 1234abcd 7 <masked>": null"#,
+        ),
+        (r#""passphrase 7 08224F4A","#, r#""passphrase 7 <masked>","#),
+        (
+            r#""username admin secret sha512 $6$ab$cd/e": null,"#,
+            r#""username admin secret sha512 <masked>": null,"#,
+        ),
+        (
+            r#""cmds": {"ip security": {"cmds": {"shared-key 7 08224F4A": null, "key x1": null}}}"#,
+            r#""cmds": {"ip security": {"cmds": {"shared-key 7 <masked>": null, "key <masked>": null}}}"#,
+        ),
+        (
+            r#""description the key of r1": null"#,
+            r#""description the key of r1": null"#,
+        ),
+        (r#""interface Ethernet1": {"#, r#""interface Ethernet1": {"#),
+    ] {
+        masks(line, expected);
+    }
+}
+
+#[test]
+fn communities_of_events_and_proxies_are_masked() {
+    masks(
+        "rmon event 1 log trap N3tMon description \"High errors\" owner config",
+        "rmon event 1 log trap <masked> description \"High errors\" owner config",
+    );
+    masks(
+        "rmon event 2 trap N3tMon owner config",
+        "rmon event 2 trap <masked> owner config",
+    );
+    masks(
+        "set snmp proxy p1 version-v2c snmp-community N3tMon",
+        "set snmp proxy p1 version-v2c snmp-community <masked>",
+    );
+    masks("  snmp-community N3tMon;", "  snmp-community <masked>;");
+}
+
+#[test]
+fn a_secret_with_marks_of_the_syntax_in_it_is_masked_whole() {
+    masks(
+        "add snmp usm user b security-level authPriv auth-pass-phrase ab;Winter privacy-pass-phrase c{Winter",
+        "add snmp usm user b security-level authPriv auth-pass-phrase <masked> privacy-pass-phrase <masked>",
+    );
+    masks(
+        "nv set system snmp-server username u auth-sha ab;Winter encrypt-aes c{Winter",
+        "nv set system snmp-server username u auth-sha <masked> encrypt-aes <masked>",
+    );
+    masks(
+        "set snmp trap-group ab;Winter targets 10.0.0.1",
+        "set snmp trap-group <masked> targets 10.0.0.1",
+    );
+}
+
+/// A number alone is the key in a server's block, and an id in a key chain.
+#[test]
+fn a_key_of_digits_in_a_server_block_is_masked() {
+    masks(
+        "tacacs server T\n address ipv4 10.0.0.1\n key 12345678\n!\nkey chain K\n key 12345678",
+        "tacacs server T\n address ipv4 10.0.0.1\n key <masked>\n!\nkey chain K\n key 12345678",
+    );
+    masks(
+        "radius server R\n key 7 0822455D0A16",
+        "radius server R\n key 7 <masked>",
+    );
+}
+
 #[test]
 fn a_login_in_a_url_is_masked() {
+    masks(
+        "event manager environment _url redis://:S3cret@10.0.0.5/0",
+        "event manager environment _url redis://:<masked>@10.0.0.5/0",
+    );
     masks(
         " path ftp://backup:Hunter2@10.0.0.9/configs/",
         " path ftp://backup:<masked>@10.0.0.9/configs/",

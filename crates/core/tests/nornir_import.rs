@@ -2198,3 +2198,194 @@ fn a_name_of_very_many_ranges_is_one_name() {
     let (_temp, _root, workspace) = workspace();
     assert_eq!(import.preview(&workspace).unwrap().hosts.len(), 1);
 }
+
+fn ansible_preview(text: &str) -> Result<String, String> {
+    let inventory = NornirInventory::parse_ansible(text).map_err(|error| error.to_string())?;
+    let (_temp, _root, workspace) = workspace();
+    let import = NornirImport {
+        inventory,
+        target: String::new(),
+        group_folders: None,
+    };
+    let preview = import.preview(&workspace);
+    preview
+        .map(|preview| format!("{} hosts", preview.hosts.len()))
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn what_an_inventory_gives_to_many_hosts_has_a_limit() {
+    let long = "x".repeat(1_000_000);
+    let groups: String = (0..300)
+        .map(|n| format!("[g{n}{}]\nh[1:4096]\n", "x".repeat(5_000)))
+        .collect();
+    for text in [
+        // A value of a range, a group of a range, and a value of all.
+        format!("h[1:4096] note={long}\n"),
+        groups,
+        format!("h[1:4096]\n[all:vars]\nnote={long}\n"),
+        format!("all:\n  hosts:\n    h[1:4096]:\n      note: {long}\n"),
+    ] {
+        let refused = ansible_preview(&text).unwrap_err();
+        assert!(refused.contains("more than 256 MB"), "{refused}");
+    }
+    // As a large network has it.
+    let vars: String = (0..50).map(|n| format!("key{n}=value{n}\n")).collect();
+    let text = format!("[core]\nr[1:4000]\n[edge]\ne[1:4000]\nc[1:2000]\n[all:vars]\n{vars}");
+    assert_eq!(ansible_preview(&text).unwrap(), "10000 hosts");
+}
+
+#[test]
+fn groups_that_very_many_hosts_inherit_have_a_limit() {
+    let long = "x".repeat(400);
+    let parents: Vec<String> = (0..5_000).map(|n| format!("g{n}{long}")).collect();
+    let groups = format!("top: {{groups: [{}]}}\n", parents.join(", "));
+    let hosts: String = (0..5_000)
+        .map(|n| format!("r{n}: {{hostname: 10.0.0.1, groups: [top]}}\n"))
+        .collect();
+    let (_temp, _root, workspace) = workspace();
+    let started = Instant::now();
+    let error = import(&hosts, Some(&groups), None, "")
+        .preview(&workspace)
+        .unwrap_err();
+    assert!(matches!(error, NornirImportError::TooMuch(_)), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+#[test]
+fn text_of_several_lines_is_kept_on_one_and_what_hides_is_listed() {
+    let hosts = "r1:\n  hostname: 10.0.0.1\n  platform: \"ios\\nreload\"\n  \
+                 groups: [core, \"a\\u202eb\"]\n  data:\n    uplink: \"Gi0/1\\tup\"\n    \
+                 \"a\\nb\": x\n    note: |\n      first\n\n        second\n    \
+                 mood: \"\\u2601\\uFE0F fine\"\n    bell: \"a\\ab\"\n    \
+                 list: [a, \"b\\rc\", \"d\\u200b\"]\n";
+    let (_temp, _root, workspace) = workspace();
+    let preview = import(hosts, None, None, "").preview(&workspace).unwrap();
+    let host = preview.hosts[0].host.as_ref().unwrap();
+    assert_eq!(host.tags, ["core"]);
+    assert_eq!(host.fields[0].value, "ios reload");
+    assert_eq!(
+        host.custom,
+        [
+            CustomField::new("uplink", "Gi0/1 up"),
+            CustomField::new("note", "first second"),
+            CustomField::new("mood", "\u{2601}\u{FE0F} fine"),
+            CustomField::new("list", "a, b c"),
+        ]
+    );
+    let reason = "it holds control or invisible characters; not imported";
+    let mut left_out = names(&preview.skipped);
+    left_out.sort();
+    assert_eq!(
+        left_out,
+        [
+            "host r1: data.a\\u{a}b",
+            "host r1: data.bell",
+            "host r1: data.list.2",
+            "host r1: groups.1",
+        ]
+    );
+    let listed = |entry: &ReportEntry| entry.reason.as_deref() == Some(reason);
+    assert!(preview.skipped.iter().all(listed));
+
+    let ini = "r1 note='one\ttwo'\n";
+    let import = NornirImport {
+        inventory: NornirInventory::parse_ansible(ini).unwrap(),
+        target: String::new(),
+        group_folders: None,
+    };
+    let preview = import.preview(&workspace).unwrap();
+    let host = preview.hosts[0].host.as_ref().unwrap();
+    assert_eq!(host.custom, [CustomField::new("note", "one two")]);
+}
+
+#[test]
+fn a_group_with_an_emoji_makes_its_folder_and_one_that_hides_does_not() {
+    let (_temp, _root, workspace) = workspace();
+    let odd = "Lab\u{200B}";
+    let hosts = format!("r1: {{hostname: 10.0.0.1, groups: [\"{odd}\"]}}\n");
+    let mut job = import(&hosts, None, None, "");
+    job.group_folders = Some(GroupFolder::First);
+    // Its name would hide as a tag, so the group is left out and listed.
+    let preview = job.preview(&workspace).unwrap();
+    assert_eq!(preview.skipped.len(), 1);
+    assert!(preview.new_folders.is_empty());
+    let cloud = "\u{2601}\u{FE0F} Cloud";
+    let hosts = format!("r1: {{hostname: 10.0.0.1, groups: [\"{cloud}\"]}}\n");
+    let mut job = import(&hosts, None, None, "");
+    job.group_folders = Some(GroupFolder::First);
+    let preview = job.preview(&workspace).unwrap();
+    assert_eq!(preview.new_folders, [cloud]);
+}
+
+#[test]
+fn a_dictionary_in_an_ini_inventory_keeps_no_secret() {
+    let text = "r1 plain={a:b}\nr2 snmp='{\"community\": \"hunter2\", \"location\": \"lab\"}'\n\
+                r3 snmp={\"community\":\"hunter2\"}\n[all:vars]\n\
+                users=[{'name': 'ops', 'password': 'hunter2'}]\npeer=[2001:db8::1]\nt={{ x }}\n";
+    let inventory = NornirInventory::parse_ansible(text).unwrap();
+    let (_temp, _root, workspace) = workspace();
+    let import = NornirImport {
+        inventory,
+        target: String::new(),
+        group_folders: None,
+    };
+    let preview = import.preview(&workspace).unwrap();
+    assert!(!format!("{preview:?}").contains("hunter2"), "{preview:?}");
+    let custom = |at: usize| {
+        let host = preview.hosts[at].host.as_ref().unwrap();
+        let fields = host.custom.iter();
+        fields
+            .map(|field| (field.key.as_str(), field.value.as_str()))
+            .collect::<Vec<_>>()
+    };
+    let all = [
+        ("users", r#"[{"name":"ops"}]"#),
+        ("peer", "[2001:db8::1]"),
+        ("t", "{{ x }}"),
+    ];
+    assert_eq!(custom(0), [&[("plain", "{a:b}")][..], &all].concat());
+    assert_eq!(custom(1), [&[("snmp.location", "lab")][..], &all].concat());
+    assert_eq!(custom(2), all);
+    let mut left_out = names(&preview.skipped);
+    left_out.sort();
+    assert_eq!(
+        left_out,
+        [
+            "defaults: data.users.0.password",
+            "host r2: data.snmp.community",
+            "host r3: data.snmp"
+        ]
+    );
+}
+
+#[test]
+fn the_preview_gives_the_port_and_platform_of_a_new_folder() {
+    let hosts = "r1: {hostname: 10.0.0.1, groups: [lab]}\n";
+    let groups = "lab: {port: 2222, platform: ios}\n";
+    let mut job = import(hosts, Some(groups), None, "");
+    job.group_folders = Some(GroupFolder::First);
+    let (_temp, _root, workspace) = workspace();
+    let shown = serde_json::to_value(job.preview(&workspace).unwrap()).unwrap();
+    let folder = &shown["folderSettings"][0];
+    assert_eq!(folder[0], "lab");
+    assert_eq!(folder[1]["port"], 2222);
+    assert_eq!(folder[1]["platform"], "ios");
+}
+
+#[test]
+fn a_name_or_address_with_an_invisible_character_fails_its_host() {
+    let hosts = "\"core1\\u200b\": {hostname: 10.0.0.1}\nr2: {hostname: \"10.0.0.2\\u202e\"}\n";
+    let (_temp, _root, workspace) = workspace();
+    let preview = import(hosts, None, None, "").preview(&workspace).unwrap();
+    for (host, shown) in preview
+        .hosts
+        .iter()
+        .zip(["core1\\u{200b}", "10.0.0.2\\u{202e}"])
+    {
+        let PreviewOutcome::Fail { reason } = &host.outcome else {
+            panic!("{} should fail", host.name);
+        };
+        assert!(reason.contains(shown), "{reason}");
+    }
+}

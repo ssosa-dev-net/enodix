@@ -20,6 +20,11 @@ you keep **Ask before pasting more than one line** on in Settings, and
 always asks on a production host, even for one line. See [paste safety](sessions.md#paste-safety).
 A host's **Paste line delay (ms)** spaces the lines out.
 
+The first time a snippet goes to a shell on this computer (a local shell tab),
+the app shows its text and asks, as it runs there as you: **Run here** counts
+until the snippet changes, and is listed in
+[Settings → Approvals on this computer](sessions.md#taking-an-approval-back).
+
 You can also press Ctrl+K and start with `>`: `>interface errors` lists the
 snippets that match, and Enter sends the highlighted one.
 
@@ -48,7 +53,10 @@ The host fills these from its own fields:
 
 A field the host leaves empty counts as unknown. A value is inserted as it
 is; it is never read for variables of its own. Braces that do not make a
-variable, such as an unclosed `{{`, stay as written.
+variable, such as an unclosed `{{`, stay as written. A snippet longer than
+16 MB once its values are filled in is not sent; a job leaves out the hosts
+whose values make it so long, with the reason. A job's snippet that takes more
+than 512 MB for all of its hosts is not sent to any.
 
 ### When the host has no value
 
@@ -222,6 +230,14 @@ that host, and the message names the variable and the character (`^U
 (U+0015)`), never the value. A job leaves that host out, `enodix-cli run`
 too, whatever switch it is given.
 
+Steps do not start while text that a script typed without Enter stands on the
+session's line, as the first line would join it: press Ctrl+C or Enter in the
+session first. A key a script sent to a pager counts as such text too (the
+`q` that ends `--More--`), as the app cannot tell that the device took it; the
+space for the next page does not.
+
+A snippet has at most 1,000 patterns in its steps, and a workspace 5,000.
+
 Steps run on one session at a time. They are not sent to a
 [multi-send](multi-send.md) group (take the tab out of the group to run
 them). A job runs them on each of its hosts, one session per host: see
@@ -275,7 +291,10 @@ How the steps are made:
   words before the value, and `role` or `privilege` after it), as are
   values such as `password=…` and `secret=…` (on a RouterOS
   `/snmp community` or `/ppp secret` line, `name=…` too) and the word
-  after `-p` or `--password`; the lines you type at a
+  after `-p` or `--password` (attached to it for `mysql` and `sshpass`:
+  `-pvalue`), a secret that only the mode or menu you entered tells (the
+  `set name` of a FortiOS SNMP community), and the lines of a pasted key or
+  certificate; the lines you type at a
   `>` continuation prompt after such a line are masked whole, until the
   device's prompt comes back. The draft
   lists each step masked this way: check

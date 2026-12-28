@@ -13,6 +13,7 @@ pub mod configs;
 pub mod credentials;
 pub mod data_folders;
 pub mod diff;
+mod downloaded;
 pub mod enrich;
 pub mod export;
 pub mod files;

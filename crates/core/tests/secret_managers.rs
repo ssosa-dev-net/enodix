@@ -131,9 +131,11 @@ fn each_client_is_run_with_its_own_fixed_arguments() {
     let lookups = managers.lookups();
     let lab = Lab::new();
     let item = json!({
+        "id": "0b1c", "name": "Core login", "notes": format!("{SECRET}\n"),
         "login": { "password": "not this one" },
         "fields": [{ "name": "enable", "value": SECRET }, { "name": "other", "value": "x" }],
     });
+    let with_password = json!({ "id": "0b1c", "name": "x", "login": { "password": SECRET } });
     let with_account = SecretReference::OnePassword {
         reference: "op://lab/core/password".into(),
         account: Some("team.1password.com".into()),
@@ -155,14 +157,14 @@ fn each_client_is_run_with_its_own_fixed_arguments() {
             ],
         ),
         (
-            bitwarden("core login", "password"),
-            format!("{SECRET}\n"),
-            &["get", "password", "core login", "--nointeraction", "--raw"],
+            bitwarden("0B1C", "password"),
+            with_password.to_string(),
+            &["get", "item", "0B1C", "--nointeraction", "--raw"],
         ),
         (
             bitwarden("core login", "notes"),
-            format!("{SECRET}\r\n"),
-            &["get", "notes", "core login", "--nointeraction", "--raw"],
+            item.to_string(),
+            &["get", "item", "core login", "--nointeraction", "--raw"],
         ),
         (
             bitwarden("core login", "enable"),
@@ -199,7 +201,10 @@ fn each_client_is_run_with_its_own_fixed_arguments() {
 fn a_client_gets_neither_the_apps_folder_nor_settings_that_change_its_output() {
     let managers = SecretManagers::new(STAND_IN);
     managers.gives(SecretManager::OnePassword, SECRET);
-    managers.gives(SecretManager::Bitwarden, SECRET);
+    managers.gives(
+        SecretManager::Bitwarden,
+        &json!({ "name": "core", "login": { "password": SECRET } }).to_string(),
+    );
     managers.gives(SecretManager::Vault, SECRET);
     let lab = Lab::new();
     // Only this test's process: nextest runs each test in its own, and no
@@ -487,12 +492,37 @@ fn what_cannot_be_a_password_is_refused() {
 
     // A field no item of Bitwarden has.
     lab.password_at(bitwarden("core", "enable"));
-    managers.gives(SecretManager::Bitwarden, "{\"fields\":[]}");
+    managers.gives(
+        SecretManager::Bitwarden,
+        "{\"name\":\"core\",\"fields\":[]}",
+    );
     let (reason, _) = lab.reason(&lookups);
     let expected = FailureReason::NoSuchItem {
         reference: "enable of core".into(),
     };
     assert_eq!(reason, expected);
+
+    // The same name with its accent written apart is the same name.
+    lab.password_at(bitwarden("caf\u{e9}", "password"));
+    let item = json!({ "name": "Cafe\u{301}", "login": { "password": SECRET } });
+    managers.gives(SecretManager::Bitwarden, &item.to_string());
+    assert_eq!(lab.password(&lookups).unwrap(), SECRET);
+
+    // The client finds a name inside another item's too.
+    for field in ["password", "notes", "enable"] {
+        lab.password_at(bitwarden("core", field));
+        let other = json!({
+            "id": "0b1c", "name": "score board", "notes": SECRET,
+            "login": { "password": SECRET },
+            "fields": [{ "name": "enable", "value": SECRET }],
+        });
+        managers.gives(SecretManager::Bitwarden, &other.to_string());
+        let (reason, _) = lab.reason(&lookups);
+        let expected = FailureReason::OtherItem {
+            reference: "core".into(),
+        };
+        assert_eq!(reason, expected, "{field}");
+    }
 }
 
 #[test]

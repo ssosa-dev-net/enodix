@@ -203,7 +203,8 @@ impl LogFolder {
             return 0;
         };
         let open = live_names(&folder);
-        retention::past(&folder, &self.template, days, chrono::Local::now(), &open).len()
+        let now = chrono::Local::now();
+        retention::past((&self.root, &folder), &self.template, days, now, &open).len()
     }
 
     /// The same folder's settings, logging below `root` instead (the user's
@@ -374,6 +375,11 @@ impl LogFolder {
         log.root.clone_from(&self.root);
         log.unshare_suggested();
         log
+    }
+
+    /// Refuses `folder`, below this one, if a link leads to it.
+    pub(crate) fn check_links(&self, folder: &Path) -> io::Result<()> {
+        held::check_links(&self.root, folder)
     }
 
     /// `folder`, below this one, spelled as the disk has it (#154).
@@ -2219,9 +2225,9 @@ impl Writer {
         let mut open = live_names(&folder);
         open.extend([self.name.clone(), raw_name(&self.name)]);
         let now = || self.log.now();
-        let deleted = retention::clean_up(&folder, &self.log.template, days, now, &open);
-        // So that the check does not miss them (#154).
         let root = self.log.root();
+        let deleted = retention::clean_up((root, &folder), &self.log.template, days, now, &open);
+        // So that the check does not miss them (#154).
         let there = integrity::on_disk(root, &folder);
         let events = deleted
             .iter()
@@ -2610,7 +2616,8 @@ fn reason_text(reason: &CloseReason) -> String {
 /// each line: control sequences (colours, cursor movement, titles, modes)
 /// are dropped; backspace and carriage return move within the line, so
 /// that what is typed over replaces what was there; erase-in-line and
-/// cursor left/right/column are applied. Trailing blanks are dropped and
+/// cursor left/right/column, saved and restored are applied; a switch to the
+/// terminal's other screen ends the line. Trailing blanks are dropped and
 /// lines end with `\n`. Bytes that are not UTF-8 become U+FFFD.
 ///
 /// Given the terminal's width ([`Self::with_columns`]), a line longer than
@@ -2640,10 +2647,20 @@ pub struct PlainText {
     /// the rows of the line if it ended there. What comes next tells, see
     /// [`Self::settle`].
     maybe_ended: Option<usize>,
+    /// Whether each of the first rows shows anything, where it was looked for
+    /// since it changed ([`Self::down`]).
+    shows: Vec<Option<bool>>,
+    /// Where the cursor was saved in this line, to go back to.
+    saved: Option<(usize, usize)>,
+    /// The terminal shows its other screen, which full-screen programs use.
+    other_screen: bool,
     /// The start of a UTF-8 character whose other bytes have not come yet.
     pending: Vec<u8>,
     escape: Escape,
 }
+
+/// How far apart a terminal's tab stops are.
+const TAB: usize = 8;
 
 /// In a row of [`PlainText`]: a character already given to the caller, which
 /// only holds its place (a NUL in the output is dropped, so it is no text).
@@ -2658,6 +2675,9 @@ impl Default for PlainText {
             columns: MAX_COLUMNS,
             backed_over: false,
             maybe_ended: None,
+            shows: Vec::new(),
+            saved: None,
+            other_screen: false,
             pending: Vec::new(),
             escape: Escape::None,
         }
@@ -2769,6 +2789,7 @@ impl PlainText {
         for row in &mut self.rows {
             row.fill(GIVEN);
         }
+        self.shows.clear();
         out
     }
 
@@ -2781,6 +2802,8 @@ impl PlainText {
         self.column = 0;
         self.backed_over = false;
         self.maybe_ended = None;
+        self.shows.clear();
+        self.saved = None;
     }
 
     /// The unfinished last line as it shows now, without trailing blanks
@@ -2839,6 +2862,8 @@ impl PlainText {
                     // Index and next line.
                     'D' => return self.line_feed(out),
                     'E' => return self.next_line(out),
+                    '7' => return self.save_cursor(),
+                    '8' => return self.restore_cursor(out),
                     '[' => Escape::Csi(String::new()),
                     ']' => Escape::Text {
                         osc: true,
@@ -2849,8 +2874,8 @@ impl PlainText {
                         esc: false,
                     },
                     '\u{20}'..='\u{2f}' => Escape::Intermediate,
-                    // A single-character sequence (keypad mode, save cursor,
-                    // reverse index, ...).
+                    // A single-character sequence (keypad mode, reverse
+                    // index, ...).
                     _ => Escape::None,
                 }
             }
@@ -2944,10 +2969,15 @@ impl PlainText {
     fn down(&mut self, by: usize) {
         let to = self.row.saturating_add(by).min(self.rows.len() - 1);
         if to > self.row && self.maybe_ended.is_none() {
-            // Looked for once a move, from the bottom: device output decides
-            // how far and how often the cursor moves.
-            let shown = |row: &Vec<char>| row.iter().rev().any(|c| *c != ' ');
-            let blank_from = self.rows.iter().rposition(shown).map_or(0, |last| last + 1);
+            // Looked for once a move, from the bottom, and in each row once
+            // until it changes: device output decides how far and how often
+            // the cursor moves.
+            self.shows.resize(self.rows.len(), None);
+            let mut rows = self.rows.iter().zip(&mut self.shows);
+            let shown = |(row, shows): (&Vec<char>, &mut Option<bool>)| {
+                *shows.get_or_insert_with(|| row.iter().any(|c| *c != ' '))
+            };
+            let blank_from = rows.rposition(shown).map_or(0, |last| last + 1);
             let ended = blank_from.max(self.row + 1);
             self.maybe_ended = (ended <= to).then_some(ended);
         }
@@ -2969,6 +2999,61 @@ impl PlainText {
         out.extend(std::iter::repeat_n('\n', row - ended));
         self.rows[0] = current;
         self.column = column;
+    }
+
+    /// The cursor's row has changed.
+    fn changed(&mut self) {
+        if let Some(shows) = self.shows.get_mut(self.row) {
+            *shows = None;
+        }
+    }
+
+    fn save_cursor(&mut self) {
+        self.saved = Some((self.row, self.column));
+    }
+
+    /// Back to where the cursor was saved. That may be in a line before this
+    /// one: what comes is written there, so this one is over.
+    fn restore_cursor(&mut self, out: &mut String) {
+        match self.saved {
+            Some((row, column)) if row < self.rows.len() => {
+                if row > self.row {
+                    self.down(row - self.row);
+                } else {
+                    self.up(self.row - row);
+                }
+                self.column = column;
+                self.backed_over = false;
+            }
+            _ => self.leave_line(out),
+        }
+    }
+
+    /// The cursor goes elsewhere on the screen, where this line stays: it is
+    /// given, if it shows anything, and another begins.
+    fn leave_line(&mut self, out: &mut String) {
+        self.settle(out);
+        if self.current_line().is_empty() {
+            self.clear_line();
+        } else {
+            self.end_line(out);
+        }
+    }
+
+    /// The modes `params` of a private sequence, set or reset: those of the
+    /// terminal's other screen, and of saving the cursor.
+    fn private_modes(&mut self, params: &str, set: bool, out: &mut String) {
+        for mode in params.split(';') {
+            match mode.trim_start_matches('0') {
+                "1048" if set => self.save_cursor(),
+                "1048" => self.restore_cursor(out),
+                "47" | "1047" | "1049" if self.other_screen != set => {
+                    self.other_screen = set;
+                    self.leave_line(out);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// One character back. From a row's start that is the end of the row
@@ -3002,17 +3087,28 @@ impl PlainText {
     /// A control sequence's final character.
     fn control(&mut self, last: char, params: &str, out: &mut String) {
         // Private sequences (`ESC [ ? ...`) only set modes.
-        if params.starts_with(['?', '<', '=', '>']) {
+        if let Some(modes) = params.strip_prefix('?') {
+            if matches!(last, 'h' | 'l') {
+                self.private_modes(modes, last == 'h', out);
+            }
             return;
         }
+        // So do those with intermediate bytes; the terminal passes over one
+        // with a mark further in.
+        if params.contains(|c| matches!(c, '\u{20}'..='\u{2f}' | '<'..='?')) {
+            return;
+        }
+        // The first number, as large as it can be if it is too large.
         let count = || {
-            params
-                .split(';')
-                .next()
-                .and_then(|n| n.parse::<usize>().ok())
-                .filter(|&n| n > 0)
-                .unwrap_or(1)
+            let digits = params.chars().map_while(|c| c.to_digit(10));
+            let count = digits.fold(0_usize, |count, digit| {
+                count.saturating_mul(10).saturating_add(digit as usize)
+            });
+            count.max(1)
         };
+        if matches!(last, 'X' | 'P' | '@' | 'K' | 'J') {
+            self.changed();
+        }
         // Rows below the line's last are none of it.
         let last_row = self.row + 1 == self.rows.len();
         let wraps = self.columns < MAX_COLUMNS;
@@ -3031,12 +3127,22 @@ impl PlainText {
                 self.down(count());
                 self.column = 0;
             }
-            'C' => self.column = self.column.saturating_add(count()).min(self.columns - 1),
+            'C' | 'a' => self.column = self.column.saturating_add(count()).min(self.columns - 1),
             'D' if wraps => {
                 self.column = self.column.min(self.columns - 1).saturating_sub(count());
             }
             'D' => self.column = self.column.saturating_sub(count()),
-            'G' => self.column = count().min(self.columns) - 1,
+            'G' | '`' => self.column = count().min(self.columns) - 1,
+            // To the next tab stops, and back.
+            'I' if self.column < self.columns => {
+                let stop = (self.column / TAB).saturating_add(count());
+                self.column = stop.saturating_mul(TAB).min(self.columns - 1);
+            }
+            'Z' if self.column < self.columns => {
+                self.column = self.column.div_ceil(TAB).saturating_sub(count()) * TAB;
+            }
+            's' => self.save_cursor(),
+            'u' => self.restore_cursor(out),
             // Erase characters: blanks over them.
             'X' => {
                 let end = self.column.saturating_add(count()).min(row.len());
@@ -3086,6 +3192,7 @@ impl PlainText {
             'J' if wraps && matches!(params, "" | "0") => {
                 row.truncate(self.column);
                 self.rows.truncate(self.row + 1);
+                self.shows.truncate(self.row + 1);
             }
             _ => {}
         }
@@ -3099,22 +3206,29 @@ impl PlainText {
         if c != ' ' {
             self.settle(out);
         }
+        // As many characters whatever the width: a line is broken at the same
+        // place.
+        let most_rows = MAX_COLUMNS.div_ceil(self.columns);
+        if self.row + 1 == self.rows.len() && self.rows.len() >= most_rows {
+            let before: usize = self.rows[..self.row].iter().map(Vec::len).sum();
+            if before + self.column >= MAX_COLUMNS || self.column >= self.columns {
+                self.end_line(out);
+            }
+        }
         if self.column >= self.columns {
             if self.row + 1 == self.rows.len() {
-                if self.rows.len() >= MAX_COLUMNS / self.columns {
-                    self.end_line(out);
-                } else {
-                    self.rows.push(Vec::new());
-                }
+                self.rows.push(Vec::new());
             }
             if self.row + 1 < self.rows.len() {
                 // The row ends here, even if it was longer in a terminal
                 // that has become narrower since.
+                self.changed();
                 self.rows[self.row].truncate(self.column);
                 self.row += 1;
                 self.column = 0;
             }
         }
+        self.changed();
         let row = &mut self.rows[self.row];
         if self.column > row.len() {
             row.resize(self.column, ' ');

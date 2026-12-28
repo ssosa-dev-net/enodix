@@ -153,6 +153,44 @@ fn failure(report: &JobReport, id: &str) -> String {
     }
 }
 
+#[test]
+fn a_host_whose_values_make_a_snippet_endless_is_left_out_with_the_reason() {
+    let many = "{{n}}".repeat(100_000);
+    let (_temp, workspace) = workspace(&[
+        (
+            "Site/_folder.yaml",
+            "credential_profile: lab\nplatform: frr\n".into(),
+        ),
+        (
+            "Site/r1.yaml",
+            format!(
+                "address: 192.0.2.1\ncustom:\n  n: {}\n",
+                "x".repeat(1_000_000)
+            ),
+        ),
+        (
+            "Site/r2.yaml",
+            "address: 192.0.2.2\ncustom:\n  n: x\n".into(),
+        ),
+        (
+            "_snippets.yaml",
+            format!("Text: 'a {many}'\nSteps:\n  steps:\n    - send: 'a {many}'\n"),
+        ),
+    ]);
+    let store = store(&workspace, &[profile("lab", USERNAME)]);
+    for name in ["Text", "Steps"] {
+        let planned = plan(&workspace, &store, &folder("Site"), &snippet(name, &[]));
+        assert_eq!(ids(&planned), ["Site/r2.yaml"], "{name}");
+        assert!(planned.missing_variables.is_empty());
+        let [skipped] = &planned.skipped[..] else {
+            panic!("{name}: {:?}", planned.skipped);
+        };
+        assert_eq!(skipped.name, "r1");
+        let said = &skipped.message;
+        assert!(said.contains("longer than 16 MB"), "{said}");
+    }
+}
+
 /// Three devices in a folder; the snippet uses each host's name, a custom
 /// field only two of them have (asked once for the third), and a line
 /// printing colours (turned into plain text).

@@ -172,6 +172,35 @@ fn each_scope_keeps_its_own_profiles() {
     assert!(store.list(r"C:\enodix-test\nobody").unwrap().is_empty());
 }
 
+/// Credential Manager does not tell letter cases apart: a scope that differs
+/// from another only in them neither replaces nor deletes the other's logins.
+#[cfg(windows)]
+#[test]
+fn a_scope_in_other_letters_leaves_the_logins_alone() {
+    const THEIRS: &str = "3F2B8C4E-TEST";
+    const OURS: &str = "3f2b8c4e-test";
+    let keychain = TestKeychain::new();
+    let store = &keychain.store;
+    store.put(OURS, &password_profile("core", "pw")).unwrap();
+    store
+        .put_secret(OURS, "token", &SecretValue::new("t"))
+        .unwrap();
+    for refused in [
+        store.put(THEIRS, &password_profile("core", "x")).err(),
+        store
+            .put_secret(THEIRS, "token", &SecretValue::new("x"))
+            .err(),
+        store.delete(THEIRS, "core").err(),
+        store.delete_secret(THEIRS, "token").err(),
+    ] {
+        assert!(refused.unwrap().0.contains("letter case"));
+    }
+    assert!(store.get(OURS, "core").unwrap().is_some());
+    assert!(store.get_secret(OURS, "token").unwrap().is_some());
+    store.delete(OURS, "core").unwrap();
+    store.delete_secret(OURS, "token").unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn a_profile_too_large_for_the_keychain_is_refused() {

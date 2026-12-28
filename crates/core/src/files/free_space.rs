@@ -87,6 +87,11 @@ impl SpaceCheck {
             Self::Command { template, .. } => {
                 let folder = super::parent_folder(remote)
                     .ok_or_else(|| format!("{remote:?} names no folder on the device"))?;
+                if dir_listing::elsewhere(remote) {
+                    return Err(format!(
+                        "{remote:?} is not on the device itself, so the device was not asked about it"
+                    ));
+                }
                 if !safe_path(&folder) {
                     return Err(format!(
                         "the folder {folder:?} holds characters the device's command line cannot be trusted with, so it was not asked about"

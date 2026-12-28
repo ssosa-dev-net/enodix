@@ -2104,7 +2104,9 @@ mod tests {
 
         assert_eq!(app.asked(), 0);
         let recent = app.access.recent();
-        assert_eq!(recent.len(), 7, "{recent:?}");
+        // The same login or secret asked for twice is one entry.
+        let asked: u32 = recent.iter().map(|request| request.count).sum();
+        assert_eq!((recent.len(), asked), (5, 7), "{recent:?}");
         for request in recent {
             assert_eq!(request.job.as_deref(), Some("job"), "{request:?}");
             assert!(!request.outside, "{request:?}");

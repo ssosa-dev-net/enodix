@@ -386,6 +386,16 @@ async fn a_file_already_there_is_never_replaced_it_gets_a_numbered_name_unless_o
     let fetched = result(&second.report, "r1.yaml").fetched.clone().unwrap();
     assert!(fetched.path.ends_with("tech (2).tgz"), "{}", fetched.path);
 
+    // What a device gave is this user's alone, and so is what holds it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("tech.tgz")), 0o600);
+        fs::set_permissions(dir.join("tech.tgz"), fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
     // Overwrite replaces the file at its own name.
     let replaced = run(
         &manager,
@@ -400,6 +410,19 @@ async fn a_file_already_there_is_never_replaced_it_gets_a_numbered_name_unless_o
     assert_eq!(state(&replaced.report, "r1.yaml"), HostState::Done);
     assert_eq!(fs::read(dir.join("tech.tgz")).unwrap(), b"second");
     assert_eq!(names(&dir).len(), 3);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |name: &str| dir.join(name).metadata().unwrap().permissions().mode() & 0o777;
+        // The one replaced keeps its permissions; a new one is private here
+        // too.
+        assert_eq!(mode("tech.tgz"), 0o640);
+        fs::remove_file(dir.join("tech.tgz")).unwrap();
+        let step = fetch("/tech.tgz", into.path(), true);
+        let new = run(&manager, plan(&workspace, &store, &folder(""), &step)).await;
+        assert_eq!(state(&new.report, "r1.yaml"), HostState::Done);
+        assert_eq!(mode("tech.tgz"), 0o600);
+    }
 }
 
 #[tokio::test]

@@ -114,11 +114,11 @@ use crate::session::{
     SerialTarget, SessionTarget, SshAuth, SshTarget, TelnetTarget,
 };
 use crate::steps::StepsPlan;
-use crate::template::{Template, Variables};
+use crate::template::{Template, Unfilled, Variables, MOST_IN_AN_ADDRESS};
 use crate::tunnel::Way;
 use crate::workspace::{
-    EffectiveSettings, Environment, ExpandError, HostId, Protocol, ResolvedHost, SavedJob,
-    ScriptError, Workspace,
+    refuse_too_much, EffectiveSettings, Environment, ExpandError, HostId, Protocol, ResolvedHost,
+    SavedJob, ScriptError, Workspace,
 };
 
 pub use crate::past_prompt::PAST_PROMPT_SETTLE;
@@ -1717,10 +1717,17 @@ pub enum SkipReason {
     /// the host (its platform's prompt pattern cannot be used, say).
     #[error("the snippet's steps cannot run on it: {error}")]
     Steps { error: String },
+    /// A snippet whose text is too long with the host's values filled in.
+    #[error("the snippet is not sent to it: {error}")]
+    SnippetTooLong { error: String },
     /// Sending a file, and the destination uses host variables the host
     /// has no value for.
     #[error("the destination uses {}, which it has no value for", braced(.names))]
     DestinationVariables { names: Vec<String> },
+    /// Sending or fetching a file, and its path on the device, with the
+    /// host's values filled in, is longer than any path.
+    #[error("the path on the device cannot be used: {error}")]
+    PathTooLong { error: String },
     /// Its login cannot be had: the credential store could not read it (a
     /// locked vault or keychain, say), or another reason (a serial host
     /// with no port, a folder not approved).
@@ -1749,6 +1756,20 @@ pub enum SkipReason {
     /// out unless the run was told to send them.
     #[error("the command guard asks before sending it {}, and a run with nobody to confirm it leaves the host out unless it is told to send them", quoted(.lines))]
     Guarded { lines: Vec<String> },
+}
+
+/// Why the path of a file on the device was not filled in.
+impl From<Unfilled> for SkipReason {
+    fn from(error: Unfilled) -> Self {
+        match error {
+            Unfilled::Missing(missing) => Self::DestinationVariables {
+                names: missing.names,
+            },
+            Unfilled::TooLong { .. } => Self::PathTooLong {
+                error: error.to_string(),
+            },
+        }
+    }
 }
 
 /// `lines` quoted, joined: `"reload", "erase startup-config"`.
@@ -1877,6 +1898,9 @@ pub enum PlanError {
     /// A snippet step that the workspace does not have.
     #[error("there is no snippet called {0}")]
     NoSuchSnippet(String),
+    /// A snippet that takes too much memory filled for all of the hosts.
+    #[error("{0}")]
+    SnippetTooLong(String),
     /// A script step whose script the workspace does not have.
     #[error("{0}")]
     NoSuchScript(#[from] ScriptError),
@@ -2136,33 +2160,91 @@ fn plan_hosts(
         plan_steps(workspace, name, &mut plan, &answers, &hidden, secrets)?;
         return Ok(plan);
     }
-    let ids: Vec<Option<HostId>> = plan.hosts.iter().map(|h| Some(h.id.clone())).collect();
-    match workspace.expand_snippet_for_each(name, &ids, &answers) {
-        Ok(lines) => {
-            // Failing closed: if the second expansion cannot be made as
-            // wanted, every line is shown as hidden whole.
-            let mut shown = workspace
-                .expand_snippet_for_each(name, &ids, &hidden)
-                .unwrap_or_default();
-            shown.resize(lines.len(), Vec::new());
-            for ((host, lines), shown) in plan.hosts.iter_mut().zip(lines).zip(shown) {
-                host.work.shown_lines = if shown.len() == lines.len() {
-                    shown
-                } else {
-                    vec![run::HIDDEN_SECRET.to_string(); lines.len()]
-                };
-                host.work.lines = lines;
-            }
-        }
-        Err(ExpandError::Missing(missing)) => plan.missing_variables = missing.names,
-        Err(ExpandError::NoSuchSnippet(name)) => return Err(PlanError::NoSuchSnippet(name)),
-        Err(ExpandError::HasSteps(_) | ExpandError::NoSteps(_) | ExpandError::BadSteps { .. }) => {
-            unreachable!("a snippet with steps is planned as steps")
-        }
-        // Every host that runs was just resolved.
-        Err(ExpandError::NoSuchHost(_)) => unreachable!("a planned host is in the workspace"),
-    }
+    plan_lines(workspace, name, &mut plan, &answers, &hidden)?;
     Ok(plan)
+}
+
+/// Fills the text of the snippet `name` for each host of `plan`, as
+/// [`plan_steps`] fills steps. A host whose values make it too long to send
+/// is skipped with why.
+fn plan_lines(
+    workspace: &Workspace,
+    name: &str,
+    plan: &mut JobPlan,
+    answers: &Variables,
+    hidden: &Variables,
+) -> Result<(), PlanError> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut hosts = Vec::with_capacity(plan.hosts.len());
+    let mut held = 0;
+    let size = |lines: &[String]| -> usize {
+        let lines = lines.iter();
+        lines.map(|line| size_of::<String>() + line.len()).sum()
+    };
+    for mut host in std::mem::take(&mut plan.hosts) {
+        match workspace.expand_snippet(name, Some(&host.id), answers) {
+            Ok(lines) => {
+                // Failing closed: if the second expansion cannot be made as
+                // wanted, every line is shown as hidden whole.
+                let shown = workspace
+                    .expand_snippet(name, Some(&host.id), hidden)
+                    .ok()
+                    .filter(|shown| shown.len() == lines.len())
+                    .unwrap_or_else(|| vec![run::HIDDEN_SECRET.to_string(); lines.len()]);
+                held += size(&lines) + size(&shown);
+                refuse_too_much(name, held)
+                    .map_err(|error| PlanError::SnippetTooLong(error.to_string()))?;
+                host.work.shown_lines = shown;
+                host.work.lines = lines;
+                hosts.push(host);
+            }
+            Err(ExpandError::Missing(lacking)) => {
+                missing.extend(lacking.names);
+                hosts.push(host);
+            }
+            Err(ExpandError::TooLong { problem, .. }) => {
+                skip_planned(plan, host, SkipReason::SnippetTooLong { error: problem });
+            }
+            Err(ExpandError::NoSuchSnippet(name)) => return Err(PlanError::NoSuchSnippet(name)),
+            Err(
+                ExpandError::HasSteps(_) | ExpandError::NoSteps(_) | ExpandError::BadSteps { .. },
+            ) => {
+                unreachable!("a snippet with steps is planned as steps")
+            }
+            // Every host that runs was just resolved.
+            Err(ExpandError::NoSuchHost(_)) => unreachable!("a planned host is in the workspace"),
+        }
+    }
+    plan.hosts = hosts;
+    ask_for_missing(workspace, name, plan, &missing);
+    Ok(())
+}
+
+/// Leaves `host`, already planned, out of `plan` for `reason`.
+fn skip_planned(plan: &mut JobPlan, host: PlannedHost, reason: SkipReason) {
+    plan.production.retain(|id| *id != host.id);
+    plan.skipped.push(SkippedHost {
+        id: host.id,
+        name: host.name,
+        message: reason.to_string(),
+        reason,
+    });
+}
+
+/// Has `plan` ask for the variables of the snippet `name` that are among
+/// `missing`, once each, in the snippet's order.
+fn ask_for_missing(workspace: &Workspace, name: &str, plan: &mut JobPlan, missing: &[String]) {
+    if missing.is_empty() {
+        return;
+    }
+    let variables = workspace
+        .snippet(name)
+        .map(|snippet| snippet.variables())
+        .unwrap_or_default();
+    plan.missing_variables = variables
+        .into_iter()
+        .filter(|variable| missing.contains(variable))
+        .collect();
 }
 
 /// Fills the steps of the snippet `name` (#162) for each host of `plan`,
@@ -2182,11 +2264,17 @@ fn plan_steps(
 ) -> Result<(), PlanError> {
     let mut missing: Vec<String> = Vec::new();
     let mut hosts = Vec::with_capacity(plan.hosts.len());
+    let mut held = 0;
+    let mut ready = workspace.ready_snippet_steps(name);
     for mut host in std::mem::take(&mut plan.hosts) {
-        let filled = workspace
-            .plan_snippet_steps(name, Some(&host.id), answers)
-            .and_then(|real| {
-                let shown = workspace.plan_snippet_steps(name, Some(&host.id), hidden)?;
+        let filled = ready
+            .as_mut()
+            .map_err(|error| error.clone())
+            .and_then(|steps| {
+                let real = steps.plan(Some(&host.id), answers)?;
+                let shown = steps.plan(Some(&host.id), hidden)?;
+                held += real.size() + shown.size();
+                refuse_too_much(name, held)?;
                 Ok((real, shown))
             });
         match filled {
@@ -2207,16 +2295,12 @@ fn plan_steps(
                 hosts.push(host);
             }
             Err(ExpandError::BadSteps { problem, .. }) => {
-                plan.production.retain(|id| *id != host.id);
-                let reason = SkipReason::Steps { error: problem };
-                plan.skipped.push(SkippedHost {
-                    id: host.id.clone(),
-                    name: host.name.clone(),
-                    message: reason.to_string(),
-                    reason,
-                });
+                skip_planned(plan, host, SkipReason::Steps { error: problem });
             }
             Err(ExpandError::NoSuchSnippet(name)) => return Err(PlanError::NoSuchSnippet(name)),
+            Err(error @ ExpandError::TooLong { .. }) => {
+                return Err(PlanError::SnippetTooLong(error.to_string()))
+            }
             // Every host that runs was just resolved; the snippet has steps.
             Err(
                 ExpandError::NoSuchHost(_) | ExpandError::NoSteps(_) | ExpandError::HasSteps(_),
@@ -2226,16 +2310,7 @@ fn plan_steps(
         }
     }
     plan.hosts = hosts;
-    if !missing.is_empty() {
-        let variables = workspace
-            .snippet(name)
-            .map(|snippet| snippet.variables())
-            .unwrap_or_default();
-        plan.missing_variables = variables
-            .into_iter()
-            .filter(|variable| missing.contains(variable))
-            .collect();
-    }
+    ask_for_missing(workspace, name, plan, &missing);
     Ok(())
 }
 
@@ -2734,10 +2809,8 @@ fn fetch_runnable(
     let id = &host.host.id;
     let profile = file_login(profiles, host, routes)?;
     let remote = Template::parse(path.trim())
-        .fill(&host.variables())
-        .map_err(|missing| SkipReason::DestinationVariables {
-            names: missing.names,
-        })?;
+        .fill_up_to(&host.variables(), MOST_IN_AN_ADDRESS)
+        .map_err(SkipReason::from)?;
     let remote = remote.trim().to_string();
     if fetch::file_name(&remote).is_none() {
         return Err(SkipReason::NoFetchFile { path: remote });
@@ -2805,10 +2878,8 @@ fn file_runnable(
         folder
     } else {
         Template::parse(destination.trim())
-            .fill(&host.variables())
-            .map_err(|missing| SkipReason::DestinationVariables {
-                names: missing.names,
-            })?
+            .fill_up_to(&host.variables(), MOST_IN_AN_ADDRESS)
+            .map_err(SkipReason::from)?
     };
     let target = profiles.profile_target(id).map_err(SkipReason::from)?;
     no_person_needed(&target.auth, routes.passphrases)?;

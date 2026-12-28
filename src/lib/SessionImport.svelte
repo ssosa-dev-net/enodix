@@ -3,6 +3,7 @@
   // #139), in its tab (one per tool): file, preview,
   // report. The tree stays in view beside it and updates when the import
   // writes.
+  import FolderGives from "./FolderGives.svelte";
   import { giveToView } from "./keys";
   import { ImportState } from "./importState.svelte";
   import "./importView.css";
@@ -214,6 +215,7 @@
             {/each}
           </select>
         </label>
+        <FolderGives folder={flow.target} several />
         <p class="note">{info.help}</p>
         <div class="actions">
           {@render dismiss()}

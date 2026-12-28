@@ -73,11 +73,13 @@ impl Suggested {
 }
 
 /// Makes `folder`, which is in the log folder `root`. This user's folder in
-/// the policy's (#176) must not be one that somebody else made there.
+/// the policy's (#176) must not be one that somebody else made there. No
+/// folder below `root` is made or used through a link.
 pub(super) fn make_folders_in(root: &Path, folder: &Path) -> io::Result<()> {
     if crate::policy::in_force().log_root().as_deref() == Some(root) {
         crate::private::make_own_folder(root)?;
     }
+    super::held::check_links(root, folder)?;
     crate::private::make_folders(folder)
 }
 

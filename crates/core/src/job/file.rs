@@ -22,6 +22,7 @@
 //! the engine, which deals with its partial file.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
@@ -337,8 +338,15 @@ pub(super) enum Tick {
     Verifying,
 }
 
+/// A transfer of a job must move [`PACE_BYTES`] in every one of these: far
+/// below any real link, but a device that sends a byte now and then would
+/// otherwise keep a scheduled job from ever ending.
+const PACE_WINDOW: Duration = Duration::from_secs(30 * 60);
+const PACE_BYTES: u64 = 64 * 1024;
+
 /// Follows the transfer `id` to its outcome, reporting its progress at most
-/// every [`PROGRESS_EVERY`]; cancelling the job cancels the transfer, and
+/// every [`PROGRESS_EVERY`]; one that hardly moves ([`PACE_WINDOW`]) is
+/// stopped and has failed; cancelling the job cancels the transfer, and
 /// the engine's outcome (with its partial file dealt with) is what comes
 /// back.
 pub(super) async fn await_outcome(
@@ -352,16 +360,28 @@ pub(super) async fn await_outcome(
     let mut unsent: Option<(u64, Option<u64>)> = None;
     let mut cancelling = false;
     let mut verifying = false;
+    let mut too_slow = false;
+    let mut pace = (0, Instant::now() + PACE_WINDOW);
+    let ended = |outcome, too_slow| match outcome {
+        Outcome::Cancelled { partial } if too_slow => Outcome::Failed {
+            error: TransferError::TooSlow { after: PACE_WINDOW },
+            partial,
+        },
+        outcome => outcome,
+    };
     loop {
         let flush = sent_at.map_or_else(Instant::now, |at| at + PROGRESS_EVERY);
         tokio::select! {
             status = watch.changed() => match status {
-                Some(Status::Finished(outcome)) => return outcome,
+                Some(Status::Finished(outcome)) => return ended(outcome, too_slow),
                 None => match watch.status() {
-                    Status::Finished(outcome) => return outcome,
+                    Status::Finished(outcome) => return ended(outcome, too_slow),
                     _ => unreachable!("a watch ends finished"),
                 },
                 Some(Status::Running { done, total }) => {
+                    if done.abs_diff(pace.0) >= PACE_BYTES {
+                        pace = (done, Instant::now() + PACE_WINDOW);
+                    }
                     if sent_at.is_some_and(|at| at.elapsed() < PROGRESS_EVERY) {
                         unsent = Some((done, total));
                     } else {
@@ -383,6 +403,12 @@ pub(super) async fn await_outcome(
                     tick(Tick::Progress { done, total });
                     sent_at = Some(Instant::now());
                 }
+            }
+            // The check on the device has a limit of its own.
+            () = tokio::time::sleep_until(pace.1), if !cancelling && !verifying => {
+                cancelling = true;
+                too_slow = true;
+                transfers.cancel(id);
             }
             () = cancelled(cancel), if !cancelling => {
                 cancelling = true;
@@ -798,4 +824,39 @@ pub(super) fn remote(host: &PlannedHost) -> &str {
 
 pub(super) fn failed(reason: String) -> HostState {
     HostState::Failed { reason }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::{Connect, Connecting};
+
+    /// A device that keeps the app busy and never gives anything.
+    struct Never;
+
+    impl Connect for Never {
+        fn connect(&self) -> Connecting<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_that_does_not_move_ends_without_anybody_stopping_it() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let transfers = Transfers::new();
+        transfers.connect("r1", Link::scp(Never));
+        let download = Transfer::download("flash:x", folder.path().join("x"));
+        let (id, watch) = transfers.add("r1", download);
+        let (_stop, mut cancel) = watch::channel(false);
+        let began = Instant::now();
+        let outcome = await_outcome(&transfers, id, watch, &mut cancel, |_| {}).await;
+        assert!(began.elapsed() < PACE_WINDOW * 2);
+        match outcome {
+            Outcome::Failed { error, .. } => {
+                assert_eq!(error, TransferError::TooSlow { after: PACE_WINDOW });
+                assert!(error.to_string().contains("30 minutes"), "{error}");
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
 }

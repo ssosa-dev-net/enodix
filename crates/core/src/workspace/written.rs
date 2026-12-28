@@ -19,6 +19,7 @@
 //! [`to_text`], never with `serde_norway::to_string`, and pass a value on to
 //! anything else that writes it through [`without_marks`].
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::Error as _;
@@ -198,10 +199,7 @@ pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
     }
     // The YAML library writes no text of ours as it is. So it writes a word
     // that is nowhere else in the file in its place, to be replaced.
-    let word = (0..)
-        .map(|n| format!("written{n}n"))
-        .find(|word| !quoted.contains(word.as_str()))
-        .expect("a text holds finitely many words");
+    let word = format!("written{}n", free_number(&quoted));
     let mut index = 0;
     let held = with_marks(document, &mut |_, _, _| {
         index += 1;
@@ -220,6 +218,22 @@ pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
         Value::Mapping(read) if read == *document => Ok(text),
         _ => Err(Error::custom("its values cannot be kept as written")),
     }
+}
+
+/// The first number `n` for which `written<n>n` is nowhere in `text`.
+fn free_number(text: &str) -> u64 {
+    let taken: HashSet<u64> = text
+        .split("written")
+        .skip(1)
+        .filter_map(|after| {
+            let digits = after.find(|c: char| !c.is_ascii_digit())?;
+            after[digits..].starts_with('n').then_some(())?;
+            after[..digits].parse().ok()
+        })
+        .collect();
+    (0..)
+        .find(|number| !taken.contains(number))
+        .expect("a text holds finitely many words")
 }
 
 /// What a mark becomes, from the text written, the value it holds and
@@ -362,4 +376,19 @@ fn duplicate(key: &Value) -> String {
         _ => "in YAML map".into(),
     };
     format!("duplicate entry {name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_that_is_nowhere_in_the_text_is_found_at_once() {
+        assert_eq!(free_number("written, written1n, written0, 0n"), 0);
+        assert_eq!(free_number("written0nwritten1n written3n"), 2);
+        let all: String = (0..200_000).map(|n| format!("written{n}n")).collect();
+        let began = std::time::Instant::now();
+        assert_eq!(free_number(&all), 200_000);
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+    }
 }

@@ -108,6 +108,21 @@ class Misbehaving(BridgeTest):
         error = self.collect([host], answering(KeyError("serial_number")))[host]["error"]
         self.assertEqual(error, "NAPALM (ios) failed: KeyError: 'serial_number'")
 
+    def test_a_login_checked_for_another_place_than_the_inventory_s_is_not_sent(self) -> None:
+        [host] = self.hosts(1)
+        opened: List[Any] = []
+        real = enrich.credentials
+
+        def moved(workspace: Any, name: str) -> Dict[str, Any]:
+            login = real(workspace, name)
+            self.assertEqual(login["place"]["address"], "127.0.0.1")
+            return {**login, "place": {**login["place"], "address": "203.0.113.9"}}
+
+        with mock.patch.object(enrich, "credentials", side_effect=moved):
+            entry = self.collect([host], driver_of(opened.append))[host]
+        self.assertIn("changed while the job ran", entry["error"])
+        self.assertEqual(opened, [])
+
     def test_what_a_device_says_is_kept_short(self) -> None:
         self.assertEqual(enrich.facts_of({"model": "x" * 100_000}), {"model": "x" * 500})
         self.assertLess(len(enrich._reason(ValueError("x" * 100_000))), 600)

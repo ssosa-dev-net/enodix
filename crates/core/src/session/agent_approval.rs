@@ -7,10 +7,10 @@
 //! "Always" is kept in the per-user application data folder, in
 //! [`FILE_NAME`], never in a workspace, and covers only what the user saw
 //! when answering: the workspace's identity, the folder it is open from,
-//! the host's id, and the address and port connected to
-//! ([`AgentForwardingKey`]). A changed address, another host, the same files
-//! opened as another workspace, or a copy of the workspace (the same id)
-//! open from another folder ask again.
+//! the host's id, the address and port connected to, and what the connection
+//! goes through ([`AgentForwardingKey`]). A changed address or way, another
+//! host, the same files opened as another workspace, or a copy of the
+//! workspace (the same id) open from another folder ask again.
 //! The file is read on every check, so an approval given or taken back
 //! (`crate::approvals::KeptApprovals`, #211) in another window counts at
 //! once. A file that cannot be read counts as no approval: the session asks
@@ -48,6 +48,12 @@ pub struct AgentForwardingKey {
     /// The address and port the session connects to.
     pub address: String,
     pub port: u16,
+    /// What the connection goes through ([`super::SshTarget::through`]): the
+    /// same address behind another jump host can be another machine. An
+    /// approval kept before this was part of the key has none, and so covers
+    /// a host reached directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<String>,
 }
 
 impl AgentForwardingKey {
@@ -59,6 +65,7 @@ impl AgentForwardingKey {
             host: origin.host().to_string(),
             address: target.host.clone(),
             port: target.port,
+            through: target.through(),
         }
     }
 }
@@ -77,6 +84,8 @@ pub struct AgentForwardingQuestion {
     /// The address and port the session connects to.
     pub host: String,
     pub port: u16,
+    /// What the connection goes through ([`super::SshTarget::through`]).
+    pub through: Vec<String>,
 }
 
 /// The user's answer to an [`AgentForwardingQuestion`].

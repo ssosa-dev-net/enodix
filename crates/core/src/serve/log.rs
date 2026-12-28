@@ -90,6 +90,19 @@ pub struct ServerLogEntry {
     pub outcome: ServerOutcome,
 }
 
+/// Makes room for one more line in `lines`. What a device may do as often as
+/// it likes (`is_common`: a listing, a fetch) takes half of them at most, so
+/// that it cannot push out what came of the rest.
+pub(super) fn make_room<T>(lines: &mut VecDeque<T>, is_common: impl Fn(&T) -> bool) {
+    if lines.len() < MAX_LOG {
+        return;
+    }
+    let mut common = lines.iter().enumerate().filter(|(_, line)| is_common(line));
+    let oldest = common.next().map_or(0, |(at, _)| at);
+    let many = common.count() + 1 > MAX_LOG / 2;
+    lines.remove(if many { oldest } else { 0 });
+}
+
 /// The latest lines of a server, oldest first ([`MAX_LOG`] at most).
 pub(super) struct Log {
     lines: Mutex<VecDeque<ServerLogEntry>>,
@@ -144,9 +157,12 @@ impl Log {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut lines = self.lock();
-            if lines.len() >= MAX_LOG {
-                lines.pop_front();
-            }
+            make_room(&mut lines, |line| {
+                matches!(
+                    line.operation,
+                    ServerOperation::List | ServerOperation::Fetch
+                )
+            });
             lines.push_back(ServerLogEntry {
                 id,
                 at: now_millis(),
@@ -186,5 +202,35 @@ impl Log {
 
     pub(super) fn lines(&self) -> Vec<ServerLogEntry> {
         self.lock().iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listings_take_half_of_the_log_at_most() {
+        let mut lines = VecDeque::new();
+        let mut add = |is_common: bool, number: usize| {
+            make_room(&mut lines, |(is_common, _)| *is_common);
+            lines.push_back((is_common, number));
+            lines.clone()
+        };
+        for number in 0..10 {
+            add(false, number);
+        }
+        for number in 0..3 * MAX_LOG {
+            add(true, number);
+        }
+        let lines = add(true, 0);
+        assert_eq!(lines.len(), MAX_LOG);
+        // The ten others are there, and the newest listings.
+        assert!(lines.iter().take(10).all(|(is_common, _)| !is_common));
+        assert_eq!(lines[MAX_LOG - 2], (true, 3 * MAX_LOG - 1));
+        // Only others: the oldest goes.
+        let mut others: VecDeque<_> = (0..MAX_LOG).collect();
+        make_room(&mut others, |_| false);
+        assert_eq!(others.front(), Some(&1));
     }
 }

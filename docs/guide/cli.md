@@ -248,7 +248,8 @@ goes to it. The certificate is always checked; if your NetBox uses your own
 certificate authority, give its PEM file with `--ca-file`. There is no way to
 turn the check off. Redirects are not followed, and for `http` on this
 computer no proxy of the environment is used. An answer larger than 256 MiB
-in all is an error: narrow it with a filter.
+in all, or whose values would take more memory than that, is an error: narrow
+it with a filter.
 
 **Known limits.** Both sides follow the documented APIs (Nautobot 2.x:
 `location`, `role`, `tags`, nested objects) and were tested with made-up
@@ -926,8 +927,10 @@ where the policy forbids them: a host behind one is refused
 - `ENODIX_DATA_DIR`: the data folder, in place of the per-user one, as for
   the app (a portable install, a separate profile). Logins are read from the
   keychain under the names the app gave that folder (or the installed app's,
-  while it has given it none). The app sets it for the local shells and
-  scripts it starts, so that `enodix-cli` finds it.
+  while it has given it none). In that last case a workspace folder or a
+  login place that waits for your yes in the installed app is refused here
+  too. The app sets it for the local shells and scripts it starts, so that
+  `enodix-cli` finds it.
 - `ENODIX_JOB_TARGETS` and `ENODIX_AGENT_TOKEN`: set by the app for a
   script job. The first limits every command to the job's hosts; the
   second is the job's token, which the app checks (for logins and for the

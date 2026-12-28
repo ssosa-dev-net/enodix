@@ -56,21 +56,22 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use thiserror::Error;
 use url::Url;
 
 use super::sessions::{Ambiguous, Session, SessionImport, SessionImportError, SessionPreviewHost};
 use super::{
-    cap_reason, is_secret_name, FieldValue, ImportReport, PreviewOutcome, ReportEntry, SyncClears,
-    SyncMark,
+    cap_reason, is_secret_name, Budget, FieldValue, ImportReport, PreviewOutcome, ReportEntry,
+    SyncClears, SyncMark, TooMuch, VALUE,
 };
 use crate::credentials::SecretValue;
-use crate::names;
+use crate::names::{self, hidden};
 use crate::platform::PlatformSource;
 use crate::workspace::{CustomField, Folder, Host, HostId, Problem, Workspace};
 
 use super::csv::HostField;
+pub use crate::names::visible;
 
 /// The devices asked for per page.
 const PAGE_SIZE: usize = 100;
@@ -266,7 +267,8 @@ impl NetBoxQuery {
         Ok(url)
     }
 
-    /// Every device the filters match, once, as the API wrote them. Reads page
+    /// Every device the filters match, once, with what a host takes of it
+    /// ([`slim`]). Reads page
     /// after page: only the position a page's `next` link names is used,
     /// never its host, so the token is sent to the address given and nowhere
     /// else (and a system behind a proxy that writes the wrong host in the
@@ -323,6 +325,12 @@ impl NetBoxQuery {
         let clean = |text: &str| text.replace(secret, "…");
         let mut devices: Vec<Value> = Vec::new();
         let mut total: usize = 0;
+        let mut budget = Budget::default();
+        let too_much = |reason: TooMuch| {
+            NetBoxError::Unreadable(format!(
+                "{name}'s answer is too large: {reason} with --site, --role or --tag"
+            ))
+        };
         let mut url = first.clone();
         let mut seen: HashSet<String> = HashSet::new();
         let mut pages = 0;
@@ -398,6 +406,7 @@ impl NetBoxQuery {
                     (self.max_total_bytes / 1024 / 1024).max(1)
                 )));
             }
+            check_values(&body).map_err(too_much)?;
             let mut page: Value = serde_json::from_slice(&body).map_err(|_| {
                 NetBoxError::Unreadable(format!(
                     "{name} did not answer with JSON: is {} the address of its API?",
@@ -411,9 +420,11 @@ impl NetBoxQuery {
                 )));
             };
             let empty = results.is_empty();
-            devices.extend(results);
-            if devices.len() > MAX_DEVICES {
+            if devices.len() + results.len() > MAX_DEVICES {
                 return Err(NetBoxError::TooMany);
+            }
+            for device in results {
+                devices.push(slim(device, &mut budget).map_err(too_much)?);
             }
             let next = page.get("next").and_then(Value::as_str);
             match next {
@@ -445,30 +456,75 @@ impl NetBoxQuery {
     }
 }
 
-/// Whether `c` is a control character or one that shows as nothing or
-/// reorders the text around it (bidirectional controls, zero-width ones).
-fn hidden(c: char) -> bool {
-    c.is_control() || crate::platform::invisible(c)
-}
-
-/// `text` for a terminal or a log: each control character and each
-/// invisible or text-reordering one as `\u{..}`, and a backslash doubled
-/// where `u{` follows it, so `\u{202e}` typed as text does not look like
-/// an escaped character (#387). Names and server texts come from another system,
-/// a workspace from somebody else, and a device sends what it likes, so
-/// anything printed of them goes through this.
-pub fn visible(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for (at, c) in text.char_indices() {
-        if text[at..].starts_with("\\u{") {
-            shown.push_str("\\\\");
-        } else if hidden(c) {
-            shown.push_str(&format!("\\u{{{:x}}}", c as u32));
-        } else {
-            shown.push(c);
+/// Refuses the text of a page whose values would take much more memory than
+/// the text itself: one of two characters takes as much as a long one.
+fn check_values(json: &[u8]) -> Result<(), TooMuch> {
+    /// About what the smallest object takes.
+    const OBJECT: usize = 640;
+    let mut budget = Budget::default();
+    for byte in json {
+        match byte {
+            b'{' => budget.take(OBJECT)?,
+            b'[' | b',' => budget.take(VALUE)?,
+            _ => {}
         }
     }
-    shown
+    Ok(())
+}
+
+/// What [`session_of`] reads of a device, each value as the text it takes of
+/// it: all devices are kept until the last page is read. Tags and custom
+/// fields, of any number, are counted in `budget`.
+fn slim(device: Value, budget: &mut Budget) -> Result<Value, TooMuch> {
+    let Value::Object(device) = device else {
+        return Ok(Value::Null);
+    };
+    let text = |text: Option<String>| text.map_or(Value::Null, Value::String);
+    let mut kept = Map::new();
+    for (key, value) in device {
+        let value = match key.as_str() {
+            "id" | "name" | "serial" | "position" | "description" => match value {
+                Value::Object(_) | Value::Array(_) => Value::Null,
+                plain => plain,
+            },
+            "site" | "location" | "rack" => text(name_of(&value)),
+            "role" | "device_role" => text(slug_of(&value)),
+            "platform" => text(platform_text(&value)),
+            "primary_ip" | "primary_ip4" | "primary_ip6" => {
+                let address = text(ip_of(&value));
+                Value::Object(Map::from_iter([("address".to_string(), address)]))
+            }
+            "device_type" => {
+                let maker = text(value.get("manufacturer").and_then(name_of));
+                let model = text(text_of(value.get("model")));
+                Value::Object(Map::from_iter([
+                    ("manufacturer".to_string(), maker),
+                    ("model".to_string(), model),
+                ]))
+            }
+            "tags" => {
+                let mut tags = Vec::new();
+                for tag in value.as_array().into_iter().flatten().filter_map(slug_of) {
+                    budget.take(VALUE + tag.len())?;
+                    tags.push(Value::String(tag));
+                }
+                Value::Array(tags)
+            }
+            "custom_fields" => {
+                let mut fields = Map::new();
+                for (key, value) in value.as_object().into_iter().flatten() {
+                    if let Some(text) = custom_text(value) {
+                        budget.take(VALUE + key.len() + text.len())?;
+                        fields.insert(key.clone(), Value::String(text));
+                    }
+                }
+                Value::Object(fields)
+            }
+            _ => continue,
+        };
+        kept.insert(key, value);
+    }
+    Ok(Value::Object(kept))
 }
 
 fn host_of(url: &Url) -> String {
@@ -568,6 +624,13 @@ fn slug_of(value: &Value) -> Option<String> {
         .filter(|slug| !slug.is_empty())
         .map(str::to_string)
         .or_else(|| name_of(value))
+}
+
+/// The slug of a platform, else its driver's name, else its own.
+fn platform_text(platform: &Value) -> Option<String> {
+    text_of(platform.get("slug"))
+        .or_else(|| text_of(platform.get("network_driver")))
+        .or_else(|| name_of(platform))
 }
 
 fn text_of(value: Option<&Value>) -> Option<String> {
@@ -693,6 +756,14 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
             visible(&shown)
         ));
     }
+    if id.chars().any(hidden) {
+        session.unsupported = Some(format!(
+            "{}: the id {} holds control or invisible characters",
+            visible(&shown),
+            visible(&id)
+        ));
+        return session;
+    }
     session.custom.push(CustomField::new(flavor.marker(), &id));
     session.owner = Some(format!("{} device {id}", flavor.name()));
     session.sync = Some(SyncMark {
@@ -741,11 +812,7 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
     let platform = device
         .get("platform")
         .filter(|value| !value.is_null())
-        .and_then(|platform| {
-            text_of(platform.get("slug"))
-                .or_else(|| text_of(platform.get("network_driver")))
-                .or_else(|| name_of(platform))
-        });
+        .and_then(platform_text);
     let role = device
         .get("role")
         .or_else(|| device.get("device_role"))
@@ -809,17 +876,14 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
     .collect();
 
     if let Some(tags) = device.get("tags").and_then(Value::as_array) {
+        let mut known = HashSet::new();
         for tag in tags.iter().filter_map(slug_of) {
             if tag.chars().any(hidden) {
                 session.left_out.push(format!(
                     "tag {}: it holds control or invisible characters, so it is not imported",
                     visible(&tag)
                 ));
-            } else if !session
-                .tags
-                .iter()
-                .any(|known| names::same_name(known, &tag))
-            {
+            } else if known.insert(names::folded(&tag)) {
                 session.tags.push(tag);
             }
         }

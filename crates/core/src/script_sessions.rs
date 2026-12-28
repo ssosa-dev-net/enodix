@@ -69,7 +69,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Semaphore};
 
 use crate::activity::ActivityLog;
 use crate::credentials::now_ms;
@@ -108,6 +108,10 @@ const EXPECT_LOOKBACK: usize = 64 * 1024;
 /// How often an expect looks again even without news of output (another
 /// expect on the same session may have taken the news).
 const EXPECT_POLL: Duration = Duration::from_millis(250);
+
+/// How long an expect's look may take when no time is left for it: one with a
+/// timeout of nothing still sees what is there.
+const LAST_LOOK: Duration = Duration::from_secs(1);
 
 /// Why a hold ends.
 const TAKEN_BACK: &str = "the user took it back";
@@ -415,6 +419,11 @@ struct Reader {
     taken: String,
     dropped: bool,
     over: bool,
+    /// Counts what came, so that an expect looks again only at more.
+    came: u64,
+    /// Held by an expect's look, which goes on when nobody waits for it any
+    /// more: one at a time, so that they do not pile up.
+    looking: Arc<Semaphore>,
     /// Counts the moves of the unread start (a read, a drop): an expect's
     /// look over what was unread before looks afresh after one.
     moves: u64,
@@ -426,6 +435,18 @@ struct Reader {
 struct Scan {
     moves: u64,
     looked: usize,
+    /// How much had come ([`Reader::came`]) and the moves at the last look.
+    at: Option<(u64, u64)>,
+}
+
+/// The unread text an expect looks through next.
+struct Window {
+    text: String,
+    /// Where in `text` a match may start.
+    from: usize,
+    /// Where in the unread text `text` starts.
+    offset: usize,
+    moves: u64,
 }
 
 impl Reader {
@@ -438,11 +459,14 @@ impl Reader {
             taken: String::new(),
             dropped: false,
             over: false,
+            came: 0,
+            looking: Arc::new(Semaphore::new(1)),
             moves: 0,
         }
     }
 
     fn push(&mut self, bytes: &[u8]) {
+        self.came += 1;
         if self.watch.take_dropped() {
             self.dropped = true;
         }
@@ -505,13 +529,17 @@ impl Reader {
         (line, from)
     }
 
-    /// Looks for `pattern` in the unread text, from about where `scan`
-    /// got to: where the match ends in the unread text.
-    fn find(&self, pattern: &Pattern, scan: &mut Scan) -> Option<usize> {
+    /// What to look for `pattern` in: the unread text from about where `scan`
+    /// got to. `None`: nothing came since the last look.
+    fn window(&self, pattern: &Pattern, scan: &mut Scan) -> Option<Window> {
+        if scan.at.replace((self.came, self.moves)) == Some((self.came, self.moves)) {
+            return None;
+        }
         if scan.moves != self.moves {
             *scan = Scan {
                 moves: self.moves,
                 looked: 0,
+                at: scan.at,
             };
         }
         let kept = self.done.len() - self.from;
@@ -534,9 +562,29 @@ impl Reader {
         let (line, line_from) = self.line();
         let mut text = self.done[context..].to_string();
         text.push_str(&line[line_from..]);
-        let found = pattern.find_at(&text, start - context);
         scan.looked = kept;
-        found.map(|(_, end)| context - self.from + end)
+        Some(Window {
+            text,
+            from: start - context,
+            offset: context - self.from,
+            moves: self.moves,
+        })
+    }
+
+    /// Takes the unread text up to `end` of `window`, where a match ended,
+    /// unless it is not what stands there any more.
+    fn consume_found(&mut self, window: &Window, end: usize) -> Option<Shown> {
+        if self.moves != window.moves {
+            return None;
+        }
+        let (line, line_from) = self.line();
+        let mut unread = self.done[self.from..].to_string();
+        unread.push_str(&line[line_from..]);
+        let found = window.text.get(..end)?;
+        unread
+            .get(window.offset..)?
+            .starts_with(found)
+            .then(|| self.consume(window.offset + end))
     }
 
     /// The unread text up to `end` (from the unread start), now read.
@@ -620,6 +668,55 @@ impl RunState {
 /// A hold that ended: the session, the job's name and why.
 type Ended = (SessionId, String, String);
 
+/// What scripts typed on a session's line since its last line break.
+#[derive(Debug, Clone, Default)]
+struct OpenLine {
+    /// The connection it was typed on.
+    connection: Option<u64>,
+    text: String,
+    /// Where in `text` each send begins, the last ones.
+    sends: Vec<usize>,
+    /// There were more: what one of them began is not looked at.
+    dropped: bool,
+}
+
+impl OpenLine {
+    /// `text` was typed too.
+    fn add(&mut self, text: &str) {
+        // The start of a send of blanks alone (a pager's key) serves what
+        // follows it too: blanks before a command are passed over.
+        let last = self.sends.last().and_then(|at| self.text.get(*at..));
+        if last.is_none_or(|last| !last.trim().is_empty()) {
+            if self.sends.len() >= MAX_SENDS_IN_A_LINE {
+                self.sends.remove(0);
+                self.dropped = true;
+            }
+            self.sends.push(self.text.len());
+        }
+        self.text.push_str(text);
+    }
+
+    /// What the device may have on its line of `self` and `more`, besides the
+    /// whole: a pager or a question that waits for one key takes what was
+    /// sent to it, or the first key of that.
+    fn may_be_left<'a>(&'a self, more: &'a str) -> impl Iterator<Item = String> + 'a {
+        let without_key = |text: &'a str| {
+            let mut keys = text.trim_start().chars();
+            keys.next();
+            keys.as_str()
+        };
+        self.sends
+            .iter()
+            .filter_map(|at| self.text.get(*at..))
+            .flat_map(move |text| [text, without_key(text)])
+            .map(move |text| format!("{text}{more}"))
+    }
+}
+
+/// How many of the last sends of a line are looked at as the start of what the
+/// device runs.
+const MAX_SENDS_IN_A_LINE: usize = 256;
+
 struct State {
     runs: HashMap<u64, RunState>,
     /// Runs that ended: never granted anything again.
@@ -627,12 +724,11 @@ struct State {
     /// The paste that took each session back from a script, and the
     /// script's job: none of its other lines reaches that session either.
     pastes: HashMap<SessionId, (u64, String)>,
-    /// What scripts typed on each session's line since a line break, and
-    /// the connection it was typed on: kept beyond the hold (a take-back
-    /// sends nothing that clears it), for the next grant's guard and
-    /// questions; cleared by a script's Enter or the user's
+    /// What scripts typed on each session's line: kept beyond the hold (a
+    /// take-back sends nothing that clears it), for the next grant's guard
+    /// and questions; cleared by a script's Enter or the user's
     /// ([`ScriptSessions::user_wrote`]).
-    open_lines: HashMap<SessionId, (Option<u64>, String)>,
+    open_lines: HashMap<SessionId, OpenLine>,
     questions: Vec<Waiting>,
     next_question: u64,
     timeout: Duration,
@@ -1012,6 +1108,37 @@ impl ScriptSessions {
         self.take_back(session, BREAK_SENT);
     }
 
+    /// Snippet steps are about to start on the session `session`: a script
+    /// that holds it holds it no more, so that it types nothing between the
+    /// check and the first step. Refused while text that a script typed
+    /// stands on the line, as the first step's line would join it.
+    pub fn before_steps(&self, session: SessionId) -> Result<(), String> {
+        self.no_line_left(session)?;
+        self.take_back(session, STEPS_STARTED);
+        self.no_line_left(session)
+    }
+
+    /// Refused while text that a script typed without Enter stands on the
+    /// line of `session`: why, in words. Blanks alone join no line: they are
+    /// what a pager was answered with.
+    pub fn no_line_left(&self, session: SessionId) -> Result<(), String> {
+        let outlives = self.line_outlives_connection(session);
+        let connection = self.inner.manager.connection(session);
+        let state = self.state();
+        let left = state.open_lines.get(&session).filter(|line| {
+            !line.text.trim().is_empty() && (outlives || line.connection == connection)
+        });
+        match left {
+            None => Ok(()),
+            Some(line) => {
+                let shown: String = line.text.chars().take(80).collect();
+                Err(format!(
+                    "a script typed {shown:?} on this session's line without Enter, and the first step would join it; press Ctrl+C or Enter in the session first"
+                ))
+            }
+        }
+    }
+
     /// Snippet steps started on the session `session`: a script that holds
     /// it holds it no more (and sends no further line, see
     /// [`Self::send`]).
@@ -1252,7 +1379,7 @@ impl ScriptSessions {
             })
             .collect();
         candidates.sort_by_key(|(session, _)| session.0);
-        let already: Vec<SessionId> = candidates
+        let held_before: Vec<SessionId> = candidates
             .iter()
             .map(|(session, _)| *session)
             .filter(|session| held.contains(session))
@@ -1265,8 +1392,8 @@ impl ScriptSessions {
             .filter(|(session, _)| !held.contains(session) && !elsewhere.contains(session))
             .collect();
         if offered.is_empty() {
-            if !already.is_empty() {
-                return Ok(self.granted(run, &already));
+            if !held_before.is_empty() {
+                return Ok(self.granted(run, &held_before));
             }
             let what = if hosts.is_empty() {
                 "of the script's workspace".to_string()
@@ -1327,6 +1454,7 @@ impl ScriptSessions {
             Err(Refusal::Other(why)) => return Err(ScriptError::Refused(why)),
         };
         let mut granted = Vec::new();
+        let mut already = Vec::new();
         for (session, record) in offered {
             if !chosen.contains(&session) {
                 continue;
@@ -1356,6 +1484,17 @@ impl ScriptSessions {
                 }
                 Ok(!Self::held_elsewhere(state, run.id).contains(&session))
             };
+            // Or another ask of this run: that hold stays, with the send that
+            // may be going on in it.
+            let has_it = |state: &State| {
+                let held = state.runs.get(&run.id);
+                held.and_then(|held| held.sessions.get(&session))
+                    .is_some_and(|held| held.ended.is_none())
+            };
+            if has_it(&self.state()) {
+                already.push(session);
+                continue;
+            }
             if !free(&self.state())? {
                 continue;
             }
@@ -1363,6 +1502,10 @@ impl ScriptSessions {
             let_in(&held.granted(session));
             {
                 let mut state = self.state();
+                if has_it(&state) {
+                    already.push(session);
+                    continue;
+                }
                 if !free(&state)? {
                     continue;
                 }
@@ -1383,20 +1526,23 @@ impl ScriptSessions {
             );
             granted.push((session, record.name));
         }
-        if granted.is_empty() {
+        if granted.is_empty() && already.is_empty() {
             return Err(ScriptError::Refused(
                 "none of the sessions chosen is connected, or free of another script run, any more"
                     .into(),
             ));
         }
         let names: Vec<String> = granted.iter().map(|(_, name)| name.clone()).collect();
-        let job = run.job.clone();
-        self.record(move |activity| {
-            let _ = activity.script_granted(&job, &names);
-        })
-        .await;
-        self.changed();
-        let mut all = already;
+        if !names.is_empty() {
+            let job = run.job.clone();
+            self.record(move |activity| {
+                let _ = activity.script_granted(&job, &names);
+            })
+            .await;
+            self.changed();
+        }
+        let mut all = held_before;
+        all.extend(already);
         all.extend(granted.iter().map(|(session, _)| *session));
         Ok(self.granted(run, &all))
     }
@@ -1534,7 +1680,7 @@ impl ScriptSessions {
         // without Enter, then this: the guard and the question look at it
         // whole.
         let open_line = self.open_line(run, session);
-        if open_line.len() + whole.len() > MAX_SEND_BYTES {
+        if open_line.text.len() + whole.len() > MAX_SEND_BYTES {
             return Err(ScriptError::LineTooLong);
         }
         // Planned and checked as a paste into this session is.
@@ -1557,13 +1703,24 @@ impl ScriptSessions {
                 why: "holds characters that are never sent".into(),
             });
         }
-        let line_plan = (!open_line.is_empty()).then(|| {
-            plan_guarded_paste(
-                &format!("{open_line}{whole}"),
-                &now.safety,
-                rules,
-                &now.guard,
-            )
+        let line_plan = (!open_line.text.is_empty()).then(|| {
+            let planned = |line: &str| plan_guarded_paste(line, &now.safety, rules, &now.guard);
+            let mut line_plan = planned(&format!("{}{whole}", open_line.text));
+            // Or a key took some of it, and less of it is on the line.
+            let first = whole.split_inclusive('\n').next().unwrap_or_default();
+            // What may begin at a send no longer known is the user's to read.
+            line_plan.confirm |= open_line.dropped && first.ends_with('\n');
+            let mut left = open_line.may_be_left(first);
+            while line_plan.guarded.is_empty() {
+                let Some(left) = left.next() else {
+                    line_plan.guarded.clone_from(&plan.guarded);
+                    break;
+                };
+                let left = planned(&left);
+                line_plan.confirm |= left.confirm;
+                line_plan.guarded = left.guarded;
+            }
+            line_plan
         });
         let asked = line_plan.as_ref().unwrap_or(&plan);
         // On production every send asks, with its Enter or without: the
@@ -1695,7 +1852,7 @@ impl ScriptSessions {
     /// What scripts typed on `session`'s line, on the connection `run`
     /// holds it on (or one before, if the line outlives it), since its last
     /// line break.
-    fn open_line(&self, run: &ScriptRun, session: SessionId) -> String {
+    fn open_line(&self, run: &ScriptRun, session: SessionId) -> OpenLine {
         let outlives = self.line_outlives_connection(session);
         let state = self.state();
         let Some(connection) = state
@@ -1704,13 +1861,13 @@ impl ScriptSessions {
             .and_then(|held| held.sessions.get(&session))
             .map(|held| held.connection)
         else {
-            return String::new();
+            return OpenLine::default();
         };
         state
             .open_lines
             .get(&session)
-            .filter(|(typed_on, _)| outlives || *typed_on == connection)
-            .map(|(_, line)| line.clone())
+            .filter(|line| outlives || line.connection == connection)
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -1786,15 +1943,15 @@ impl ScriptSessions {
                                 // One with its Enter ends the line once it
                                 // is handed on ([`Self::send`]).
                                 if !data.ends_with('\r') {
-                                    let open = open_lines
-                                        .entry(session)
-                                        .or_insert_with(|| (held.connection, String::new()));
-                                    if open.0 != held.connection && !outlives {
-                                        open.1.clear();
+                                    let open = open_lines.entry(session).or_default();
+                                    if open.connection != held.connection && !outlives {
+                                        *open = OpenLine::default();
                                     }
-                                    open.0 = held.connection;
-                                    open.1.push_str(line);
-                                    if !open.1.is_empty() {
+                                    open.connection = held.connection;
+                                    if !line.is_empty() {
+                                        open.add(line);
+                                    }
+                                    if !open.text.is_empty() {
                                         manager.script_line_sessions().insert(session);
                                     }
                                 }
@@ -1852,33 +2009,71 @@ impl ScriptSessions {
         reads: impl FnOnce() + Send,
     ) -> Result<Shown, ScriptError> {
         let pattern = Pattern::new(pattern).map_err(ScriptError::Pattern)?;
+        let source = pattern.source().to_string();
         let timeout = timeout
             .unwrap_or(DEFAULT_EXPECT_TIMEOUT)
             .min(Duration::from_secs(MAX_EXPECT_TIMEOUT_SECS));
         let (name, reader, mut stop) = self.held(run, session)?;
         reads();
         let deadline = Instant::now() + timeout;
-        let signal = lock(&reader).watch.signal();
+        let (signal, looking) = {
+            let reader = lock(&reader);
+            (reader.watch.signal(), reader.looking.clone())
+        };
         let mut scan = Scan::default();
         loop {
-            {
-                // Held only while it looks: a read goes on meanwhile.
+            let (window, over) = {
                 let mut reader = lock(&reader);
                 reader.take_now();
-                if let Some(end) = reader.find(&pattern, &mut scan) {
-                    return Ok(reader.consume(end));
+                (reader.window(&pattern, &mut scan), reader.over)
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Some(window) = window {
+                // Not on this thread: a large pattern takes long on much
+                // text, and other programs wait for their logins.
+                let pattern = pattern.clone();
+                let looking = looking.clone();
+                let look = async move {
+                    let turn = looking.acquire_owned().await;
+                    tokio::task::spawn_blocking(move || {
+                        let _turn = turn;
+                        let found = pattern.find_at(&window.text, window.from);
+                        (window, found)
+                    })
+                    .await
+                };
+                let looked = tokio::select! {
+                    biased;
+                    _ = stop.changed() => return Err(self.ended_error(run, session)),
+                    looked = look => looked,
+                    () = tokio::time::sleep(left.max(LAST_LOOK)) => {
+                        return Err(ScriptError::TimedOut {
+                            name,
+                            pattern: source,
+                            seconds: timeout.as_secs(),
+                        });
+                    }
+                };
+                if let Ok((window, Some((_, end)))) = looked {
+                    if let Some(shown) = lock(&reader).consume_found(&window, end) {
+                        return Ok(shown);
+                    }
+                    // Read or redrawn meanwhile.
+                    scan = Scan::default();
+                    if !left.is_zero() {
+                        continue;
+                    }
                 }
-                if reader.over {
-                    drop(reader);
-                    // Ends the grant (the connection is gone).
-                    return Err(self.ended_error(run, session));
-                }
+            }
+            if over {
+                // Ends the grant (the connection is gone).
+                return Err(self.ended_error(run, session));
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(ScriptError::TimedOut {
                     name,
-                    pattern: pattern.source().to_string(),
+                    pattern: source,
                     seconds: timeout.as_secs(),
                 });
             }

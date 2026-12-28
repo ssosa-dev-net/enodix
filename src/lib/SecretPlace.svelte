@@ -75,7 +75,7 @@
     </label>
   {:else if place.manager === "bitwarden"}
     <label>
-      Item (its id, or a name only one item has)
+      Item (its id, or its whole name if only one item has it)
       <input
         name={`${name}-item`}
         bind:value={place.item}

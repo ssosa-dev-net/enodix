@@ -1765,3 +1765,66 @@ fn hosts_without_a_record_that_share_an_id_are_refused_by_the_sync() {
         assert_eq!(snapshot(&root), before);
     }
 }
+
+#[tokio::test]
+async fn an_answer_whose_values_take_very_much_memory_is_refused() {
+    let one = format!(
+        r#"{{"results":[{{"id":1,"name":"r1","custom_fields":{{"x":[{}{{}}]}}}}]}}"#,
+        r#"{"":0},"#.repeat(500_000)
+    );
+    let server =
+        TestHttpServer::handling(move |_: &Request| Reply::Status(200, one.clone().into_bytes()))
+            .await;
+    let error = fetch(&server, Flavor::NetBox).await.unwrap_err();
+    assert!(error.to_string().contains("too large"), "{error}");
+}
+
+#[tokio::test]
+async fn what_is_read_of_a_device_gives_the_host_the_whole_answer_gives() {
+    let whole = device(1, "r1", "Site A", "10.0.0.1");
+    let server = netbox(vec![whole.clone()]).await;
+    let read = fetch(&server, Flavor::NetBox).await.unwrap();
+    let (_temp, root) = workspace();
+    let workspace = Workspace::open(&root).unwrap();
+    let preview = |devices: &[Value]| {
+        NetBoxSync::from_devices(Flavor::NetBox, devices, "")
+            .preview(&workspace)
+            .unwrap()
+    };
+    assert_eq!(preview(&read), preview(&[whole]));
+}
+
+#[test]
+fn very_many_tags_of_a_device_are_read_at_once() {
+    let started = std::time::Instant::now();
+    let mut one = device(1, "r1", "Site A", "10.0.0.1");
+    one["tags"] = (0..100_000).map(|n| json!(format!("t{n}"))).collect();
+    let (_temp, root) = workspace();
+    let workspace = Workspace::open(&root).unwrap();
+    let preview = NetBoxSync::from_devices(Flavor::NetBox, &[one], "")
+        .preview(&workspace)
+        .unwrap();
+    assert_eq!(
+        preview.hosts[0].host.host.as_ref().unwrap().tags.len(),
+        100_000
+    );
+    let took = started.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}
+
+#[test]
+fn a_device_whose_id_holds_a_line_break_is_not_imported() {
+    let mut one = device(1, "r1", "Site A", "10.0.0.1");
+    one["id"] = json!("7\nreload");
+    let (_temp, root) = workspace();
+    let workspace = Workspace::open(&root).unwrap();
+    for flavor in [Flavor::NetBox, Flavor::Nautobot] {
+        let preview = NetBoxSync::from_devices(flavor, std::slice::from_ref(&one), "")
+            .preview(&workspace)
+            .unwrap();
+        let PreviewOutcome::Skip { reason } = &preview.hosts[0].outcome else {
+            panic!("{:?}", preview.hosts[0].outcome);
+        };
+        assert!(reason.contains(r"the id 7\u{a}reload"), "{reason}");
+    }
+}

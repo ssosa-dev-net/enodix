@@ -29,6 +29,7 @@ const question: RemoteForwardQuestion = {
   name: "r1",
   host: "10.0.0.7",
   port: 22,
+  through: [],
   forward: "web",
   spec: "R 8080:127.0.0.1:3000",
   kind: "remote",
@@ -336,4 +337,16 @@ test("a key held down from the card before, or repeating, answers nothing (#350)
   });
   expect(fresh.defaultPrevented).toBe(true);
   expect(ondecide).toHaveBeenCalledExactlyOnceWith("doNotOpen");
+});
+
+test("the workspace's words cannot turn what follows around, and the way to the device is named", async () => {
+  await show({
+    ...question,
+    name: "r1\u202E",
+    forward: "web\u202E",
+    through: ["10.0.0.1:22"],
+  });
+  expect(target.textContent).not.toContain("\u202E");
+  expect(target.querySelector("h2")?.textContent).toContain("r1\\u{202E}");
+  expect(target.textContent).toContain("10.0.0.7:22, through 10.0.0.1:22 to");
 });

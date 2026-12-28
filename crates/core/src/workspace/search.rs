@@ -17,6 +17,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -80,8 +81,16 @@ struct Entry {
     address: String,
     /// The name in lower case, to order hits.
     sort_key: String,
+    /// Its own.
     fields: Vec<Field>,
+    /// The tags of its folders.
+    inherited: FolderTags,
 }
+
+/// The tags of a folder and of those above it, a list for each folder that has
+/// any, shared by all the hosts below: a copy for each host would take the
+/// tags times the hosts.
+type FolderTags = Arc<Vec<Arc<Vec<Field>>>>;
 
 #[derive(Debug, Clone)]
 struct Field {
@@ -121,10 +130,15 @@ impl Fields {
 }
 
 impl Entry {
-    /// The best field `term` (in lower case) is part of: its score and index.
-    fn best(&self, term: &str) -> Option<(u32, usize)> {
+    fn all_fields(&self) -> impl Iterator<Item = &Field> {
         self.fields
             .iter()
+            .chain(self.inherited.iter().flat_map(|tags| tags.iter()))
+    }
+
+    /// The best field `term` (in lower case) is part of: its score and index.
+    fn best(&self, term: &str) -> Option<(u32, usize)> {
+        self.all_fields()
             .enumerate()
             .filter_map(|(index, field)| {
                 kind(&field.lower, term).map(|kind| (field.weight * KINDS + kind, index))
@@ -152,8 +166,7 @@ impl Entry {
                 .iter()
                 .any(|terms| terms.iter().all(|term| self.best(term).is_some())),
             Rule::Field { key, matcher } => self
-                .fields
-                .iter()
+                .all_fields()
                 .any(|field| field.key == *key && matcher.matches(field)),
         }
     }
@@ -230,60 +243,59 @@ impl Compiled {
 }
 
 /// Whether `text` matches `pattern`, where `*` stands for any text.
+/// Each text between two of them is taken where it first is, so the time grows
+/// with the length of `text` alone.
 fn glob(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let (mut p, mut t) = (0, 0);
-    // The last `*` seen, and where in the text it started matching.
-    let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
-        if p < pattern.len() && pattern[p] == '*' {
-            star = Some((p, t));
-            p += 1;
-        } else if p < pattern.len() && pattern[p] == text[t] {
-            p += 1;
-            t += 1;
-        } else if let Some((star_p, star_t)) = star {
-            p = star_p + 1;
-            t = star_t + 1;
-            star = Some((star_p, star_t + 1));
-        } else {
-            return false;
+    let Some((start, rest)) = pattern.split_once('*') else {
+        return pattern == text;
+    };
+    let (between, end) = rest.rsplit_once('*').unwrap_or(("", rest));
+    let Some(mut text) = text
+        .strip_prefix(start)
+        .and_then(|text| text.strip_suffix(end))
+    else {
+        return false;
+    };
+    between.split('*').all(|part| match text.find(part) {
+        Some(at) => {
+            text = &text[at + part.len()..];
+            true
         }
-    }
-    pattern[p..].iter().all(|&c| c == '*')
+        None => false,
+    })
 }
 
 /// The tags and platform `folder` passes down to its hosts and folders: its
 /// own over those it was given.
 fn passed_down<'a>(
     folder: &'a Folder,
-    inherited: &[String],
+    inherited: &FolderTags,
     inherited_platform: Option<&'a str>,
-) -> (Vec<String>, Option<&'a str>) {
+) -> (FolderTags, Option<&'a str>) {
     let platform = folder.settings.platform.as_deref().or(inherited_platform);
-    let mut tags = inherited.to_vec();
-    // A set, as for the fields of an entry (#502).
-    let mut seen: HashSet<&str> = inherited.iter().map(String::as_str).collect();
+    let mut own = Fields::default();
     for tag in &folder.tags {
-        if seen.insert(tag) {
-            tags.push(tag.clone());
-        }
+        own.push(TAG, tag, TAG_WEIGHT);
     }
-    (tags, platform)
+    if own.fields.is_empty() {
+        return (Arc::clone(inherited), platform);
+    }
+    let mut tags = Vec::clone(inherited);
+    tags.push(Arc::new(own.fields));
+    (Arc::new(tags), platform)
 }
 
 /// What the index keeps of `host`, with its folders' `tags` and `platform`.
 fn entry_of(
     host: &Host,
-    tags: &[String],
+    tags: &FolderTags,
     platform: Option<&str>,
     role_name: &impl Fn(&str) -> Option<String>,
 ) -> Entry {
     let mut fields = Fields::default();
     fields.push(NAME, &host.name, NAME_WEIGHT);
     fields.push(ADDRESS, &host.address, ADDRESS_WEIGHT);
-    for tag in host.tags.iter().chain(tags) {
+    for tag in &host.tags {
         fields.push(TAG, tag, TAG_WEIGHT);
     }
     // The role's name before its id, so that a word matching both shows
@@ -313,6 +325,7 @@ fn entry_of(
         address: host.address.clone(),
         sort_key: host.name.to_lowercase(),
         fields: fields.fields,
+        inherited: Arc::clone(tags),
     }
 }
 
@@ -321,14 +334,14 @@ impl SearchIndex {
     /// by id, when the workspace defines it.
     pub(super) fn build(tree: &Folder, role_name: impl Fn(&str) -> Option<String>) -> Self {
         let mut index = Self::default();
-        index.add(tree, &[], None, &role_name);
+        index.add(tree, &FolderTags::default(), None, &role_name);
         index
     }
 
     fn add(
         &mut self,
         folder: &Folder,
-        inherited: &[String],
+        inherited: &FolderTags,
         inherited_platform: Option<&str>,
         role_name: &impl Fn(&str) -> Option<String>,
     ) {
@@ -354,7 +367,7 @@ impl SearchIndex {
     ) -> bool {
         let (folder_path, _) = id.split();
         let mut folder = tree;
-        let (mut tags, mut platform) = passed_down(tree, &[], None);
+        let (mut tags, mut platform) = passed_down(tree, &FolderTags::default(), None);
         if !folder_path.is_empty() {
             let mut path = String::new();
             for segment in folder_path.split('/') {
@@ -411,12 +424,10 @@ impl SearchIndex {
                 address: entry.address.clone(),
                 matches: fields
                     .into_iter()
-                    .map(|index| {
-                        let field = &entry.fields[index];
-                        FieldMatch {
-                            field: field.key.to_string(),
-                            value: field.value.clone(),
-                        }
+                    .filter_map(|index| entry.all_fields().nth(index))
+                    .map(|field| FieldMatch {
+                        field: field.key.to_string(),
+                        value: field.value.clone(),
                     })
                     .collect(),
             })
@@ -457,5 +468,58 @@ impl SearchIndex {
             hosts,
             folders: folders.into_iter().collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn a_star_stands_for_any_text() {
+        for (pattern, text, matches) in [
+            ("r1", "r1", true),
+            ("r1", "r10", false),
+            ("", "", true),
+            ("*", "", true),
+            ("**", "r1", true),
+            ("r*", "r1", true),
+            ("*r", "r1", false),
+            ("ab*ba", "aba", false),
+            ("ab*ba", "abba", true),
+            ("*-core-*", "mad-core-1", true),
+            ("*-core-*", "mad-core", false),
+            ("a*b*c", "a-c-b-c", true),
+            ("a*b*c", "a-c-b", false),
+            ("*ab*ab", "ab", false),
+            ("*ab*ab", "xabab", true),
+            ("m*á*d", "m-á-d", true),
+        ] {
+            assert_eq!(glob(pattern, text), matches, "{pattern:?} {text:?}");
+        }
+        let began = Instant::now();
+        let long = "a".repeat(2_000_000);
+        assert!(!glob(&format!("*{long}b"), &long.repeat(2)));
+        assert!(!glob(&format!("*{long}b*"), &long.repeat(2)));
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_tags_of_a_folder_are_kept_once() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(temp.path().join(name), text).unwrap();
+        write("_folder.yaml", "tags: [spain, core]\n");
+        write("r1.yaml", "address: 192.0.2.1\ntags: [Core]\n");
+        write("r2.yaml", "address: 192.0.2.2\n");
+        let workspace = super::super::Workspace::open(temp.path()).unwrap();
+        let [one, two] = &workspace.index.entries[..] else {
+            panic!("two hosts");
+        };
+        assert!(Arc::ptr_eq(&one.inherited, &two.inherited));
+        let found = workspace.search("core", 10);
+        let values = found.hits.iter().map(|hit| hit.matches[0].value.as_str());
+        assert_eq!(values.collect::<Vec<_>>(), ["Core", "core"]);
     }
 }

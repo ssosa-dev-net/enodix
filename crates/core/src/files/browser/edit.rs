@@ -578,7 +578,8 @@ impl FileBrowsers {
         name: &str,
     ) -> Result<Vec<u8>, EditError> {
         let scratch = Scratch::new(&self.scratch_base())?;
-        let download = Transfer::download(remote, scratch.file());
+        let mut download = Transfer::download(remote, scratch.file());
+        download.scratch = true;
         let (added, watch) = self
             .add_with(id, vec![(name.to_owned(), download)], false, false)?
             .remove(0);

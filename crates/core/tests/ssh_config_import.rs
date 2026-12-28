@@ -1890,3 +1890,147 @@ fn lines_that_apply_to_very_many_hosts_are_listed_up_to_a_number() {
     let host = preview.hosts[0].host.as_ref().unwrap();
     assert_eq!(host.settings.forwards.len(), 200);
 }
+
+#[test]
+fn what_a_line_gives_to_many_hosts_has_a_limit() {
+    let many: String = (0..150_000).map(|n| format!(" r{n}")).collect();
+    let path = "x".repeat(4_000);
+    let (_temp, _root, workspace) = workspace();
+    let config = format!("User ann\nIdentityFile /{path}\nHost{many}\n");
+    let refused = SshConfigImport::new(SshConfig::parse(&config), "")
+        .preview(&workspace)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("more than 256 MB"), "{refused}");
+
+    // A value of any length is named by its start.
+    let names: String = (0..300).map(|n| format!(" r{n}")).collect();
+    let long = "1".repeat(1_000_000);
+    let hops = vec!["gw"; 33].join(",");
+    for (line, reason) in [
+        (format!("Port {long}"), "is not a port"),
+        (format!("HostName {long}"), "longer than"),
+        (format!("ProxyJump {long}%"), "longer than"),
+        (format!("ProxyJump {hops}"), "more than 32 hosts"),
+    ] {
+        let config = SshConfig::parse(&format!("{line}\nHost{names}\n"));
+        let preview = SshConfigImport::new(config, "")
+            .preview(&workspace)
+            .unwrap();
+        let failed = preview.hosts.iter().filter_map(|host| match &host.outcome {
+            PreviewOutcome::Fail { reason } => Some(reason.clone()),
+            _ => None,
+        });
+        let listed = preview
+            .skipped
+            .iter()
+            .filter_map(|entry| entry.reason.clone());
+        let reasons: Vec<String> = failed.chain(listed).collect();
+        assert_eq!(reasons.len(), 300);
+        assert!(reasons[0].contains(reason), "{}", reasons[0]);
+        assert!(reasons.iter().all(|reason| reason.len() < 1_000));
+        assert!(preview.skipped.iter().all(|entry| entry.name.len() < 1_000));
+    }
+}
+
+#[test]
+fn a_long_host_line_is_named_by_its_start_for_each_name_it_leaves_out() {
+    let temp = TempDir::new().unwrap();
+    let ssh = temp.path().join(".ssh");
+    fs::create_dir(&ssh).unwrap();
+    let names = |start: &str| -> String { (0..20_000).map(|n| format!(" {start}{n}")).collect() };
+    fs::write(
+        ssh.join("config"),
+        format!("Host{}\nInclude more\n", names("a")),
+    )
+    .unwrap();
+    fs::write(ssh.join("more"), format!("Host{}\n", names("b"))).unwrap();
+    let (_temp, _root, workspace) = workspace();
+    let config = SshConfig::read_in(&ssh.join("config"), &ssh).unwrap();
+    let preview = SshConfigImport::new(config, "")
+        .preview(&workspace)
+        .unwrap();
+    assert_eq!(preview.hosts.len(), 20_000);
+    let reason = preview.skipped[0].reason.as_deref().unwrap();
+    assert!(reason.contains("inside Host a0 a1 a2 "), "{reason}");
+    assert!(reason.contains("which b0 is not"), "{reason}");
+    let long = |entry: &&ReportEntry| entry.reason.as_ref().is_some_and(|r| r.len() > 1_000);
+    assert_eq!(preview.skipped.iter().filter(long).count(), 0);
+    assert_eq!(preview.skipped.len(), 10_001);
+}
+
+#[test]
+fn the_files_of_a_config_hold_so_much_in_all() {
+    let temp = TempDir::new().unwrap();
+    let ssh = temp.path().join(".ssh");
+    fs::create_dir(&ssh).unwrap();
+    fs::write(
+        ssh.join("config"),
+        format!("Include{}\n", " big".repeat(30)),
+    )
+    .unwrap();
+    let comment = format!("# {}\n", "x".repeat(4_000_000));
+    fs::write(ssh.join("big"), comment).unwrap();
+    let config = SshConfig::read_in(&ssh.join("config"), &ssh).unwrap();
+    let (_temp, _root, workspace) = workspace();
+    let preview = SshConfigImport::new(config, "")
+        .preview(&workspace)
+        .unwrap();
+    let read = preview.included.iter().filter(|e| e.reason.is_none());
+    assert_eq!(read.count(), 16);
+    let refused = preview.included[29].reason.as_deref().unwrap();
+    assert!(refused.contains("more than 64 MB in all"), "{refused}");
+}
+
+#[test]
+fn very_many_hosts_with_very_many_wildcards_are_refused_at_once() {
+    let names: String = (0..50_000).map(|n| format!(" r{n}")).collect();
+    let (_temp, _root, workspace) = workspace();
+    let started = Instant::now();
+    for more in [
+        "Host *x\n".repeat(50_000),
+        format!("Host{names}{}\n", " !*x".repeat(50_000)),
+        format!("Host *\n{}", "LogLevel INFO\n".repeat(50_000)),
+    ] {
+        let config = SshConfig::parse(&format!("Host{names}\n{more}"));
+        let refused = SshConfigImport::new(config, "").preview(&workspace);
+        let refused = refused.unwrap_err();
+        assert!(
+            matches!(refused, SshConfigImportError::TooLong),
+            "{refused}"
+        );
+    }
+    let lines = "x\n".repeat(3_000_000);
+    let refused = SshConfigImport::new(SshConfig::parse(&lines), "").preview(&workspace);
+    let refused = refused.unwrap_err();
+    assert!(
+        matches!(refused, SshConfigImportError::TooMuch(_)),
+        "{refused}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+#[test]
+fn very_many_ways_to_write_one_hop_are_told_apart_at_once() {
+    let user = |n: usize| -> String {
+        let letter = |(at, c): (usize, char)| match n >> at & 1 {
+            1 => c.to_ascii_uppercase(),
+            _ => c,
+        };
+        "administratorofall".char_indices().map(letter).collect()
+    };
+    let hosts: String = (0..30_000)
+        .map(|n| format!("Host r{n}\nProxyJump {}@gw\n", user(n)))
+        .collect();
+    let (_temp, _root, workspace) = workspace();
+    let started = Instant::now();
+    let preview = SshConfigImport::new(SshConfig::parse(&hosts), "")
+        .preview(&workspace)
+        .unwrap();
+    assert_eq!(preview.hosts.len(), 60_000);
+    assert_eq!(
+        preview.hosts[59_999].name,
+        format!("{}@gw-29999", user(29_999))
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+}

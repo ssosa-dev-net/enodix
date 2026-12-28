@@ -471,6 +471,29 @@ fn decode(blob: &[u8], scope: &str) -> Option<CredentialProfile> {
     (entry.scope == scope).then_some(entry.profile)
 }
 
+/// The scope an entry says it is of, a profile's or a secret's.
+fn scope_in(blob: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Of {
+        scope: String,
+    }
+    Some(serde_json::from_slice::<Of>(blob).ok()?.scope)
+}
+
+/// Refused where the entry at `target` is another scope's: Windows takes two
+/// names that differ only in letter case for one.
+fn of_this_scope(target: &str, scope: &str) -> Result<(), StoreError> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    match os::read(target)?.and_then(|blob| scope_in(&blob)) {
+        Some(other) if other != scope => Err(StoreError(format!(
+            "the keychain has a login of this name of the workspace {other}, whose identifier differs from this one's ({scope}) only in letter case, so nothing was changed. Give this workspace an identifier of its own (id in _workspace.yaml)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// A credential's secret as read or written here: JSON with passwords in
 /// it, wiped when dropped.
 type Blob = zeroize::Zeroizing<Vec<u8>>;
@@ -538,6 +561,7 @@ impl CredentialStore for KeychainStore {
 
     fn put(&self, scope: &str, profile: &CredentialProfile) -> Result<(), StoreError> {
         let blob = encode(scope, profile)?;
+        of_this_scope(&self.target(scope, &profile.name), scope)?;
         os::write(
             &self.target(scope, &profile.name),
             &profile.username,
@@ -547,7 +571,9 @@ impl CredentialStore for KeychainStore {
     }
 
     fn delete(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
-        Ok(os::delete(&self.target(scope, name))?)
+        let target = self.target(scope, name);
+        of_this_scope(&target, scope)?;
+        Ok(os::delete(&target)?)
     }
 
     fn secret_names(&self, scope: &str) -> Result<Vec<String>, StoreError> {
@@ -566,11 +592,14 @@ impl CredentialStore for KeychainStore {
 
     fn put_secret(&self, scope: &str, name: &str, value: &SecretValue) -> Result<(), StoreError> {
         let blob = encoded(&SecretEntryRef { scope, name, value })?;
+        of_this_scope(&self.secret_target(scope, name), scope)?;
         os::write(&self.secret_target(scope, name), name, &SECRET, &blob)
     }
 
     fn delete_secret(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
-        Ok(os::delete(&self.secret_target(scope, name))?)
+        let target = self.secret_target(scope, name);
+        of_this_scope(&target, scope)?;
+        Ok(os::delete(&target)?)
     }
 
     /// Fails on an entry under the prefix that cannot be read, so that a

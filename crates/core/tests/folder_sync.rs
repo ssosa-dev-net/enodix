@@ -533,6 +533,30 @@ async fn a_device_name_that_cannot_be_a_local_file_is_skipped_not_written() {
     assert_eq!(plan.skipped[0].path, "CON");
 }
 
+/// What a program acts on by itself does not come down with the others; what
+/// is here stays, and goes up as anything else.
+#[tokio::test]
+async fn gits_own_folder_and_shortcuts_do_not_come_down() {
+    let (local, remote) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    write_aged(&local.path().join("lab/.git/config"), b"mine", 5000);
+    write_aged(&remote.path().join("lab/.git/config"), b"theirs", 100);
+    write_aged(&remote.path().join("module/.git"), b"gitdir: x", 100);
+    write_aged(&remote.path().join("a.lnk"), b"x", 100);
+    write_aged(&remote.path().join("a.txt"), b"a", 100);
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    for (mode, delete) in [(SyncMode::Down, true), (SyncMode::Both, false)] {
+        let down = plan(&browsers, id, local.path(), mode, delete).await;
+        assert_eq!(names(&down.down), ["a.txt"]);
+        assert!(down.deletes.is_empty());
+        let mut skipped: Vec<_> = down.skipped.iter().map(|each| &each.path).collect();
+        skipped.sort();
+        assert_eq!(skipped, ["a.lnk", "lab/.git", "module/.git"]);
+    }
+    let up = plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    assert_eq!(names(&up.up), ["lab/.git/config"]);
+}
+
 #[tokio::test]
 async fn a_plan_is_used_once_and_over_scp_nothing_is_compared() {
     let local = TempDir::new().unwrap();

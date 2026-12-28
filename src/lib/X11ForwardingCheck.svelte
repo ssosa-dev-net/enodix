@@ -2,7 +2,9 @@
   import { tick } from "svelte";
   import { cardHold } from "./cardHold.svelte";
   import { giveToCard } from "./keys";
-  import type { X11Decision, X11Question } from "./session";
+  import { throughText, type X11Decision, type X11Question } from "./session";
+
+  import { visible, visibleName } from "./visible";
 
   interface Props {
     /** The question; a new question needs a new component. */
@@ -18,7 +20,7 @@
   const hold = cardHold();
   const live = $derived(ready && !hold.held);
 
-  const where = $derived(`${question.host} port ${question.port}`);
+  const where = $derived(visible(`${question.host} port ${question.port}`));
   let card: HTMLElement;
 
   // The terminal has focus; take it once the buttons work. The safe answer,
@@ -58,11 +60,12 @@
     tabindex="-1"
     onkeydown={keydown}
   >
-    <h2>Show windows from {question.name} on your screen?</h2>
+    <h2>Show windows from {visibleName(question.name)} on your screen?</h2>
     <p>
       The workspace's settings ask for {question.kind} X11 forwarding with
-      <code data-x11-question-where>{where}</code>: the windows of programs you
-      start there open here.
+      <code data-x11-question-where>{where}</code>{throughText(
+        question.through,
+      )}: the windows of programs you start there open here.
     </p>
     {#if question.kind === "limited"}
       <p data-x11-allows>

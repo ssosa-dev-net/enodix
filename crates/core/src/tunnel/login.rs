@@ -193,6 +193,17 @@ enum NotLoggedIn {
     Failed(String),
 }
 
+/// What the tunnel's own end offers a script: what [`crate::session::for_server`]
+/// does, without the key exchanges that take long to work out. Every SSH
+/// library of a script has one of the others.
+fn for_a_script() -> russh::Preferred {
+    use russh::kex;
+    let mut offered = crate::session::for_server();
+    let slow = [kex::DH_GEX_SHA256, kex::DH_G16_SHA512];
+    offered.kex.to_mut().retain(|name| !slow.contains(name));
+    offered
+}
+
 impl Device {
     pub(super) fn new(
         host: HostId,
@@ -218,7 +229,7 @@ impl Device {
                 methods: MethodSet::from(&[MethodKind::Password][..]),
                 auth_rejection_time_initial: Some(Duration::ZERO),
                 keys: vec![key],
-                preferred: crate::session::for_server(),
+                preferred: for_a_script(),
                 // A script may keep a session open and say nothing.
                 inactivity_timeout: None,
                 nodelay: true,

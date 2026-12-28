@@ -2,6 +2,7 @@
   // The Nornir import, in its tab (#71; one at a time, as the shell keeps
   // one previewed inventory): files, preview, report. The tree stays in
   // view beside it and updates when the import writes.
+  import FolderGives from "./FolderGives.svelte";
   import { giveToView } from "./keys";
   import { ImportState } from "./importState.svelte";
   import "./importView.css";
@@ -87,10 +88,35 @@
 
   const run = () => flow.run(() => runNornirImport(workspace, flow.confirmed));
 
+  /** The new folder that gives a host below it its port, if one does. */
+  function folderPort(folder: string): [string, number] | null {
+    for (const [path, { port }] of (flow.preview?.folderSettings ?? [])
+      .slice()
+      .reverse())
+      if (port !== null && `${folder}/`.startsWith(`${path}/`))
+        return [path, port];
+    return null;
+  }
+
+  /** A new folder with the port and platform it gets from its group. */
+  function newFolder(path: string): string {
+    const [, set] =
+      flow.preview?.folderSettings.find(([of]) => of === path) ?? [];
+    const values = [
+      ...(set?.port != null ? [`Port: ${set.port}`] : []),
+      ...(set?.platform != null ? [`Platform: ${set.platform}`] : []),
+    ];
+    return values.length ? `${path} (${values.join(", ")})` : path;
+  }
+
   function summary(entry: NornirPreviewHost): string {
     const host = entry.host;
     if (!host) return "";
     const { protocol } = host.settings;
+    const inherited =
+      host.settings.port === null && entry.outcome.kind === "create"
+        ? folderPort(host.folder)
+        : null;
     return [
       ...(protocol !== null
         ? [
@@ -100,6 +126,7 @@
           ]
         : []),
       ...(host.settings.port !== null ? [`Port: ${host.settings.port}`] : []),
+      ...(inherited ? [`Port: ${inherited[1]} (from ${inherited[0]})`] : []),
       ...host.fields.map(
         (f) => `${FIELD_LABELS[f.field] ?? f.field}: ${f.value}`,
       ),
@@ -184,6 +211,7 @@
             {/each}
           </select>
         </label>
+        <FolderGives folder={flow.target} several />
         <label class="note">
           <input
             type="checkbox"
@@ -225,7 +253,7 @@
       </p>
       {#if flow.preview.newFolders.length > 0}
         <p class="note" data-preview-folders>
-          New folders: {flow.preview.newFolders.join(", ")}
+          New folders: {flow.preview.newFolders.map(newFolder).join(", ")}
         </p>
       {/if}
       {#if flow.preview.skipped.length > 0}

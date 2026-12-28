@@ -1054,7 +1054,10 @@ async fn a_run_starts_only_as_its_safety_allows() {
             guard: CommandGuard::everywhere(),
             guard_outside_production: false,
         };
-        runs.start(&manager, id, plan, &permission, |_| {})
+        let may = runs.may_start(&manager, id, &plan, &permission);
+        let started = runs.start(&manager, id, plan, &permission, |_| {});
+        assert_eq!(may, started);
+        started
     };
     // Production asks, the preference off or not.
     assert_eq!(
@@ -2241,4 +2244,32 @@ async fn a_pager_pattern_that_matches_the_prompt_types_nothing_at_it() {
     ));
     let text = shown.text();
     assert!(text.ends_with("--More--\r\nr1# "), "{text:?}");
+}
+
+#[test]
+fn the_steps_of_a_workspace_have_a_number_of_patterns() {
+    let stops = |count: usize| {
+        let stops: String = (0..count).map(|n| format!("    - stop {n}\n")).collect();
+        format!("  stop:\n{stops}  steps: [show clock]\n")
+    };
+    let temp = TempDir::new().unwrap();
+    let open = |text: String| {
+        fs::write(temp.path().join(SNIPPETS_FILE), text).unwrap();
+        let workspace = Workspace::open(temp.path()).unwrap();
+        let problems: Vec<String> = workspace
+            .problems()
+            .iter()
+            .map(|problem| format!("{problem:?}"))
+            .collect();
+        (workspace.snippets().len(), problems)
+    };
+    let (kept, problems) = open(format!("A:\n{}B:\n{}", stops(1000), stops(1001)));
+    assert_eq!(kept, 1);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("at most 1000"), "{problems:?}");
+
+    let many: String = (0..6).map(|n| format!("S{n}:\n{}", stops(1000))).collect();
+    let (kept, problems) = open(many);
+    assert_eq!(kept, 5);
+    assert!(problems[0].contains("more than 5000"), "{problems:?}");
 }

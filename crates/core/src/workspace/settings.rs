@@ -391,11 +391,15 @@ impl WebLink {
 
     /// The URL with its variables filled from `values` (a host's: see
     /// [`super::ResolvedHost::variables`]). Values are inserted as they are.
+    /// It is at most [`MOST_IN_AN_ADDRESS`] long.
+    ///
+    /// [`MOST_IN_AN_ADDRESS`]: crate::template::MOST_IN_AN_ADDRESS
     pub fn fill(
         &self,
         values: &crate::template::Variables,
-    ) -> Result<String, crate::template::MissingVariables> {
-        crate::template::Template::parse(&self.url).fill(values)
+    ) -> Result<String, crate::template::Unfilled> {
+        let most = crate::template::MOST_IN_AN_ADDRESS;
+        crate::template::Template::parse(&self.url).fill_up_to(values, most)
     }
 }
 
@@ -1134,12 +1138,16 @@ pub(super) const MAY_REFUSE_BELOW: &str =
     "it names a jump host or a proxy, or may, so those hosts are not connected to over the \
      network either, unless something nearer sets its own";
 
+/// What it means for the hosts below that such a file names TLS for telnet.
+pub(super) const MAY_USE_TLS_BELOW: &str =
+    "it names `telnet_tls`, or may, so telnet runs inside TLS for those hosts, unless something \
+     nearer sets it";
+
 /// Whether the text of a folder settings file that cannot be read as YAML
-/// may set a jump host, and whether it may set a proxy (#620): it names
-/// the key somewhere. Unknown (`None`) counts as both.
-pub(super) fn may_set_a_way(text: Option<&str>) -> (bool, bool) {
-    let names = |key: &str| text.is_none_or(|text| text.contains(key));
-    (names(JUMP_HOST), names(PROXY))
+/// may set a jump host, a proxy (#620) or TLS for telnet: it names the key
+/// somewhere. Unknown (`None`) counts as all of them.
+pub(super) fn may_set_a_way(text: Option<&str>) -> [bool; 3] {
+    [JUMP_HOST, PROXY, TELNET_TLS].map(|key| text.is_none_or(|text| text.contains(key)))
 }
 
 /// `problem`, of one key of a folder settings file, and what it costs.

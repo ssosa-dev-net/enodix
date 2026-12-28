@@ -41,21 +41,26 @@
 //! file that cannot be read is never overwritten; it approves no folder
 //! (every workspace with an identifier asks) and holds no address.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::resolved_path;
+use crate::known_hosts::{self, Reader, SaveLock};
 use crate::names;
 use crate::workspace::{HostId, Workspace};
 
 /// The file's name inside the data folder.
 pub const FILE_NAME: &str = "login-places.json";
+
+/// How long a save waits for another program's (each takes milliseconds).
+const SAVE_WAIT: Duration = Duration::from_secs(2);
 
 /// How a stored login reaches its host (#131): over SSH (the profile logs
 /// in), or by answering the device's own login questions over telnet or on
@@ -228,7 +233,8 @@ impl fmt::Display for AddressChange {
             return write!(
                 f,
                 "the proxy login {} has not gone to a proxy from this computer before and would now go to the proxy {}",
-                self.name, self.now.address
+                self.name,
+                in_plain_letters(&self.now.address)
             );
         }
         let Some(was) = &self.was else {
@@ -236,7 +242,7 @@ impl fmt::Display for AddressChange {
                 f,
                 "{kind}{} at {} is new on this computer: the login of the profile {} has not gone to it from here before",
                 self.name,
-                place_text(&self.now, self.way, self.now.port != 22, false, false),
+                new_place_text(&self.now, self.way),
                 self.profile
             );
         };
@@ -244,7 +250,9 @@ impl fmt::Display for AddressChange {
             return write!(
                 f,
                 "the proxy login {} went to the proxy {} and would now go to the proxy {}",
-                self.name, was.address, self.now.address
+                self.name,
+                in_plain_letters(&was.address),
+                in_plain_letters(&self.now.address)
             );
         }
         let ways = self.way_before() != self.way;
@@ -260,23 +268,10 @@ impl fmt::Display for AddressChange {
         let jumps = was.other_jumps(&self.now);
         let place = |place: &LoginPlace, way: LoginWay| {
             let at = place_text(place, way, ports, ways, tls);
-            let mut through = Vec::new();
-            match place.jumps.as_deref() {
-                Some([one]) if jumps => through.push(format!("the jump host {one}")),
-                Some(all @ [_, ..]) if jumps => {
-                    through.push(format!("the jump hosts {}", all.join(", ")));
-                }
-                _ => {}
-            }
-            if let (Some(via), true) = (&place.via, proxies) {
-                through.push(format!("the proxy {via}"));
-            }
-            if !through.is_empty() {
-                format!("{at} through {}", through.join(" and "))
-            } else if proxies || jumps {
-                format!("{at} directly")
-            } else {
-                at
+            match through_text(place, jumps, proxies) {
+                Some(through) => format!("{at}{through}"),
+                None if proxies || jumps => format!("{at} directly"),
+                None => at,
             }
         };
         let moved = ways || !was.same(&self.now);
@@ -338,6 +333,61 @@ impl fmt::Display for AddressChange {
     }
 }
 
+/// What `place` is reached through, its jump hosts if `jumps` and its proxy
+/// if `proxies`: " through the jump host 10.0.0.9 and the proxy ...".
+fn through_text(place: &LoginPlace, jumps: bool, proxies: bool) -> Option<String> {
+    let mut through = Vec::new();
+    match place.jumps.as_deref() {
+        Some([one]) if jumps => through.push(format!("the jump host {}", in_plain_letters(one))),
+        Some(all @ [_, ..]) if jumps => {
+            through.push(format!(
+                "the jump hosts {}",
+                all.iter()
+                    .map(|jump| in_plain_letters(jump))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        _ => {}
+    }
+    if let (Some(via), true) = (&place.via, proxies) {
+        through.push(format!("the proxy {}", in_plain_letters(via)));
+    }
+    (!through.is_empty()).then(|| format!(" through {}", through.join(" and ")))
+}
+
+/// How `place` of a host not seen before reads: with nothing to compare it
+/// with, all that is not a plain SSH login is said.
+fn new_place_text(place: &LoginPlace, way: LoginWay) -> String {
+    let mut at = place_text(place, way, place.port != 22, false, false);
+    if way == LoginWay::Telnet {
+        at.push_str(if place.tls {
+            " over telnet with TLS"
+        } else {
+            " over telnet in clear"
+        });
+    }
+    at.push_str(&through_text(place, true, true).unwrap_or_default());
+    at
+}
+
+/// `address` with its host name in the letters of the internet's own names
+/// after it, if it has others: one may look like a letter it is not.
+fn in_plain_letters(address: &str) -> Cow<'_, str> {
+    if address.is_ascii() {
+        return address.into();
+    }
+    let names = address
+        .split(|c: char| c.is_whitespace() || "/:@[]".contains(c))
+        .filter(|name| !name.is_ascii())
+        .map(|name| match url::Host::parse(name) {
+            Ok(host) => host.to_string(),
+            Err(_) => "no valid host name".into(),
+        });
+    let names: Vec<String> = names.collect();
+    format!("{address} (in plain letters {})", names.join(", ")).into()
+}
+
 /// How `place` reached `way` reads: "10.0.0.1", "10.0.0.1 port 23", "over
 /// telnet at 10.0.0.1 port 23" (`ways`: the way is said), "the serial port
 /// COM3", "10.0.0.1 port 992 over TLS" (`tls`: whether TLS is said).
@@ -345,11 +395,10 @@ fn place_text(place: &LoginPlace, way: LoginWay, ports: bool, ways: bool, tls: b
     if way == LoginWay::Serial {
         return format!("the serial port {}", place.address);
     }
-    let mut at = if ports {
-        format!("{} port {}", place.address, place.port)
-    } else {
-        place.address.clone()
-    };
+    let mut at = in_plain_letters(&place.address).into_owned();
+    if ports {
+        at.push_str(&format!(" port {}", place.port));
+    }
     if tls {
         at.push_str(if place.tls { " over TLS" } else { " in clear" });
     }
@@ -614,8 +663,15 @@ pub(crate) struct KeptLogin {
 /// How a place is kept: a proxy login under its secret's name, as an SSH
 /// one with a name no host id has, so that a file read by a version
 /// before #127 still reads.
+///
+/// A host id ends as its file does, so a secret whose name does too gets a
+/// slash in front, which no host id has.
 fn kept_key(host: &HostId, way: LoginWay) -> (String, LoginWay) {
+    let name = host.as_str().to_ascii_lowercase();
     match way {
+        LoginWay::Proxy if name.ends_with(".yaml") || name.ends_with(".yml") => {
+            (format!("/proxy login {host}"), LoginWay::Ssh)
+        }
         LoginWay::Proxy => (format!("proxy login {host}"), LoginWay::Ssh),
         way => (host.to_string(), way),
     }
@@ -625,6 +681,14 @@ fn kept_key(host: &HostId, way: LoginWay) -> (String, LoginWay) {
 struct KeptFolder {
     workspace: String,
     folder: PathBuf,
+}
+
+impl KeptFolder {
+    /// Whether it is of the identifier `id`, in whatever letter case: the
+    /// Windows keychain does not tell the cases apart.
+    fn is_of(&self, id: &str) -> bool {
+        self.workspace.eq_ignore_ascii_case(id)
+    }
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -676,6 +740,9 @@ enum Store {
 #[derive(Clone)]
 pub struct LoginPlaces {
     store: Arc<Mutex<Store>>,
+    /// Those of the installed app, while its logins are used here
+    /// ([`Self::with_those_of`]).
+    lender: Option<Box<LoginPlaces>>,
 }
 
 impl fmt::Debug for LoginPlaces {
@@ -706,6 +773,19 @@ impl LoginPlaces {
     fn with(store: Store) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
+            lender: None,
+        }
+    }
+
+    /// The same for a data folder whose logins are still those of the
+    /// installed app: what `installed` keeps guards them here too. A folder
+    /// not approved there is not approved here, and a workspace first opened
+    /// here starts with the places of its hosts there. Only read, never
+    /// written.
+    pub fn with_those_of(self, installed: LoginPlaces) -> Self {
+        Self {
+            lender: Some(Box::new(installed)),
+            ..self
         }
     }
 
@@ -721,10 +801,7 @@ impl LoginPlaces {
     fn kept_or_error(&self) -> io::Result<Kept> {
         match &*self.lock() {
             Store::Memory(kept) => Ok(kept.clone()),
-            Store::File(file) => match read(file) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Kept::default()),
-                read => read,
-            },
+            Store::File(file) => read(file, Reader::Outside),
         }
     }
 
@@ -760,15 +837,14 @@ impl LoginPlaces {
                 Ok(())
             }
             Store::File(file) => {
-                let mut kept = match read(file) {
-                    Ok(kept) => kept,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Kept::default(),
-                    // Never overwrite a file that cannot be read.
-                    Err(error) => return Err(error),
-                };
+                // The app and `enodix-cli` may both save: each starts from
+                // what the other wrote.
+                let _alone = SaveLock::take(file, SAVE_WAIT)?;
+                // Never overwrite a file that cannot be read.
+                let mut kept = read(file, Reader::Saving)?;
                 change(&mut kept);
                 let text = serde_json::to_string_pretty(&kept).map_err(io::Error::other)?;
-                crate::known_hosts::write_atomically(file, &text)
+                known_hosts::write_atomically(file, &text)
             }
         }
     }
@@ -841,7 +917,14 @@ impl LoginPlaces {
         if noted && filled.is_empty() && !now.hosts.iter().any(gone) {
             return Ok(());
         }
-        let sightings = if noted {
+        let lent = match &self.lender {
+            Some(lender) if !noted => lender.kept_or_error()?,
+            _ => Kept::default(),
+        };
+        // Known to the installed app, whose logins these are: a host it has
+        // not seen waits here too.
+        let known_there = lent.noted.contains(&scope);
+        let sightings = if noted || known_there {
             Vec::new()
         } else {
             super::sightings(workspace, &ids)
@@ -864,6 +947,14 @@ impl LoginPlaces {
                     .any(|kept| kept.workspace == scope && kept.host == sighting.host.as_str());
                 if !known {
                     kept.hosts.push(KeptHost::sighted(&scope, sighting));
+                }
+            }
+            for host in lent.hosts {
+                let known = |kept: &KeptHost| {
+                    kept.workspace == scope && kept.host == host.host && kept.way == host.way
+                };
+                if known_there && host.workspace == scope && !kept.hosts.iter().any(known) {
+                    kept.hosts.push(host);
                 }
             }
             kept.noted.push(scope.clone());
@@ -1077,6 +1168,12 @@ impl LoginPlaces {
         let Some(id) = workspace.id() else {
             return FolderAccess::Approved;
         };
+        if let Some(lender) = &self.lender {
+            let there = lender.folder_access(workspace);
+            if there != FolderAccess::Approved {
+                return there;
+            }
+        }
         let here = resolved_path(workspace.root());
         let Ok(kept) = self.kept_or_error() else {
             // A file that cannot be read approves nothing: ask (and the
@@ -1089,7 +1186,7 @@ impl LoginPlaces {
         let approved: Vec<PathBuf> = kept
             .folders
             .into_iter()
-            .filter(|kept| kept.workspace == id)
+            .filter(|kept| kept.is_of(id))
             .map(|kept| kept.folder)
             .collect();
         if approved.is_empty() || approved.contains(&here) {
@@ -1113,12 +1210,12 @@ impl LoginPlaces {
             if !kept
                 .folders
                 .iter()
-                .any(|kept| kept.workspace == id && kept.folder == here)
+                .any(|kept| kept.is_of(id) && kept.folder == here)
             {
                 // Another copy may have kept one meanwhile: only the first.
                 let mut first = true;
                 self.update(|kept| {
-                    if kept.folders.iter().any(|kept| kept.workspace == id) {
+                    if kept.folders.iter().any(|kept| kept.is_of(id)) {
                         first = false;
                         return;
                     }
@@ -1146,7 +1243,7 @@ impl LoginPlaces {
             if !kept
                 .folders
                 .iter()
-                .any(|kept| kept.workspace == id && kept.folder == here)
+                .any(|kept| kept.is_of(id) && kept.folder == here)
             {
                 kept.folders.push(KeptFolder {
                     workspace: id.to_owned(),
@@ -1211,7 +1308,10 @@ impl KeptOfScope<'_> {
     }
 }
 
-fn read(file: &Path) -> io::Result<Kept> {
-    let text = fs::read_to_string(file)?;
+/// What `file` holds: nothing if there is none.
+fn read(file: &Path, reader: Reader) -> io::Result<Kept> {
+    let Some(text) = known_hosts::read(file, reader, SAVE_WAIT)? else {
+        return Ok(Kept::default());
+    };
     serde_json::from_str(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }

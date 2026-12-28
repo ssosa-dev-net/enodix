@@ -496,6 +496,7 @@ async fn a_host_asking_for_forwarding_asks_before_anything_reaches_the_device() 
             name: "r1".into(),
             host: "127.0.0.1".into(),
             port: server.port(),
+            through: Vec::new(),
         }
     );
     // Unanswered, nothing goes on: no connection, no agent request.
@@ -667,6 +668,40 @@ async fn always_forwarding_is_remembered_for_that_host_at_that_address() {
     let (_r1, mut r1) = open_host(&again, &lab, "r1.yaml", &agent);
     let question = agent_question(&mut r1).await;
     assert_eq!(question.port, moved.port());
+}
+
+/// The same address behind a jump host can be another machine.
+#[tokio::test]
+async fn always_forwarding_covers_the_way_to_the_host() {
+    let server = TestSshServer::start().await;
+    let agent = TestAgent::start(&[server.client_key().clone()]).await;
+    let mut lab = asking_lab(&server);
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab, "r1.yaml", &agent);
+    agent_question(&mut events).await;
+    manager
+        .decide_agent_forwarding(id, AgentForwardingDecision::AlwaysForward)
+        .unwrap();
+    logged_in(&mut events).await;
+
+    for (file, text) in [
+        ("bastion.yaml", host(&server, "frr", "")),
+        (
+            "r1.yaml",
+            host(
+                &server,
+                "frr",
+                "agent_forwarding: true\njump_host: bastion.yaml\n",
+            ),
+        ),
+    ] {
+        fs::write(lab.root().join(file), text).unwrap();
+    }
+    assert!(lab.workspace.refresh().unwrap());
+    let (_id, mut events) = open_host(&manager, &lab, "r1.yaml", &agent);
+    let question = agent_question(&mut events).await;
+    assert_eq!(question.through, [format!("127.0.0.1:{}", server.port())]);
 }
 
 #[tokio::test]

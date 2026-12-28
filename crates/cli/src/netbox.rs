@@ -20,7 +20,7 @@
 
 use std::path::PathBuf;
 
-use enodix_core::credentials::{LoginPlaces, Secrets};
+use enodix_core::credentials::Secrets;
 use enodix_core::import::netbox::{
     visible, Flavor, NetBoxApply, NetBoxFilters, NetBoxPreview, NetBoxQuery, NetBoxSync,
 };
@@ -28,7 +28,7 @@ use enodix_core::import::{ImportReport, PreviewOutcome};
 use enodix_core::job::script::ScriptTargets;
 use serde::Serialize;
 
-use crate::credentials::{open_store, open_workspace};
+use crate::credentials::{data_folder, login_places, open_store, open_workspace};
 use crate::{
     option_and_value, option_value, print_pretty, set_once, unknown_option, Failure,
     END_OF_OPTIONS, NAME,
@@ -73,7 +73,7 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
     }
     let token = {
         let store = open_store()?;
-        let places = LoginPlaces::in_data_folder(&crate::credentials::data_folder()?);
+        let places = login_places(&data_folder()?);
         Secrets::new(store.store(), &workspace)
             .with_places(&places, &workspace)
             .get(options.secret)

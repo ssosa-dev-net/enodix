@@ -77,6 +77,8 @@ export interface DialogRequest {
   /** Lines shown in a scrolling list below the message (files, hosts). */
   list?: string[];
   fields: DialogField[];
+  /** The folder a new host goes to: what it takes from there is shown. */
+  hostIn?: string;
   confirm: string;
   danger?: boolean;
   /** The `keyMark` at the user's action, for a question that waits for an
@@ -1360,6 +1362,7 @@ export function newHost(folder: string) {
       { name: "name", label: "Name", value: "" },
       { name: "address", label: "Management address", value: "" },
     ],
+    hostIn: folder,
     confirm: "Create",
     onconfirm: ({ name, address }) =>
       inDialog(async () => {
@@ -1394,6 +1397,7 @@ export function saveQuickHost(
       { name: "name", label: "Name", value: suggested },
       { name: "address", label: "Management address", value: quick.address },
     ],
+    hostIn: folder,
     confirm: "Save",
     onconfirm: ({ name, address }) =>
       inDialog(async () => {

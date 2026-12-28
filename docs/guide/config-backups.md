@@ -277,13 +277,16 @@ masked:
   `pre-shared-key`, MACsec `cak`), `private-key`, `secret-key`,
   `preshared-key`, `shared-key` and `passphrase`, WireGuard's `PrivateKey`, Junos `encrypted-password` and
   `ascii-text`, any `<word>-password` or `-secret`, `password=<value>`, and
-  a password in a URL (`ftp://user:<masked>@host/`) or before the `@` of a
+  a password in a URL (`ftp://user:<masked>@host/`, also without a user) or before the `@` of a
   mail server (`mail-server user:<masked>@host`, also in an EEM applet or
   variable);
 - EEM variables whose name ends in `password`, `secret` or the like, the
   `static-wep-key` of a WLAN, the `token` of a `parameter-map type umbrella
-  global`, and the name of a Junos `snmp trap-group`, which its traps carry as
+  global`, the community of an `rmon event ... trap` and of a Junos SNMP
+  proxy, and the name of a Junos `snmp trap-group`, which its traps carry as
   their community;
+- the same commands as names of a JSON output (`show running-config | json`
+  of Arista EOS);
 - any hash: `$1$`, `$5$`, `$6$`, `$8$`, `$9$`, `$y$`, `$2b$`, SR Linux
   `$aes1$`;
 - blocks of several lines: everything between a `-----BEGIN ...-----` line
@@ -515,8 +518,8 @@ secrets masked (see [Mask secrets](#mask-secrets)).
   backup at a time per port, and the job logs out at the end when the
   platform has a logout command.
 - A backup cannot be saved as a job (see [Jobs](jobs.md#saved-jobs)).
-- An all-digit `key 123456` alone on a line in a TACACS+ block is not masked:
-  a number alone is a key chain id.
+- An all-digit `key 123456` alone on a line is masked only in a `tacacs server`
+  or `radius server` block: elsewhere a number alone is a key chain id.
 - Versions are deleted only by the retention settings above, and are not
   encrypted or masked; delete the files yourself if you need to. **Check the
   logs** then names them as

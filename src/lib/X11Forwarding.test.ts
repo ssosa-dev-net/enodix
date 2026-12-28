@@ -20,7 +20,14 @@ const find = (selector: string) =>
 
 async function ask(kind: X11Kind) {
   const ondecide = vi.fn<(decision: X11Decision) => void>();
-  const question = { id: 4, name: "r1", host: "192.0.2.1", port: 22, kind };
+  const question = {
+    id: 4,
+    name: "r1",
+    host: "192.0.2.1",
+    port: 22,
+    through: [],
+    kind,
+  };
   shown = mount(X11ForwardingCheck, {
     target: document.body,
     props: { question, ready: true, ondecide },

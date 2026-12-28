@@ -1389,3 +1389,172 @@ async fn anti_idle_waits_while_a_script_s_text_stands_on_the_line() {
     let text = shown.text();
     assert!(text.ends_with("show"), "{text:?}");
 }
+
+/// Two questions of one run for one session, both answered yes: the hold of
+/// the first stays, with what it has not read and the send going on in it.
+#[tokio::test]
+async fn a_second_grant_of_a_session_keeps_the_hold_the_run_has() {
+    let mut lab = Lab::new();
+    let (r1, shown) = lab.open("r1", None).await;
+    let (_grant, run) = lab.run();
+    let ask = |lab: &Lab| {
+        let (scripts, asking) = (lab.scripts.clone(), run.clone());
+        tokio::spawn(async move { scripts.ask(&asking, &[]).await })
+    };
+    let first = ask(&lab);
+    let question = lab.question().await;
+    // The second looked at what the run holds before the first is answered.
+    lab.on_look(0, || std::thread::sleep(Duration::from_millis(1000)));
+    let second = ask(&lab);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(lab.scripts.answer_question(question.id, true, &[r1]));
+    first.await.unwrap().unwrap();
+    lab.scripts
+        .send(&run, r1, "echo early", true)
+        .await
+        .unwrap();
+    shown.shows("echo early").await;
+    let question = lab.question().await;
+    assert!(lab.scripts.answer_question(question.id, true, &[r1]));
+    let granted = second.await.unwrap().unwrap();
+    assert_eq!(granted.len(), 1);
+    let read = lab.scripts.read(&run, r1).await.unwrap();
+    assert!(read.text.contains("echo early"), "{read:?}");
+}
+
+/// A key a pager took is not on the device's line, though the script sent it.
+#[tokio::test]
+async fn a_command_after_a_key_that_a_pager_takes_asks() {
+    for before in [&["q", "rel"][..], &["qrel"], &["  ", " qrel"]] {
+        let mut lab = Lab::new();
+        let (r1, _) = lab.open("r1", Some(Environment::Lab)).await;
+        let (_grant, run) = lab.run();
+        lab.granted(&run, &["r1"]).await;
+        for text in before {
+            lab.scripts.send(&run, r1, text, false).await.unwrap();
+        }
+        let (scripts, sending) = (lab.scripts.clone(), run.clone());
+        let task = tokio::spawn(async move { scripts.send(&sending, r1, "oad", true).await });
+        let question = asked(&mut lab, &task).await.expect("it asks");
+        let ScriptAsk::Send { guarded, .. } = &question.ask else {
+            panic!("{question:?}");
+        };
+        assert_eq!(guarded[0].line, "reload", "{guarded:?}");
+        lab.scripts.answer_question(question.id, false, &[]);
+        assert!(refusal(task.await.unwrap()).contains("said no"));
+    }
+    // However many pages went by before.
+    let mut lab = Lab::new();
+    let (r1, _) = lab.open("r1", Some(Environment::Lab)).await;
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    for _ in 0..300 {
+        lab.scripts.send(&run, r1, " ", false).await.unwrap();
+    }
+    lab.scripts.no_line_left(r1).expect("blanks join no line");
+    for key in "q".repeat(300).chars().chain("reloa".chars()) {
+        let key = key.to_string();
+        lab.scripts.send(&run, r1, &key, false).await.unwrap();
+    }
+    let (scripts, sending) = (lab.scripts.clone(), run.clone());
+    let task = tokio::spawn(async move { scripts.send(&sending, r1, "d", true).await });
+    let question = asked(&mut lab, &task).await.expect("it asks");
+    lab.scripts.answer_question(question.id, false, &[]);
+    assert!(refusal(task.await.unwrap()).contains("said no"));
+    // With more sends than are looked at, any line asks at its Enter.
+    let (scripts, sending) = (lab.scripts.clone(), run.clone());
+    let task = tokio::spawn(async move { scripts.send(&sending, r1, " x", true).await });
+    let question = asked(&mut lab, &task).await.expect("it asks");
+    lab.scripts.answer_question(question.id, false, &[]);
+    assert!(refusal(task.await.unwrap()).contains("said no"));
+    // An ordinary line typed in two sends does not.
+    let mut lab = Lab::new();
+    let (r1, _) = lab.open("r1", Some(Environment::Lab)).await;
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    lab.scripts
+        .send(&run, r1, "show reload", false)
+        .await
+        .unwrap();
+    lab.scripts.send(&run, r1, "", true).await.unwrap();
+    assert!(lab.questions.try_recv().is_err(), "nobody was asked");
+}
+
+#[tokio::test]
+async fn steps_do_not_start_behind_what_a_script_left_on_the_line() {
+    let mut lab = Lab::new();
+    let (r1, _) = lab.open("r1", Some(Environment::Lab)).await;
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    lab.scripts.send(&run, r1, "reload ", false).await.unwrap();
+    let refused = lab.scripts.before_steps(r1).unwrap_err();
+    assert!(refused.contains("reload "), "{refused}");
+    // The user clears the line: they start, and the script holds it no more.
+    lab.scripts.user_wrote(&[r1], b"\x03");
+    lab.scripts.before_steps(r1).unwrap();
+    let refused = refusal(lab.scripts.send(&run, r1, "show clock", true).await);
+    assert!(refused.contains("snippet steps"), "{refused}");
+}
+
+/// Looks that nobody waits for any more do not pile up: the next waits for
+/// its turn, within its own time.
+#[tokio::test]
+async fn an_expect_waits_for_the_look_before_it_within_its_time() {
+    let mut lab = Lab::new();
+    let (r1, shown) = lab.open("r1", None).await;
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    for number in 0..4 {
+        let line = format!("echo {}{number}end\r", "x".repeat(2000));
+        lab.manager.write(r1, line.into_bytes()).unwrap();
+        shown.shows(&format!("{number}end")).await;
+    }
+    let expect = |pattern: &'static str| {
+        let (scripts, run) = (lab.scripts.clone(), run.clone());
+        async move {
+            let timeout = Some(Duration::from_secs(1));
+            scripts.expect(&run, r1, pattern, timeout).await
+        }
+    };
+    let slow = "/[ -~\\n]{4000}[^ -~\\n]/";
+    assert!(refusal(expect(slow).await).contains("waited 1 s"));
+    // The look goes on, and this one, which would find its text, waits.
+    let started = Instant::now();
+    assert!(refusal(expect("0end").await).contains("waited 1 s"));
+    assert!(started.elapsed() < Duration::from_secs(4));
+    // Once it is over, it is found.
+    let until = Instant::now() + Duration::from_secs(60);
+    while expect("0end").await.is_err() {
+        assert!(Instant::now() < until, "never found");
+    }
+}
+
+/// The agent serves the logins of other programs on the same thread.
+#[tokio::test]
+async fn a_large_pattern_leaves_the_thread_to_others() {
+    let mut lab = Lab::new();
+    let (r1, shown) = lab.open("r1", None).await;
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    for number in 0..4 {
+        let line = format!("echo {}{number}end", "x".repeat(2000));
+        lab.manager
+            .write(r1, format!("{line}\r").into_bytes())
+            .unwrap();
+        shown.shows(&format!("{number}end")).await;
+    }
+    let (scripts, waiting) = (lab.scripts.clone(), run.clone());
+    let task = tokio::spawn(async move {
+        let pattern = "/[ -~\\n]{4000}[^ -~\\n]/";
+        let timeout = Some(Duration::from_secs(1));
+        scripts.expect(&waiting, r1, pattern, timeout).await
+    });
+    let mut longest = Duration::ZERO;
+    while !task.is_finished() {
+        let before = Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        longest = longest.max(before.elapsed());
+    }
+    assert!(refusal(task.await.unwrap()).contains("waited 1 s"));
+    assert!(longest < Duration::from_millis(500), "{longest:?}");
+}

@@ -389,7 +389,7 @@ test("the panel keeps the keyboard once the server was stopped", () => {
   expect(focused().dataset.dialog).toBe("tftp");
 });
 
-const DEVICE = { id: 1, name: "r1", host: "192.0.2.7", port: 22 };
+const DEVICE = { id: 1, name: "r1", host: "192.0.2.7", port: 22, through: [] };
 /** What a session in a pane asks by itself, or late. */
 const CARDS: [string, Component<any>, Record<string, unknown>][] = [
   [

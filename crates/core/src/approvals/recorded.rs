@@ -75,6 +75,8 @@ fn covers(kind: ApprovalKind, value: &Value) -> Map<String, Value> {
         ApprovalKind::ProxyCommand => &["program", "sha256"],
         // Not the `text`, nor its `sha256`.
         ApprovalKind::AntiIdleText | ApprovalKind::BreakSequence => &[],
+        // Not the `text`, which can hold a secret, nor its `sha256`.
+        ApprovalKind::LocalSnippet => &["name"],
         ApprovalKind::Retention => &["workspace", "host", "kind", "value"],
         ApprovalKind::FileJob => &[
             "workspace",

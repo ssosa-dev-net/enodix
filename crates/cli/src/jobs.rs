@@ -39,7 +39,7 @@
 
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{ConfigStore, GitOutcome, SaveOutcome};
-use enodix_core::credentials::{LoginPlaces, Profiles};
+use enodix_core::credentials::Profiles;
 use enodix_core::data_folders;
 use enodix_core::import::netbox::visible;
 use enodix_core::inventory::Limit;
@@ -57,7 +57,8 @@ use enodix_core::workspace::{HostId, Workspace, JOBS_FILE};
 use serde::Serialize;
 
 use crate::credentials::{
-    approval_to_print, data_folder, local_folder, open_store, open_store_unasked, open_workspace,
+    approval_to_print, data_folder, local_folder, login_places, open_store, open_store_unasked,
+    open_workspace,
 };
 use crate::logs::Recording;
 use crate::{
@@ -589,7 +590,7 @@ fn unattended(
     let profiles = Profiles::new(store.store(), &workspace)
         .for_command_line()
         .with_shared_jumps(&jumps)
-        .with_places(LoginPlaces::in_data_folder(&settings))
+        .with_places(login_places(&settings))
         // A proxy command runs only if this user approved it in the app
         // (#127): never asked here.
         .with_approvals(Approvals::in_data_folder(&settings))

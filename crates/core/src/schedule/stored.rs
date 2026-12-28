@@ -119,9 +119,11 @@ pub fn new_schedule_id() -> String {
 }
 
 /// Whether `text` can name a schedules file: a workspace id (letters,
-/// digits, `-` and `_`, at most 64).
+/// digits, `-` and `_`, at most 64), but not the one that would name
+/// [`REGISTERED_FILE`] (Windows ignores the case).
 fn is_workspace_id(text: &str) -> bool {
     !text.is_empty()
+        && !format!("{text}.yaml").eq_ignore_ascii_case(REGISTERED_FILE)
         && text.len() <= 64
         && text
             .bytes()
@@ -225,7 +227,7 @@ impl ScheduleStore {
             .flatten()
             .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
             .filter_map(|name| name.strip_suffix(".yaml").map(str::to_string))
-            .filter(|name| is_workspace_id(name) && format!("{name}.yaml") != REGISTERED_FILE)
+            .filter(|name| is_workspace_id(name))
             .collect();
         names.sort();
         for workspace in names {
@@ -363,4 +365,23 @@ fn write_yaml<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
         let _ = fs::remove_file(&temporary);
         write_error(path, &error)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_workspace_s_schedules_are_kept_in_the_record_of_tasks() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let store = ScheduleStore::new(temp.path());
+        let ids = [new_schedule_id()];
+        store.record_registered(&ids).unwrap();
+        for id in ["registered", "Registered"] {
+            let refused = Err(StoreError::WorkspaceId(id.into()));
+            assert_eq!(store.keep(id, &[]), refused);
+        }
+        assert_eq!(store.registered().unwrap(), ids);
+        assert!(store.keep("registered-2", &[]).is_ok());
+    }
 }

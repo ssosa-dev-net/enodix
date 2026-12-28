@@ -374,6 +374,33 @@ fn a_record_that_was_away_is_told_later() {
     assert_eq!(fs::read_dir(notes).unwrap().count(), 0);
 }
 
+/// Who can write the config history can write a note: it leads to no share.
+#[test]
+fn a_note_that_names_a_share_is_not_followed() {
+    let place = place(&["r1.yaml"]);
+    place.back_up("r1.yaml", "one\n");
+    place.back_up("r1.yaml", "two\n");
+    assert!(place.check().passed);
+    let away = place.temp.path().join("away");
+    fs::rename(&place.logs, &away).unwrap();
+    fs::write(&place.logs, "in the way").unwrap();
+    place.keep_only("r1.yaml", 1);
+    let notes = place.configs.root().join(".record/untold");
+    let names = |folder: &str| {
+        let file = fs::read_dir(&notes).unwrap().next().unwrap().unwrap();
+        let mut note: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+        note["logFolder"] = json!(folder);
+        fs::write(file.path(), note.to_string()).unwrap();
+        place.configs.tell_waiting();
+        assert!(wait_until_recorded(&away, LONG));
+        lines(&away, "versionsDeleted").len()
+    };
+    let away = away.to_str().unwrap();
+    // The same folder, written as one on a share is.
+    assert_eq!(names(&format!("/{away}")), 0);
+    assert_eq!(names(away), 1);
+}
+
 /// One record tells of a workspace's versions at a time. The one before says
 /// what it knows, and does not call missing what it was not told of.
 #[test]

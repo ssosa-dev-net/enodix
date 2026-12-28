@@ -5,7 +5,7 @@ use crate::fuzzing::{pieces, Script};
 
 /// The narrowest and the widest the terminal has been. The rows of a line
 /// stay when the terminal is widened, and can then be filled to the new
-/// width: only without a resize is a line no longer than [`MAX_COLUMNS`].
+/// width.
 struct Widths {
     narrowest: usize,
     widest: usize,
@@ -13,7 +13,7 @@ struct Widths {
 
 impl Widths {
     fn longest_line(&self) -> usize {
-        MAX_COLUMNS / self.narrowest * self.widest + 1
+        MAX_COLUMNS.div_ceil(self.narrowest) * self.widest + 1
     }
 
     fn now(&mut self, columns: usize) {

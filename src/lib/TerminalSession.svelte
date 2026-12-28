@@ -130,6 +130,7 @@
   import Ellipsis from "@lucide/svelte/icons/ellipsis";
   import Search from "@lucide/svelte/icons/search";
   import { onFontPart } from "./fonts";
+  import { visibleName } from "./visible";
   import { TRANSPORT_NAMES } from "./ways";
   import NegotiationFailure from "./NegotiationFailure.svelte";
   import PasteConfirm from "./PasteConfirm.svelte";
@@ -2762,7 +2763,9 @@
     currentSize = size;
     markReconnect = () =>
       terminal.write("\r\n\x1b[2m--- reconnecting ---\x1b[0m\r\n");
-    noteReconnect = (note) => terminal.write(`\x1b[2m${note}\x1b[0m\r\n`);
+    // It names hosts and profiles, which the workspace's author wrote.
+    noteReconnect = (note) =>
+      terminal.write(`\x1b[2m${visibleName(note)}\x1b[0m\r\n`);
     // Input the core did not send (a paste whose plan is gone or whose
     // session changed, text that is no typing) is said here (#116).
     const stopRefused = onInputRefused((refused) => {
@@ -3695,10 +3698,11 @@
       </SessionBar>
     {/if}
     {#if backup?.kind === "asking"}
+      {@const question = backup.question}
       <LoginBackupCheck
-        question={backup.question}
+        {question}
         ondecide={(decision) => {
-          session?.decideLoginBackup(decision);
+          session?.decideLoginBackup(question.id, decision);
           xterm?.focus();
         }}
       />

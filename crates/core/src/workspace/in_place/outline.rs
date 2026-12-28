@@ -126,8 +126,8 @@ impl<'t> Outline<'t> {
             // Only in a directive (`%TAG ! a#b`) does a `#` follow a letter.
             let starts = hash == range.start
                 || !self.text[..hash].ends_with(|c: char| c.is_alphanumeric() || c == '_');
-            let end = line_text_end(self.text, hash).min(range.end);
             if starts {
+                let end = line_text_end(self.text, hash).min(range.end);
                 comments.push(self.text[hash..end].trim_end());
                 at = end;
             } else {

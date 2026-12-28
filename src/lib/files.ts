@@ -192,6 +192,9 @@ export interface FolderPlan {
   /** Folders to make, the top one included (none over SCP). */
   folders: number;
   bytes: number;
+  /** The hidden files and folders a download brings, the first 200. */
+  hidden: string[];
+  hiddenCount: number;
   skipped: Skipped[];
   /** How many in all; `skipped` holds the first 200. */
   skippedCount: number;

@@ -1,7 +1,7 @@
 //! A configuration as the checks read it: its lines, what is inside which,
 //! and whether a pattern of a rule matches one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// What a rule looks for: words, matched against a whole line, ignoring case
 /// and how the words are spaced. A `*` that stands alone is any number of
@@ -150,18 +150,39 @@ pub(super) struct Block {
 fn turn_off(lines: &mut [Line]) {
     let (set, deactivate): (Vec<char>, Vec<char>) =
         ("set".chars().collect(), "deactivate".chars().collect());
-    let off: HashSet<Vec<Vec<char>>> = lines
+    // The paths as a tree, so that a line is read once however long it is:
+    // where a word leads from a place (0 is the start), and the places where
+    // a path ends.
+    let mut steps: HashMap<(usize, &[char]), usize> = HashMap::new();
+    let mut ends = HashSet::new();
+    for line in lines
         .iter()
         .filter(|line| line.indent == 0 && line.words.first() == Some(&deactivate))
         .filter(|line| line.words.len() > 1)
-        .map(|line| line.words[1..].to_vec())
-        .collect();
-    if off.is_empty() {
+    {
+        let mut at = 0;
+        for word in &line.words[1..] {
+            let new = steps.len() + 1;
+            at = *steps.entry((at, word)).or_insert(new);
+        }
+        ends.insert(at);
+    }
+    if ends.is_empty() {
         return;
     }
-    for line in lines {
-        if line.words.first() == Some(&set) {
-            line.inactive = (1..line.words.len()).any(|to| off.contains(&line.words[1..=to]));
-        }
+    let is_off = |line: &Line| {
+        let mut at = 0;
+        line.words.first() == Some(&set)
+            && line.words[1..]
+                .iter()
+                .map_while(|word| {
+                    at = *steps.get(&(at, word.as_slice()))?;
+                    Some(at)
+                })
+                .any(|at| ends.contains(&at))
+    };
+    let off: Vec<bool> = lines.iter().map(is_off).collect();
+    for (line, off) in lines.iter_mut().zip(off) {
+        line.inactive = off;
     }
 }

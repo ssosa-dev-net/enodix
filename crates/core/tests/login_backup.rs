@@ -872,7 +872,9 @@ async fn the_first_backup_on_login_of_a_host_asks_and_sends_nothing_before_the_a
     assert_eq!(server.shell_requests(), 1);
     assert!(site.versions().is_empty());
 
-    site.gate.decide(id, LoginBackupDecision::Always).unwrap();
+    site.gate
+        .decide_question(id, asked.id, LoginBackupDecision::Always)
+        .unwrap();
     assert_eq!(
         next_backup_event(&mut events, &mut seen).await,
         LoginBackupOutcome::Started
@@ -884,7 +886,8 @@ async fn the_first_backup_on_login_of_a_host_asks_and_sends_nothing_before_the_a
     assert!(site.gate.approvals().login_backup_approved(&site.key()));
     // Answered once only.
     assert_eq!(
-        site.gate.decide(id, LoginBackupDecision::Always),
+        site.gate
+            .decide_question(id, asked.id, LoginBackupDecision::Always),
         Err(NotAsking)
     );
     manager.close(id).unwrap();
@@ -919,9 +922,11 @@ async fn an_answer_that_cannot_be_kept_is_said_and_the_backup_runs_this_once() {
     fs::write(data.join(enodix_core::approvals::FILE_NAME), "not json").unwrap();
     let manager = support::manager();
     let (id, mut events, mut seen) = opened(&site, &manager, &server).await;
-    question(&mut events, &mut seen).await;
+    let asked = question(&mut events, &mut seen).await;
 
-    site.gate.decide(id, LoginBackupDecision::Always).unwrap();
+    site.gate
+        .decide_question(id, asked.id, LoginBackupDecision::Always)
+        .unwrap();
     let LoginBackupOutcome::NotKept { reason } = next_backup_event(&mut events, &mut seen).await
     else {
         panic!("the answer that could not be kept was not said");
@@ -951,9 +956,11 @@ async fn not_now_sends_nothing_and_the_next_connection_asks_again() {
     let site = Site::unapproved(&server);
     let manager = support::manager();
     let (id, mut events, mut seen) = opened(&site, &manager, &server).await;
-    question(&mut events, &mut seen).await;
+    let first = question(&mut events, &mut seen).await;
 
-    site.gate.decide(id, LoginBackupDecision::NotNow).unwrap();
+    site.gate
+        .decide_question(id, first.id, LoginBackupDecision::NotNow)
+        .unwrap();
     assert_eq!(
         next_backup_event(&mut events, &mut seen).await,
         LoginBackupOutcome::Declined
@@ -967,12 +974,20 @@ async fn not_now_sends_nothing_and_the_next_connection_asks_again() {
     // Reconnecting asks again.
     manager.close(id).unwrap();
     let (second, mut events, mut seen) = opened(&site, &manager, &server).await;
-    question(&mut events, &mut seen).await;
+    let again = question(&mut events, &mut seen).await;
+    // An answer to the question before this one is no answer to it.
+    assert_ne!(first.id, again.id);
+    assert_eq!(
+        site.gate
+            .decide_question(second, first.id, LoginBackupDecision::Always),
+        Err(NotAsking)
+    );
     // Closing while it asks sends nothing either.
     manager.close(second).unwrap();
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(
-        site.gate.decide(second, LoginBackupDecision::Always),
+        site.gate
+            .decide_question(second, again.id, LoginBackupDecision::Always),
         Err(NotAsking)
     );
     assert_eq!(server.shell_requests(), 2);
@@ -1006,7 +1021,9 @@ async fn a_definition_the_workspace_changes_is_shown_and_asked_for_even_on_an_ap
     assert_eq!(asked.platform.digest, asked.platform.definition.digest());
     assert!(site.versions().is_empty());
 
-    site.gate.decide(id, LoginBackupDecision::Always).unwrap();
+    site.gate
+        .decide_question(id, asked.id, LoginBackupDecision::Always)
+        .unwrap();
     assert!(matches!(
         backup_outcome(&mut events, &mut seen).await,
         LoginBackupOutcome::Saved { .. }
@@ -1045,7 +1062,7 @@ async fn a_definition_the_workspace_changes_is_shown_and_asked_for_even_on_an_ap
         Some(".")
     );
     site.gate
-        .decide(third, LoginBackupDecision::NotNow)
+        .decide_question(third, asked.id, LoginBackupDecision::NotNow)
         .unwrap();
 }
 
@@ -1221,7 +1238,7 @@ async fn a_backup_waiting_at_its_question_is_dropped_by_a_lock() {
     let gate = site.gate.clone();
     locker.on_lock(move || gate.forget_logins());
     let (id, mut events, mut seen) = opened(&site, &manager, &server).await;
-    question(&mut events, &mut seen).await;
+    let asked = question(&mut events, &mut seen).await;
 
     locker.lock().unwrap();
 
@@ -1232,7 +1249,8 @@ async fn a_backup_waiting_at_its_question_is_dropped_by_a_lock() {
         }
     );
     assert_eq!(
-        site.gate.decide(id, LoginBackupDecision::Always),
+        site.gate
+            .decide_question(id, asked.id, LoginBackupDecision::Always),
         Err(NotAsking)
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1254,10 +1272,12 @@ async fn back_up_answered_after_a_lock_is_refused() {
     let manager = support::manager();
     let locker = locker(&site, &manager);
     let (id, mut events, mut seen) = opened(&site, &manager, &server).await;
-    question(&mut events, &mut seen).await;
+    let asked = question(&mut events, &mut seen).await;
 
     locker.lock().unwrap();
-    site.gate.decide(id, LoginBackupDecision::Always).unwrap();
+    site.gate
+        .decide_question(id, asked.id, LoginBackupDecision::Always)
+        .unwrap();
 
     assert_eq!(
         next_backup_event(&mut events, &mut seen).await,

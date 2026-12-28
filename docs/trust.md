@@ -377,7 +377,8 @@ the file has it, so changing only its username never brings an old password
 back. When another copy changes the master password, this one locks; when it
 turns the vault off, this one uses the keychain too. While the file is
 older than what the copy read before (a backup put back under a running app),
-the copy goes on with what it read and refuses to save, saying so: lock the
+or was written by version 0.8.1 or before, the copy goes on with what it read
+and refuses to save, saying so: lock the
 vault and unlock it to go on with the older file. Once that file was taken as the
 current one in one copy, the others on this computer follow it at its next save.
 While the file cannot be reached (a drive that is gone), a copy goes on with what
@@ -558,7 +559,7 @@ with a fixed list of arguments, never through a shell:
 | Manager         | What is run                                                                      | Taken from the documentation of     |
 | --------------- | -------------------------------------------------------------------------------- | ----------------------------------- |
 | 1Password       | `op read --no-newline [--account=<account>] <reference>`                         | 1Password CLI 2, December 2026      |
-| Bitwarden       | `bw get password\|notes\|item <item> --nointeraction --raw`                      | Bitwarden CLI 2026.11.2             |
+| Bitwarden       | `bw get item <item> --nointeraction --raw`                                        | Bitwarden CLI 2026.11.2             |
 | HashiCorp Vault | `vault kv get -field=<field> <path>`                                             | Vault 2.2.3                         |
 | `pass`          | `pass show <entry>`                                                              | `pass` 1.7.4                        |
 
@@ -585,7 +586,9 @@ were tested with a stand-in program, not with the real clients.
   `VAULT_CLIENT_KEY`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. What you
   wrote in the reference is always one argument, and one that begins with a
   dash is refused, so it cannot become an option. A Bitwarden item is read
-  whole when the field is a custom one, and the rest is wiped.
+  whole, and the rest is wiped: its client looks for a name anywhere in your
+  items, so the app uses what it found only if the item has that id or that
+  whole name (in any letter case).
 - **When.** Only when a login needs the secret: opening a session or a Files
   tab, a job's host when it connects, a script or a program that was given
   the login, a tunnel. Never at start, when a profile is saved or listed, or
@@ -652,8 +655,11 @@ list of known workspaces, saved tab layouts and the Python environment's setting
 folder the app makes in it is 0700. `enodix-cli` makes the data folder
 yours alone too when it uses it. Session logs in a folder you chose in
 Preferences are created 0600 too, in folders 0700; the folder itself is
-yours and left as it is. So are those in the folder of your own that the app
-makes where your [organisation](guide/policy.md#session-logs) says logs go. The git repository config backups can be
+yours and left as it is. The same holds for the logs in the folder of your
+own that the app makes where your
+[organisation](guide/policy.md#session-logs) says logs go. Files a device
+sends through a session (XMODEM, YMODEM, ZMODEM) or uploads to a temporary
+server are created 0600 too. The git repository config backups can be
 committed to, in a folder you chose, follows your umask, as any repository
 you make does: the app writes its files and git its own with the system's
 default permissions.
@@ -695,7 +701,7 @@ readable by anyone who can read your files:
 | Trusted TLS certificates (telnet over TLS) | `<data folder>\known_certificates` and its `.lock`   | No (fingerprints)                       |
 | Uploads that failed their checksum, or are being checked, under their own name on a device | `<data folder>\failed_uploads` and its `.lock` | No (addresses, paths, sizes and times) |
 | A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `$XDG_CACHE_HOME`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
-| Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins, when each credential profile was last changed | `<data folder>\login-places.json` | No (addresses, folders, secret and profile names) |
+| Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins, when each credential profile was last changed | `<data folder>\login-places.json` and its `.lock` | No (addresses, folders, secret and profile names) |
 | In which way each device last accepted a stored password (the password method, keyboard-interactive or a console's login) | `<data folder>\login-methods.json` | No (addresses, ports, usernames; never the password) |
 | Approvals you gave on this computer (platform definitions, backup on login, agent, X11 and port forwards, and the like), and when | `<data folder>\approvals.json`, `agent_forwarding.json`, `x11_forwarding.json`, `remote_forwards.json`, and a `.lock` beside each (it holds nothing) | No |
 | The vault's record (which vault file was last seen) | `<local folder>\vault-record`            | No (it holds no secret)                 |
@@ -917,6 +923,7 @@ The app, not the script, decides what the agent gives out:
   again. A job's processes never get an approval, and one they show is not
   looked at: their job's token decides. While the card waits, the request
   waits, for at most a minute, and is then refused and the card closes.
+  Opening another workspace meanwhile closes the card and refuses it too.
   With nobody to ask (the window hidden or minimised, the vault locked, or
   the app not running and `enodix-cli` alone), it is refused, never
   allowed. The program is told only that it was refused, never why. Even
@@ -927,8 +934,9 @@ The app, not the script, decides what the agent gives out:
 - Each request from outside a job is also shown in a notice, naming the
   program and what it got, and the Logins view lists under **Asked
   by programs** what was asked lately. What was handed out stays listed
-  however many requests that got nothing follow (they are kept apart, the
-  same one counted once, and a connection that keeps getting nothing is
+  however many requests that got nothing follow, and however often the same
+  login or secret is asked for again (the same request is listed once, with
+  how many times; those that got nothing are kept apart, and a connection that keeps getting nothing is
   slowed down). A job's token shown from outside its job is shown too,
   whether it was tried on a login, on [tunnels](#tunnels-for-scripts) or on
   [an open session](#what-a-script-can-do-in-an-open-session). The list also
@@ -967,6 +975,9 @@ What the question cannot stop:
 - A program running as you that replaces the `enodix-cli` your scripts
   find, or sets `ENODIX_CLI` for them, would be handed the approval by
   your next script.
+- On Linux the name on the card is no proof against a program running as you:
+  it can become another program once it is connected, or show a file of its
+  own under a path you know. Allow only what you started yourself.
 - A program running as you can drive the app's window: send it clicks, or
   press its buttons through the system's accessibility interface (UI
   Automation on Windows). It can answer its own question that way.
@@ -976,7 +987,9 @@ What the question cannot stop:
   The app's own `enodix-cli` does it when it finds no app to ask, for
   example `ENODIX_DATA_DIR=<an empty folder> enodix-cli credentials
   <workspace> <host>`, with no question. So the question is a real barrier
-  only with the vault on, and unlocked only in the app. On Linux the same
+  only with the vault on, and unlocked only in the app. A workspace opened
+  that way is still held to what the installed app keeps: the folders you
+  approved and where each login went. On Linux the same
   holds for the Secret Service: while your keyring is unlocked, any
   program running as you can ask it for them.
 
@@ -1027,7 +1040,9 @@ A script the app runs as a job can ask to drive sessions you have open
   lines; on a production host every text it sends asks, with its Enter or
   without. Both look at the whole line the device runs, with what the
   script typed on it before without Enter, so a command split over several
-  sends is still caught at its Enter. Your paste settings apply; a line
+  sends is still caught at its Enter, also when the device took one of the
+  sends as a key (at `--More--`); a line typed in more than 256 sends asks
+  whatever it says. Your paste settings apply; a line
   with a control character is refused; a session in the multi-send group
   takes nothing; it never reaches another session, nor one another run
   holds. It reads what the session shows (the text, at most 1 MiB held
@@ -1286,8 +1301,14 @@ anything. So:
   to an option or after a `=`, `:`, `@` or `,` too, such as
   `-FDocuments/ws/ssh_config` or `-F~/ws/ssh_config`) is refused, asking
   for the absolute path: the command would read it against a folder the
-  app does not check. A URL (`https://host/x`, `ssh://host`) is not a path
-  and is never opened; a `file:` URL is refused (write the file's path).
+  app does not check. The app never opens a URL (`https://host/x`,
+  `ssh://host`); a `file:` URL is refused (write the file's path). A full
+  path that a program could read in a URL (`unix:///run/x.sock`, or after a
+  `:` in its path) is checked as a path. Refused as well is a
+  path that means another file to each program (`/proc/self/...`,
+  `/dev/fd/...`, `/dev/stdin`), and one that a link leads to a network
+  share. On Windows a program written without its `.exe` is checked as the
+  file Windows would start.
   Words such as `user@bastion`, `%h:%p`, `[%h]:%p`, `a,b`, `proxy:1080`,
   `TCP:%h:%p` or `portNumber=%p` are not paths. Some text that is not
   meant as a path is refused too (`pod/%h`, `10.0.0.0/8`, `host:x/y`): the
@@ -1623,8 +1644,9 @@ computer would listen and what it would reach (for a dynamic one, that it
 is a SOCKS proxy with no login) before anything listens. Nothing listens
 unless you say so on this computer, for the session or always (kept in the
 app's data folder, `remote_forwards.json`, never in the workspace, for that
-forward exactly as written, of that host at that address only): a forward
-changed in any way, or a new one, asks again. A forward that opened without
+forward exactly as written, of that host at that address, reached by the same
+way, only): a forward changed in any way, or a new one, asks again, and so do
+other jump hosts or another proxy on the way. A forward that opened without
 a question in earlier versions asks once.
 
 A remote forward (`R`) makes the device listen instead, and carries each
@@ -1638,7 +1660,8 @@ reaches the device,
 and warns when that service is not this computer or the device would listen
 beyond its loopback address. Nothing is requested unless you say so on this
 computer, for the session or always (kept in the app's data folder, never
-in the workspace, for that forward of that host at that address only). The
+in the workspace, for that forward of that host at that address, reached by
+the same jump hosts and proxy, only). The
 app accepts only the connections the device sends for a forward it asked
 for and refuses any other, and closes them all with the session.
 
@@ -1672,7 +1695,8 @@ holds:
 
 - **Off, and asked here.** It is on only where a workspace's
   `x11_forwarding` asks for it and you said yes on this computer before the
-  login. `limited` can be allowed for good, for one host at one address;
+  login. `limited` can be allowed for good, for one host at one address, reached
+  by the same jump hosts and proxy;
   `full` is asked in every tab. An administrator can
   [forbid](guide/policy.md) both, or `full`.
 - **Limited is proved for each program.** The app has the X server make a cookie
@@ -1752,7 +1776,12 @@ then:
   server removes only the partial files it is writing, which it records,
   through the folder it holds open; one left by a run that was killed is
   listed in the log when a server next starts, never deleted (a file of
-  yours may end the same way). Nothing else of the folder is touched;
+  yours may end the same way). Nothing else of the folder is touched. No
+  device may write a hidden file or in a hidden folder (a name that begins
+  with a dot), nor a shortcut or settings file that Windows acts on by
+  itself (`.lnk`, `.url`, `desktop.ini` and the like). On Linux an upload is
+  readable by you alone (0600); on Windows it is marked as coming from the
+  internet, so that Windows warns before it opens one;
 - refuses any name that would leave the folder (`..`, an absolute path, a
   drive, `\\server`, a stream after `:`, a link or junction on the way),
   that Windows keeps for a device (`CON`, `NUL`, `COM1`), or that holds a
@@ -1775,7 +1804,8 @@ then:
   device has not answered after 3 seconds (its first packet sent 3 times
   at most), a device that stops answering after a minute at most and any
   transfer after an hour, holds one block per transfer
-  (8192 bytes at most) and keeps the last 500 lines of its log;
+  (8192 bytes at most) and keeps the last 500 lines of its log, of which
+  the fetches push out no others once they are half;
 - logs every request in its panel (but those it drops: from addresses not
   allowed, above, or past the rate limits, only the first of each 10
   seconds is logged and the rest are counted): the address and port, the file, and what came of it. The log
@@ -1840,7 +1870,8 @@ has open, and its connection is then closed, within a few seconds. Then:
   answered as done), nor make or remove a folder or a link: the same rules
   as the TFTP server (a free name `name (2)`, written as `<name>.enodix-partial` and
   named once whole, at most 64 MB each and 1 GB and 200 files in all,
-  only with room on the disk, partial files removed on failure, stop and
+  only with room on the disk, no hidden name and no shortcut, readable by
+  you alone, partial files removed on failure, stop and
   quit, those of a killed run listed and never deleted).
 - **The folder.** `/` is the folder served: `/c2900.bin` and
   `c2900.bin` are the same file. Every path goes through the TFTP
@@ -1857,7 +1888,8 @@ has open, and its connection is then closed, within a few seconds. Then:
   seconds of being taken, its identification line and the key exchange
   included, and is closed after 5 minutes without traffic. Each has 16
   open files or folders at most (2 listings), reads 64 KB at a time, and
-  the log keeps its last 500 lines.
+  the log keeps its last 500 lines, of which listings and fetches push out
+  no others once they are half.
 - **Stop** ends every connection (each is told it is closed, then its
   socket is shut), waits up to 5 seconds for their sessions to end,
   removes the uploads going on, and closes the port.
@@ -1948,7 +1980,8 @@ else is served and its connection is closed. Then:
   address, 30 seconds to log in, 5 minutes without a command. A command
   line of more than 1024 bytes ends the connection, one transfer runs at a
   time on each, and one that carries nothing for a minute is given up. The
-  log keeps its last 500 lines, in memory only.
+  log keeps its last 500 lines, in memory only; listings and fetches push
+  out no others once they are half.
 - **Stop** tells each device, closes its connection and any transfer and
   passive port with it, waits up to 5 seconds for them to end, removes the
   uploads going on, and closes the port.
@@ -2487,7 +2520,8 @@ taken as its first and use the logins without asking.
   shows one card per tab. That covers SSH, telnet and raw TCP sessions alike, a raw port
   on this computer included. What a
   workspace can still cause: the snippets you choose to run send what
-  they say, and a built-in definition's commands are sent to a host whose
+  they say (to a shell on this computer only once you agreed to that exact
+  snippet), and a built-in definition's commands are sent to a host whose
   backup on login you approved. Its platforms' file folders, approved or
   not, and the host fields a file job's destination is filled from,
   become paths on SCP's command line for a device without SFTP: a path is

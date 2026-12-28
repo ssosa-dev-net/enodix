@@ -1303,6 +1303,17 @@ fn exit_code(status: ExitStatus) -> String {
 /// mounted at (an AppImage's `APPDIR`).
 pub const BUNDLE_VARIABLE: &str = "APPDIR";
 
+/// The folder of the bundle this process runs from, if it does. Only on
+/// Linux: elsewhere the variable is some other program's.
+pub(crate) fn bundle() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    std::env::var_os(BUNDLE_VARIABLE)
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Leaves out of `command`'s environment what a bundle's runtime added
 /// for the app and that points into the bundle ([`BUNDLE_VARIABLE`]): an
 /// AppImage sets `PYTHONHOME`, `PYTHONPATH`, `LD_LIBRARY_PATH` and others
@@ -1321,10 +1332,9 @@ pub(crate) fn leave_the_bundle(command: &mut Command) {
 /// What [`leave_the_bundle`] changes: each variable that points into the
 /// bundle, with what is left of it (`None`: nothing).
 pub(crate) fn outside_the_bundle() -> Vec<(OsString, Option<OsString>)> {
-    let Some(bundle) = std::env::var_os(BUNDLE_VARIABLE).filter(|folder| !folder.is_empty()) else {
+    let Some(bundle) = bundle() else {
         return Vec::new();
     };
-    let bundle = PathBuf::from(bundle);
     let inside = |path: &PathBuf| path.starts_with(&bundle);
     let mut changes = Vec::new();
     for (name, value) in std::env::vars_os() {

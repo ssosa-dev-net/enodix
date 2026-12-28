@@ -47,6 +47,7 @@ const question: RemoteForwardQuestion = {
   name: "r1",
   host: "10.0.0.7",
   port: 22,
+  through: [],
   forward: "web",
   spec: "L 8443:10.0.0.1:443",
   kind: "local",

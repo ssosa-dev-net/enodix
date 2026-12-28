@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use enodix_core::workspace::Workspace;
+use enodix_core::workspace::{HostId, Workspace};
 use tempfile::TempDir;
 
 /// A workspace holding `files`, in a folder of its own.
@@ -103,6 +103,77 @@ fn highlight_rules_have_a_size_a_length_and_a_number() {
     assert_eq!(too_many.count(), 1, "{said:?}");
 }
 
+#[test]
+fn platforms_have_patterns_of_a_size_and_a_number() {
+    let mut text =
+        String::from("big:\n  prompt: '(?:\\w{100}){20}'\nhost:\n  prompt: '[\\w.-]{1,63}[#>]'\n");
+    text.push_str(&format!("long:\n  prompt: '{}'\n", "a".repeat(10_001)));
+    for platform in 0..300 {
+        text.push_str(&format!("p{platform}:\n  prompt: 'x{platform}#'\n"));
+    }
+    text.push_str("ios:\n  show_config: show run\n");
+    let (_temp, root) = temp_workspace_with(&[("_platforms.yaml", &text)]);
+    let workspace = Workspace::open(&root).unwrap();
+    let listed = workspace.platforms();
+    let named = |name: &str| listed.iter().find(|p| p.definition.name == name);
+    assert!(named("big").unwrap().error.is_some());
+    assert!(named("long").unwrap().error.is_some());
+    assert_eq!(named("host").unwrap().error, None);
+    assert!(named("p196").is_some());
+    assert!(named("p197").is_none());
+    let ios = &named("ios").unwrap().definition;
+    assert_eq!(ios.show_config.as_deref(), Some("show run"));
+    let said = workspace.problems();
+    let too_many = said.iter().filter(|p| p.message.contains("more than 200"));
+    assert_eq!(too_many.count(), 1, "{said:?}");
+}
+
+#[test]
+fn a_filter_has_values_of_a_length_and_a_number() {
+    let regex = |patterns: usize| {
+        let patterns: Vec<String> = (0..patterns).map(|n| format!("'^r{n:0>496}'")).collect();
+        format!("{{match: regex, any: [{}]}}", patterns.join(","))
+    };
+    let names: Vec<String> = (0..5_000).map(|n| format!("r{n}")).collect();
+    let many: Vec<String> = (0..10_001).map(|n| format!("r{n}")).collect();
+    let text = format!(
+        "fine:\n  name: {}\nnames:\n  name: [{}]\nlarge:\n  name: {}\nmany:\n  name: [{}]\nlong:\n  name: '*{}'\n",
+        regex(2),
+        names.join(","),
+        regex(21),
+        many.join(","),
+        "a".repeat(1_000),
+    );
+    let (_temp, root) = temp_workspace_with(&[("_filters.yaml", &text)]);
+    let workspace = Workspace::open(&root).unwrap();
+    let filters = workspace.filters().iter();
+    assert_eq!(
+        filters
+            .map(|filter| filter.name.as_str())
+            .collect::<Vec<_>>(),
+        ["fine", "names"],
+        "{:?}",
+        workspace.problems()
+    );
+}
+
+#[test]
+fn the_web_links_of_a_host_take_no_more_than_they_may_together() {
+    let links: String = (0..3_000)
+        .map(|n| format!("  l{n}: 'http://x/{{{{n}}}}'\n"))
+        .collect();
+    let value = "1".repeat(16_000);
+    let host = format!("address: r1\ncustom:\n  n: '{value}'\nweb_links:\n{links}");
+    let (_temp, root) = temp_workspace_with(&[("r1.yaml", &host)]);
+    let workspace = Workspace::open(&root).unwrap();
+    let host = workspace.resolve_host(&HostId::new("r1.yaml")).unwrap();
+    let links = host.web_links();
+    assert_eq!(links.len(), 3_000);
+    let opened = links.iter().take_while(|link| link.url.is_ok()).count();
+    assert!((1_000..1_100).contains(&opened), "{opened}");
+    assert!(links[opened..].iter().all(|link| link.url.is_err()));
+}
+
 #[cfg(unix)]
 mod links {
     use std::os::unix::fs::symlink;
@@ -110,7 +181,7 @@ mod links {
     use std::time::Duration;
 
     use enodix_core::import::csv::{ColumnTarget, CsvImport, CsvTable, HostField};
-    use enodix_core::workspace::{HostId, WatchOptions, WorkspaceWatcher};
+    use enodix_core::workspace::{FolderDeletion, WatchOptions, WorkspaceWatcher};
 
     use super::*;
 
@@ -227,6 +298,46 @@ mod links {
         let why = report.failed[0].reason.as_deref().unwrap();
         assert!(why.contains("Madrid is a link"), "{why}");
         assert_eq!(fs::read_dir(&drop_folder).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn nothing_is_changed_through_a_folder_that_became_a_link() {
+        let (_temp, root) = one_host();
+        for folder in ["Site", "Site/Sub", "Site/Empty", "Other"] {
+            fs::create_dir(root.join(folder)).unwrap();
+        }
+        fs::write(root.join("Site/r2.yaml"), "address: 192.0.2.2\n").unwrap();
+        fs::write(root.join("Site/Sub/r3.yaml"), "address: 192.0.2.3\n").unwrap();
+        let mut workspace = Workspace::open(&root).unwrap();
+        let elsewhere = root.with_file_name("elsewhere");
+        fs::rename(root.join("Site"), &elsewhere).unwrap();
+        symlink(&elsewhere, root.join("Site")).unwrap();
+
+        let r2 = HostId::new("Site/r2.yaml");
+        let r1 = HostId::new("r1.yaml");
+        // Each on the tree as it was loaded before.
+        let mut tries: Vec<String> = Vec::new();
+        let mut say = |error: Result<(), enodix_core::workspace::EditError>| {
+            tries.push(error.unwrap_err().to_string());
+        };
+        say(workspace.clone().move_host(&r2, "Other").map(drop));
+        say(workspace.clone().move_host(&r1, "Site").map(drop));
+        say(workspace.clone().rename_host(&r2, "r9").map(drop));
+        say(workspace.clone().move_folder("Site/Sub", "Other").map(drop));
+        say(workspace.clone().move_folder("Other", "Site").map(drop));
+        say(workspace.clone().create_folder("Site", "New").map(drop));
+        say(workspace
+            .clone()
+            .create_host("Site", "r8", "192.0.2.8")
+            .map(drop));
+        let empty = workspace.folder("Site/Empty").unwrap().clone();
+        say(workspace.delete_folder(&empty, FolderDeletion::IfEmpty));
+        for said in &tries {
+            assert!(said.contains("Site is a link now"), "{tries:?}");
+        }
+        let there = |name: &str| elsewhere.join(name).exists();
+        assert!(there("r2.yaml") && there("Sub/r3.yaml") && there("Empty"));
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 3);
     }
 
     #[test]

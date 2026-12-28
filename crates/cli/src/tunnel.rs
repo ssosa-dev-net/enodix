@@ -25,7 +25,7 @@
 use std::io::Read;
 
 use enodix_core::approvals::Approvals;
-use enodix_core::credentials::{AgentEndpoint, AgentToken, AgentTunnels, LoginPlaces, Profiles};
+use enodix_core::credentials::{AgentEndpoint, AgentToken, AgentTunnels, Profiles};
 use enodix_core::import::netbox::visible;
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::preferences::Preferences;
@@ -33,7 +33,7 @@ use enodix_core::session::{LoginMethods, SessionManager};
 use enodix_core::tunnel::{self, Planned, TunnelOptions, TunnelPlan, Tunnels};
 use enodix_core::workspace::{HostId, Workspace};
 
-use crate::credentials::{approval_to_print, data_folder, open_store};
+use crate::credentials::{approval_to_print, data_folder, login_places, open_store};
 use crate::{print, scoped_hosts, take_options, Failure, NAME};
 
 /// The version of the JSON line's format.
@@ -81,7 +81,7 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
         let lookups = store.secret_lookups(false)?;
         let profiles = Profiles::new(store.store(), &workspace)
             .for_command_line()
-            .with_places(LoginPlaces::in_data_folder(&settings))
+            .with_places(login_places(&settings))
             .with_approvals(Approvals::in_data_folder(&settings))
             .with_secret_lookups(&lookups);
         let plan = match (&manager, &refusal) {

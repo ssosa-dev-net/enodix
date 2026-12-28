@@ -328,10 +328,11 @@ impl ConfigStore {
             return;
         };
         *self.told.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-        for (file, mut note) in self.waiting().into_iter().take(NOTES_AT_ONCE) {
-            let Some(folder) = folder_named(&now, &note.log_folder) else {
-                continue;
-            };
+        let notes = self.waiting().into_iter().filter_map(|(file, note)| {
+            let folder = folder_named(&now, &note.log_folder)?;
+            Some((file, note, folder))
+        });
+        for (file, mut note, folder) in notes.take(NOTES_AT_ONCE) {
             let chain = now.clone().of(&folder);
             // Who hands it in is all that is sure; the store's id says whose it
             // is.
@@ -435,10 +436,14 @@ fn name_of(chain: &Chain) -> String {
     }
 }
 
-/// The log folder [`name_of`] wrote as `name`, as it is now.
+/// The log folder [`name_of`] wrote as `name`, as it is now. One on a network
+/// share only while it is the one in use: a note alone must not make the app
+/// look at a share.
 fn folder_named(chain: &Chain, name: &str) -> Option<PathBuf> {
     match name {
         OWN_LOGS => Some(chain.own_folder().to_path_buf()),
+        name if chain.folder() == Path::new(name) => Some(PathBuf::from(name)),
+        name if crate::session::is_network_path(name) => None,
         name => Some(PathBuf::from(name)).filter(|folder| folder.is_absolute()),
     }
 }

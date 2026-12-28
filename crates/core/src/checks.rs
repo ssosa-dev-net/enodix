@@ -19,7 +19,7 @@
 //! reports, and the backup itself is one click away.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -298,6 +298,8 @@ impl CheckPlan {
                     .collect(),
             })
             .collect();
+        // The hosts of a platform share its compiled pattern.
+        let mut masks: HashMap<Option<&str>, MaskRules> = HashMap::new();
         let hosts = among(&everything)
             .into_iter()
             .filter(|host| rules.iter().any(|rule| rule.hosts.contains(host)))
@@ -305,7 +307,10 @@ impl CheckPlan {
                 let platform = workspace.host_platform(&id);
                 PlannedHost {
                     platform: platform.map(|definition| definition.name.clone()),
-                    mask: MaskRules::of(platform),
+                    mask: masks
+                        .entry(platform.and_then(|platform| platform.secret_patterns.as_deref()))
+                        .or_insert_with(|| MaskRules::of(platform))
+                        .clone(),
                     id,
                 }
             })

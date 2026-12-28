@@ -51,7 +51,7 @@ use crate::session::{
     ProxySetting, SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, TelnetTls,
     X11Kind, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
 };
-use crate::template::{MissingVariables, Variables};
+use crate::template::{MissingVariables, Unfilled, Variables};
 
 mod bulk;
 mod buttons;
@@ -130,6 +130,7 @@ pub use settings::{
     DEFAULT_STOP_BITS, FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES, MAX_BREAK_SEQUENCE_BYTES,
     MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
+pub(crate) use snippets::{refuse_too_much, ReadySnippetSteps};
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, CompareFiles, WatchError, WatchOptions, WorkspaceWatcher};
 pub use web_links::{web_url, HostWebLink, WebLinkError};
@@ -1195,12 +1196,23 @@ impl Workspace {
     }
 
     /// The folders whoever writes this workspace may write to: its own,
-    /// and the log folder it suggests (relative to its own when written
-    /// so). A proxy command's program is refused there (#127).
+    /// and the log folder it suggests, unless that is one never used (no full
+    /// path, or one that a link leads to a network share). One written as a
+    /// share is listed, and nothing may look at it. A proxy command's program
+    /// is refused there (#127).
     pub(crate) fn folders_it_controls(&self) -> Vec<PathBuf> {
         let mut folders = vec![self.root.clone()];
         if let Some(log_folder) = self.suggested_log_folder() {
-            folders.push(self.root.join(log_folder));
+            // One written as a share counts by its text: even a look for links
+            // would reach its server.
+            let by_text = crate::session::is_network_path(&log_folder)
+                || crate::session::device_name(&log_folder).is_some();
+            let folder = PathBuf::from(log_folder);
+            if folder.is_absolute()
+                && (by_text || plain_file::refuse_shares_on_the_way(&folder).is_ok())
+            {
+                folders.push(folder);
+            }
         }
         folders
     }
@@ -1524,18 +1536,22 @@ impl Workspace {
     /// case, with the definition it finds (as [`Self::platform`] does, but
     /// also one that cannot be used), for the interface.
     pub fn platform_names(&self) -> BTreeMap<String, PlatformName> {
-        self.platforms
+        let names = self.platforms.iter().map(|l| (&l.definition.name, l));
+        let others = self
+            .platforms
             .iter()
-            .flat_map(|listed| {
-                std::iter::once(&listed.definition.name).chain(&listed.definition.other_names)
-            })
-            .filter_map(|text| {
-                let found = crate::platform::find_listed(&self.platforms, text)?;
+            .flat_map(|l| l.definition.other_names.iter().map(move |name| (name, l)));
+        // The first that has a name is the one it finds, names before others.
+        let mut found = HashMap::new();
+        names
+            .chain(others)
+            .map(|(text, listed)| {
+                let listed = *found.entry(names::trimmed_key(text)).or_insert(listed);
                 let name = PlatformName {
-                    definition: found.definition.name.clone(),
-                    usable: found.error.is_none(),
+                    definition: listed.definition.name.clone(),
+                    usable: listed.error.is_none(),
                 };
-                Some((text.trim().to_lowercase(), name))
+                (text.trim().to_lowercase(), name)
             })
             .collect()
     }
@@ -1822,7 +1838,13 @@ impl Workspace {
             return Err(ExpandError::HasSteps(snippet.name.clone()));
         }
         let values = self.snippet_values(host, answers)?;
-        snippet.expand(&values).map_err(ExpandError::Missing)
+        snippet.expand(&values).map_err(|error| match error {
+            Unfilled::Missing(missing) => ExpandError::Missing(missing),
+            too_long @ Unfilled::TooLong { .. } => ExpandError::TooLong {
+                name: snippet.name.clone(),
+                problem: too_long.to_string(),
+            },
+        })
     }
 
     /// The values a snippet is filled with for a session to `host`: the
@@ -1854,26 +1876,30 @@ impl Workspace {
         host: Option<&HostId>,
         answers: &Variables,
     ) -> Result<crate::steps::StepsPlan, ExpandError> {
+        self.ready_snippet_steps(name)?.plan(host, answers)
+    }
+
+    /// The steps of the snippet called `name`, to plan for one host after
+    /// another ([`Self::plan_snippet_steps`]) with their patterns compiled
+    /// once.
+    pub(crate) fn ready_snippet_steps(
+        &self,
+        name: &str,
+    ) -> Result<ReadySnippetSteps<'_>, ExpandError> {
         let snippet = self
             .snippet(name)
             .ok_or_else(|| ExpandError::NoSuchSnippet(name.to_string()))?;
         let Some(steps) = &snippet.steps else {
             return Err(ExpandError::NoSteps(snippet.name.clone()));
         };
-        let values = self.snippet_values(host, answers)?;
-        let prompt = host
-            .and_then(|id| self.host_platform(id))
-            .map(|platform| platform.prompt.as_str());
-        steps
-            .fill(&values, prompt)
-            .map(|plan| plan.named(&snippet.name))
-            .map_err(|error| match error {
-                crate::steps::FillError::Missing(missing) => ExpandError::Missing(missing),
-                crate::steps::FillError::Invalid(problem) => ExpandError::BadSteps {
-                    name: snippet.name.clone(),
-                    problem,
-                },
-            })
+        let steps = steps
+            .ready()
+            .map_err(|error| ExpandError::of_steps(&snippet.name, error))?;
+        Ok(ReadySnippetSteps {
+            workspace: self,
+            name: &snippet.name,
+            steps,
+        })
     }
 
     /// The snippet `name` ready to send to each member of the multi-send
@@ -1890,9 +1916,17 @@ impl Workspace {
     ) -> Result<Vec<Vec<String>>, ExpandError> {
         let mut expanded = Vec::with_capacity(hosts.len());
         let mut missing: Vec<String> = Vec::new();
+        let mut held = 0;
         for host in hosts {
             match self.expand_snippet(name, host.as_ref(), answers) {
-                Ok(lines) => expanded.push(lines),
+                Ok(lines) => {
+                    held += lines
+                        .iter()
+                        .map(|line| size_of::<String>() + line.len())
+                        .sum::<usize>();
+                    snippets::refuse_too_much(name, held)?;
+                    expanded.push(lines);
+                }
                 Err(ExpandError::Missing(lacking)) => missing.extend(lacking.names),
                 Err(error) => return Err(error),
             }
@@ -1988,6 +2022,7 @@ impl Workspace {
         let name = check_name(name)?;
         let path = join(parent, name);
         self.ensure_free(parent, Entry::Folder(name), None)?;
+        no_link_above(&self.root, &path)?;
         fs::create_dir(self.root.join(&path)).map_err(io_error(&path))?;
         self.reload()?;
         Ok(path)
@@ -2255,6 +2290,7 @@ impl Workspace {
             return Err(EditError::LosesComments(vec![new.loss]));
         }
         if document.is_empty() && !new.has_comments {
+            no_link_above(&self.root, file)?;
             return fs::remove_file(self.root.join(file)).map_err(io_error(file));
         }
         write_text(&self.root, file, &new.text)
@@ -2381,6 +2417,7 @@ impl Workspace {
         // reader sees the host once, never its old document under its new
         // file name. Between the two it reads the host under its new name
         // and old file name, a file it can load as it is.
+        no_link_above(&self.root, id.as_str())?;
         if rewrites_name {
             let mut document = host.document;
             document.insert(NAME.into(), name.into());
@@ -2811,8 +2848,10 @@ impl Workspace {
                 None => same(&existing_name, name),
                 Some(file_name) => {
                     same(&existing_name, file_name)
-                        || (plain_file::is_file(&existing.path())
-                            && yaml_stem(&existing_name).is_some_and(|stem| same(stem, name)))
+                        || (yaml_stem(&existing_name).is_some_and(|stem| same(stem, name))
+                            // Windows would open the device to look at it.
+                            && !is_device_name(&existing_name)
+                            && plain_file::is_file(&existing.path()))
                 }
             };
             if clash {
@@ -2823,6 +2862,8 @@ impl Workspace {
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), EditError> {
+        no_link_above(&self.root, from)?;
+        no_link_above(&self.root, to)?;
         fs::rename(self.root.join(from), self.root.join(to)).map_err(io_error(from))?;
         self.reload()
     }
@@ -2959,6 +3000,9 @@ fn required_address(address: &str) -> Result<&str, EditError> {
 pub(crate) enum BadAddress<'a> {
     /// A space inside it: two addresses, or a name with a note after it.
     Space,
+    /// A control character or one that does not show, or that changes the
+    /// order the others show in: it is not the address it looks like.
+    Hidden,
     /// A port after it, `10.0.0.1:2222` or `router1:2222` as other tools
     /// write it: the port would be taken as part of the name. One colon
     /// only, so an IPv6 address is never taken for one.
@@ -2971,6 +3015,10 @@ impl BadAddress<'_> {
         match self {
             Self::Space => format!(
                 "the address has a space in it ({address}): write one host name or IP address"
+            ),
+            Self::Hidden => format!(
+                "the address has an invisible character in it ({}): type it again",
+                crate::names::visible(address)
             ),
             Self::Port { host, port } => {
                 format!(
@@ -2986,6 +3034,9 @@ impl BadAddress<'_> {
 pub(crate) fn bad_address(address: &str) -> Option<BadAddress<'_>> {
     if address.chars().any(char::is_whitespace) {
         return Some(BadAddress::Space);
+    }
+    if address.chars().any(crate::names::hidden) {
+        return Some(BadAddress::Hidden);
     }
     let (host, port) = address.split_once(':')?;
     if host.is_empty() || port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
@@ -3249,6 +3300,7 @@ fn check_size(file: &str, text: &str) -> Result<(), EditError> {
 
 fn put_text(root: &Path, file: &str, text: &str, put: Put) -> Result<(), EditError> {
     check_size(file, text)?;
+    no_link_above(root, file)?;
     let mut path = root.join(file);
     if matches!(put, Put::Replace) {
         if let Some(linked) = linked_file(root, file)? {
@@ -3266,6 +3318,26 @@ fn put_text(root: &Path, file: &str, text: &str, put: Put) -> Result<(), EditErr
             let _ = fs::remove_file(&temporary);
             io_error(file)(error)
         })
+}
+
+/// Refuses to change what is at `path` (relative to `root`) when a folder on
+/// the way to it is a link: folders are only read where they are none, so it
+/// took the place of one since, and leads elsewhere.
+fn no_link_above(root: &Path, path: &str) -> Result<(), EditError> {
+    for (end, _) in path.match_indices('/') {
+        let folder = &path[..end];
+        // The workspace's own folder may be reached through a link.
+        if folder.is_empty() {
+            continue;
+        }
+        if fs::symlink_metadata(root.join(folder)).is_ok_and(|there| there.is_symlink()) {
+            return Err(EditError::Invalid(format!(
+                "{folder} is a link now, not a folder of the workspace, so nothing was changed \
+                 in it: put a folder in its place"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The file `file` leads to if it is a symbolic link, so that a save changes
@@ -3453,7 +3525,8 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
 /// wrong with it. Each key counts by itself: one that cannot be used is
 /// left out alone (#514). A file that cannot be read at all may have said
 /// anything, so the hosts below count as production, and are not connected
-/// to where it may name a jump host or a proxy (#620).
+/// to where it may name a jump host or a proxy (#620), nor over telnet in
+/// clear where it may name TLS.
 fn read_folder_file(path: &Path, folder: &mut Folder) -> Vec<String> {
     let text = read_file_text(path);
     let document = match text
@@ -3465,14 +3538,20 @@ fn read_folder_file(path: &Path, folder: &mut Folder) -> Vec<String> {
         Err(message) => {
             let settings = &mut folder.settings;
             settings.unusable_environment = true;
-            (settings.unusable_jump_host, settings.unusable_proxy) =
-                settings::may_set_a_way(text.as_deref().ok());
+            [
+                settings.unusable_jump_host,
+                settings.unusable_proxy,
+                settings.unusable_telnet_tls,
+            ] = settings::may_set_a_way(text.as_deref().ok());
             let mut said = format!(
                 "{message}; none of its settings count, and {}",
                 settings::COUNTS_AS_PRODUCTION
             );
             if settings.unusable_jump_host || settings.unusable_proxy {
                 said = format!("{said}; {}", settings::MAY_REFUSE_BELOW);
+            }
+            if settings.unusable_telnet_tls {
+                said = format!("{said}; {}", settings::MAY_USE_TLS_BELOW);
             }
             return vec![said];
         }
@@ -3575,6 +3654,17 @@ fn read_file_text(path: &Path) -> Result<String, String> {
 /// [`io::ErrorKind::FileTooLarge`], and no more than that is read of it. Only
 /// a plain file is opened, and none that a link leads to on a network share.
 fn read_text(path: &Path) -> io::Result<String> {
+    // Windows would open the device itself, a serial port for example.
+    #[cfg(windows)]
+    if path
+        .file_name()
+        .is_some_and(|name| is_device_name(&name.to_string_lossy()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows keeps this name for a device: rename the file",
+        ));
+    }
     plain_file::refuse_shares(path)?;
     let bytes = plain_file::read(path, MAX_FILE_BYTES).map_err(|error| match error.kind() {
         io::ErrorKind::FileTooLarge => io::Error::new(

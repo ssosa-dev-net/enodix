@@ -614,6 +614,19 @@ impl russh_sftp::server::Handler for Files {
             // the stop does not wait for them.
             return Err(self.fail_upload(&handle, "the server was stopped".into()));
         }
+        let is_open = |open: &Open| {
+            matches!(
+                open,
+                Open::Write {
+                    upload: Some(_),
+                    ..
+                }
+            )
+        };
+        if data.is_empty() && self.open.get(&handle).is_some_and(is_open) {
+            // It leaves the file as long as it was, wherever it points.
+            return Ok(ok(id));
+        }
         let max_upload = self.shared.max_upload;
         let max_total = self.shared.quota.max_bytes;
         let taken = match self.open.get_mut(&handle) {

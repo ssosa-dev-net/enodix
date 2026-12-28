@@ -115,7 +115,15 @@ pub(crate) fn scp(data: &[u8]) {
         } else {
             let seconds = (how & 4 == 0).then_some(1_700_000_000);
             let mut source = tokio::io::repeat(7);
-            send_file(&mut answers, &send, "image.bin", size, seconds, &mut source).await
+            send_file(
+                &mut answers,
+                &send,
+                "image.bin",
+                size,
+                (seconds, USUAL_MODE),
+                &mut source,
+            )
+            .await
         };
         answers.finish().await;
         failed.err()

@@ -47,7 +47,7 @@
 
 use std::path::Path;
 
-use super::sessions::{capped, decode_text, source_of, unreadable, Session};
+use super::sessions::{capped, decode_text, source_of, unreadable, Endpoints, Session};
 use super::{cap_reason, read_capped, read_found, read_reason};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
@@ -832,60 +832,44 @@ fn finish(mut session: Session, settings: Settings, left_out: Vec<String>) -> Se
 /// never shown.
 fn link_proxies(sessions: &mut [Session], proxies: &[Option<SshProxy>]) {
     use std::collections::HashMap;
-    let usable = |session: &Session| {
-        session.unsupported.is_none()
-            && session.settings.protocol == Some(crate::workspace::Protocol::Ssh)
-    };
-    // The SSH sessions by name and by host and port: their key and user.
-    type Candidate = (String, Option<String>);
-    let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    let mut by_endpoint: HashMap<(String, u16), Vec<Candidate>> = HashMap::new();
-    for session in sessions.iter().filter(|session| usable(session)) {
+    // The SSH sessions by name (how many, and the key of the first) and by
+    // host and port.
+    let mut by_name: HashMap<String, (usize, String)> = HashMap::new();
+    for session in sessions.iter().filter(|session| session.is_ssh()) {
         by_name
             .entry(names::folded(&session.name))
-            .or_default()
-            .push(session.key.clone());
-        by_endpoint
-            .entry((
-                session.address.to_lowercase(),
-                session.settings.port.unwrap_or(22),
-            ))
-            .or_default()
-            .push((session.key.clone(), session.username.clone()));
+            .or_insert_with(|| (0, session.key.clone()))
+            .0 += 1;
     }
+    let found = Endpoints::of(sessions);
     for (session, proxy) in sessions.iter_mut().zip(proxies) {
         let Some(proxy) = proxy else { continue };
         let at = format!("{}:{}", proxy.host, proxy.port);
-        let named = by_name
-            .get(&names::folded(&proxy.host))
-            .map_or(&[][..], Vec::as_slice);
-        let all = by_endpoint
-            .get(&(proxy.host.to_lowercase(), proxy.port))
-            .map_or(&[][..], Vec::as_slice);
-        let matching: Vec<&String> = if named.is_empty() {
-            all.iter()
-                .filter(|(_, user)| match (&proxy.user, user) {
-                    (Some(wanted), Some(user)) => wanted == user,
-                    _ => true,
-                })
-                .map(|(key, _)| key)
-                .collect()
-        } else {
-            named.iter().collect()
+        let all = found.at(&proxy.host, proxy.port, None);
+        let matching = match (by_name.get(&names::folded(&proxy.host)), &proxy.user) {
+            (Some((count, key)), _) => (*count, key.as_str()),
+            (None, None) => all,
+            // As that user, or as nobody named.
+            (None, Some(user)) => {
+                let as_user = found.at(&proxy.host, proxy.port, Some(Some(user)));
+                let unnamed = found.at(&proxy.host, proxy.port, Some(None));
+                let key = if as_user.0 > 0 { as_user.1 } else { unnamed.1 };
+                (as_user.0 + unnamed.0, key)
+            }
         };
-        let note = match matching.as_slice() {
-            [key] if **key == session.key => {
+        let note = match matching {
+            (1, key) if key == session.key => {
                 format!("the SSH proxy {at} is this session itself: set its Jump host by hand")
             }
-            [key] => {
-                session.jump = Some((*key).clone());
+            (1, key) => {
+                session.jump = Some(key.to_string());
                 continue;
             }
-            [] if all.is_empty() => format!(
+            (0, _) if all.0 == 0 => format!(
                 "the SSH proxy {at} is not a session here: add it as a host and set this \
                  host's Jump host"
             ),
-            [] => format!(
+            (0, _) => format!(
                 "the SSH proxy {at} is a session here, but logged in as another user: set this \
                  host's Jump host by hand"
             ),

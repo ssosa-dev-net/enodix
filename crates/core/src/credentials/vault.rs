@@ -1101,7 +1101,10 @@ impl Vault {
     fn refuse_older(&self, fresh: &Body) -> Result<(), VaultError> {
         let older = {
             let held = self.body();
-            fresh.vault == held.vault && fresh.generation < held.generation
+            // One without an id is of a version before they had one, as the
+            // vault held here was before its first save.
+            let without_id = held.vault.is_some() && fresh.vault.is_none();
+            without_id || (fresh.vault == held.vault && fresh.generation < held.generation)
         };
         if older && !self.is_accepted(fresh) {
             return Err(VaultError::Invalid(PUT_BACK_OLDER.into()));
@@ -3910,5 +3913,40 @@ impl CredentialStore for ActiveStore {
     fn withholds_logins(&self) -> Option<Forbidden> {
         let why = crate::policy::in_force().logins_in_keychain().err()?;
         (self.status() == VaultStatus::Off && self.has_keychain()).then_some(why)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file of a version before vaults had an id (and a counter), put in
+    /// the place of the one in use, is an older one.
+    #[test]
+    fn nothing_is_saved_to_a_file_without_an_id_put_back_while_unlocked() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(VAULT_FILE);
+        let kdf = KdfParams {
+            memory_kib: 8,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let vault = Vault::create_with(&path, "master password", kdf, StoreContents::default());
+        let vault = vault.unwrap();
+        {
+            let lock = WriteLock::take(&path).unwrap();
+            let mut body = vault.body();
+            (body.vault, body.generation) = (None, 0);
+            vault.write(&lock, &body).unwrap();
+        }
+        let backup = fs::read(&path).unwrap();
+        // Used as it is until then, and given an id by its first save.
+        vault
+            .put_secret("lab", "one", &SecretValue::new("1"))
+            .unwrap();
+        fs::write(&path, &backup).unwrap();
+        let refused = vault.put_secret("lab", "two", &SecretValue::new("2"));
+        assert!(refused.unwrap_err().0.contains("older"));
+        assert_eq!(fs::read(&path).unwrap(), backup);
     }
 }

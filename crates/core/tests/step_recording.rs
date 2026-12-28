@@ -677,6 +677,110 @@ async fn a_line_that_starts_with_a_slash_is_masked_too() {
     );
 }
 
+/// What a recording makes of `lines`, each typed once the prompt is back.
+async fn recorded_of(lines: &[&str]) -> (Vec<String>, Vec<String>) {
+    let (_server, manager, id, shown) = device(false).await;
+    let recordings = Recordings::new();
+    recordings.start(&manager, id, None).unwrap();
+    for (at, line) in lines.iter().enumerate() {
+        typed(&manager, &recordings, id, &format!("{line}\r"));
+        shown.wait_for("r1# ", at + 1).await;
+    }
+    let recorded = recordings.stop(id).unwrap();
+    let steps = recorded.steps.steps.into_iter();
+    (steps.map(|s| s.send.unwrap()).collect(), recorded.notes)
+}
+
+#[tokio::test]
+async fn values_that_a_command_or_the_line_before_tells_are_masked() {
+    let lines = [
+        (
+            "/interface wifi security add name=office passphrase=Hidden1 pin=Hidden2",
+            "/interface wifi security add name=office passphrase={{secret}} pin={{secret_2}}",
+        ),
+        (
+            "/tool fetch url=\"ftp://bob:Hidden3@host/x\"",
+            "/tool fetch url=\"ftp://bob:{{secret_3}}@host/x\"",
+        ),
+        (
+            "/container envs add name=db value=Hidden4",
+            "/container envs add name=db value={{secret_4}}",
+        ),
+        ("/snmp community", "/snmp community"),
+        ("add name=Hidden5", "add name={{secret_5}}"),
+        (
+            "config system snmp community",
+            "config system snmp community",
+        ),
+        ("edit 1", "edit 1"),
+        ("set name \"Hidden6\"", "set name {{secret_6}}"),
+        ("next", "next"),
+        ("end", "end"),
+        ("set name \"inside\"", "set name \"inside\""),
+        ("interface Vlan10", "interface Vlan10"),
+        ("hsrp 10", "hsrp 10"),
+        ("authentication Hidden7", "authentication {{secret_7}}"),
+        ("tacacs server T", "tacacs server T"),
+        ("key 1234", "key {{secret_8}}"),
+        ("exit", "exit"),
+        ("key 1234", "key 1234"),
+        ("key 12345678", "key {{secret_9}}"),
+        ("radius server R", "radius server R"),
+        ("key chain KC", "key chain KC"),
+        ("key 1", "key 1"),
+        ("set community 65000:100", "set community 65000:100"),
+        (
+            "mysql -uroot -pHidden8 mydb",
+            "mysql -uroot -p{{secret_10}} mydb",
+        ),
+        ("ssh -p2222 host", "ssh -p2222 host"),
+    ];
+    // `exit` would end the session of the test's device.
+    let lines = lines.map(|(line, expected)| match line {
+        "exit" => ("quit", "quit"),
+        _ => (line, expected),
+    });
+    let (sends, _) = recorded_of(&lines.map(|(line, _)| line)).await;
+    assert_eq!(sends, lines.map(|(_, expected)| expected));
+}
+
+#[tokio::test]
+async fn the_lines_of_a_pasted_key_are_never_recorded() {
+    let body = "MIIEpAIBAAKCAQEA7bq0hiddenHIDDEN0123456789abcdefABCDEF+/0123456789";
+    let (sends, notes) = recorded_of(&[
+        "-----BEGIN RSA PRIVATE KEY-----",
+        body,
+        "aGlkZGVu",
+        "-----END RSA PRIVATE KEY-----",
+        "show clock",
+        body,
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "aGlkZGVu",
+        "show clock",
+        "show",
+    ])
+    .await;
+    assert_eq!(
+        sends,
+        [
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "{{secret}}",
+            "{{secret_2}}",
+            "-----END RSA PRIVATE KEY-----",
+            "show clock",
+            // Without its marks too.
+            "{{secret_3}}",
+            // One that was given up.
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "{{secret_4}}",
+            "show clock",
+            "show",
+        ]
+    );
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("a key or a certificate"), "{notes:?}");
+}
+
 #[tokio::test]
 async fn a_line_echoed_as_asterisks_is_taken_as_secret() {
     let (server, manager, id, shown) = device(false).await;

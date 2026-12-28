@@ -1986,6 +1986,11 @@ async function serialConsole(page) {
   await page.click(".slot.connect [data-quick-mode=serial]");
   await page.type(`${form} [name=serial-port]`, device.port);
   await page.type(`${form} [name=baud-rate]`, "115200");
+  // A machine with several serial ports lists them above the button.
+  await page.js(
+    `document.querySelector(arguments[0]).scrollIntoView({ block: "center" })`,
+    `${form} button[type=submit]`,
+  );
   await page.click(`${form} button[type=submit]`);
   const tab = await until("the serial session's tab", async () =>
     (await tabIds(page)).find((id) => !before.includes(id)),

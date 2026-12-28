@@ -207,6 +207,30 @@ fn telnet_over_tls_defaults_to_port_992_and_a_raw_host_never_uses_it() {
     assert_eq!(raw.tls, None);
 }
 
+#[test]
+fn a_folder_file_that_cannot_be_read_keeps_tls_where_it_names_it() {
+    // The marks a merge leaves behind.
+    let merged = |setting: &str| format!("<<<<<<< HEAD\n{setting}\n=======\n>>>>>>> main\n");
+    let hosts = [
+        ("Site/r1.yaml", "address: 192.0.2.1\nprotocol: telnet\n"),
+        (
+            "Site/r2.yaml",
+            "address: 192.0.2.2\nprotocol: telnet\ntelnet_tls: false\n",
+        ),
+    ];
+    for (setting, tls) in [("telnet_tls: true", true), ("platform: ios", false)] {
+        let hosts = hosts.map(|(file, text)| (file, text.to_string()));
+        let (temp, mut workspace) = workspace(&hosts);
+        let file = temp.path().join("tls/Site/_folder.yaml");
+        fs::write(file, merged(setting)).unwrap();
+        assert!(workspace.refresh().unwrap());
+        assert_eq!(target(&workspace, "Site/r1.yaml").tls.is_some(), tls);
+        assert_eq!(target(&workspace, "Site/r2.yaml").tls, None);
+        let said = &workspace.problems()[0].message;
+        assert_eq!(said.contains("inside TLS"), tls, "{said}");
+    }
+}
+
 #[tokio::test]
 async fn a_certificate_for_another_name_is_refused_without_a_question() {
     let root = Authority::new("enodix test root");

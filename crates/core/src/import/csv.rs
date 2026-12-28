@@ -29,6 +29,7 @@ use super::{
     settle_entries, write_planned, ImportReport, Planned, PreviewEntry, ReportEntry,
     PASSWORDS_SKIPPED,
 };
+use super::{on_one_line, Budget, TooMuch};
 pub use super::{
     ExistingProfile, FieldValue, ImportedHost, PreviewOutcome, ProfileChoice, ProposedProfile,
 };
@@ -37,6 +38,9 @@ use crate::workspace::import::{check_import_name, overlay, settings_from_text, T
 use crate::workspace::{bad_address, BadAddress};
 use crate::workspace::{join, HOST_EXTENSION};
 use crate::workspace::{CustomField, HostId, Settings, Workspace};
+
+/// The largest file read, in bytes.
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What separates the values of a CSV file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,13 +92,14 @@ pub enum CsvError {
     NotText,
     #[error("the quote opened on line {line} is never closed")]
     UnclosedQuote { line: usize },
+    #[error("the file has too many values: {0}")]
+    TooMuch(#[from] TooMuch),
 }
 
 impl CsvTable {
     /// Reads the CSV file at `path`.
     pub fn read(path: impl AsRef<Path>) -> Result<Self, CsvError> {
-        let bytes =
-            std::fs::read(path).map_err(|error| CsvError::Io(super::read_reason(&error)))?;
+        let bytes = super::read_capped(path.as_ref(), MAX_BYTES).map_err(CsvError::Io)?;
         Self::parse(&bytes)
     }
 
@@ -158,6 +163,8 @@ fn records(text: &str, separator: char) -> Result<Vec<(usize, Vec<String>)>, Csv
     // Nothing of the current field has been read yet (a quote opens it).
     let mut field_start = true;
     let mut quote_line = None;
+    // What the values take beside their text, which the file's size limits.
+    let mut budget = Budget::default();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if quote_line.is_some() {
@@ -189,6 +196,7 @@ fn records(text: &str, separator: char) -> Result<Vec<(usize, Vec<String>)>, Csv
                 }
                 fields.push(std::mem::take(&mut field));
                 let record = std::mem::take(&mut fields);
+                budget.take(std::mem::size_of::<(usize, Vec<String>)>())?;
                 if !(record.len() == 1 && record[0].is_empty() && field_start) {
                     records.push((record_line, record));
                 }
@@ -198,6 +206,7 @@ fn records(text: &str, separator: char) -> Result<Vec<(usize, Vec<String>)>, Csv
             }
             _ if c == separator => {
                 fields.push(std::mem::take(&mut field));
+                budget.take(std::mem::size_of::<String>())?;
                 field_start = true;
             }
             _ => {
@@ -575,6 +584,8 @@ pub enum MappingError {
     CustomKeyEmpty,
     #[error("the target folder {0} is not in this workspace")]
     NoSuchFolder(String),
+    #[error("the file cannot be imported: {0}")]
+    TooMuch(#[from] TooMuch),
 }
 
 /// A CSV file with its mapping and the folder its hosts go to.
@@ -879,7 +890,13 @@ impl<'a> Planner<'a> {
                 reason: Some(PASSWORDS_SKIPPED.into()),
             })
             .collect();
-        let mut rows: Vec<PreviewRow> = table.rows.iter().map(|row| self.plan_row(row)).collect();
+        let mut budget = Budget::default();
+        let mut rows: Vec<PreviewRow> = Vec::with_capacity(table.rows.len());
+        for row in &table.rows {
+            let planned = self.plan_row(row);
+            budget.take(planned.host.as_ref().map_or(0, ImportedHost::held))?;
+            rows.push(planned);
+        }
         let proposed_profiles = self.settle(&mut rows);
         let new_folders = self.folders.needed(&rows);
         Ok(ImportPreview {
@@ -946,9 +963,11 @@ impl<'a> Planner<'a> {
                 } => address = value.to_string(),
                 ColumnTarget::Field { field } => fields.push(FieldValue {
                     field: *field,
-                    value: value.to_string(),
+                    value: on_one_line(value),
                 }),
-                ColumnTarget::Custom { key } => custom.push(CustomField::new(key.trim(), value)),
+                ColumnTarget::Custom { key } => {
+                    custom.push(CustomField::new(key.trim(), on_one_line(value)));
+                }
                 ColumnTarget::Tags => tags.extend(
                     value
                         .split([',', ';', '|'])
@@ -1027,7 +1046,7 @@ impl<'a> Planner<'a> {
         let split = if self.import.split_port {
             match &bad {
                 Some(BadAddress::Port { host, port }) => Some((host.to_string(), port.to_string())),
-                Some(BadAddress::Space) => None,
+                Some(BadAddress::Space | BadAddress::Hidden) => None,
                 // An IPv6 address in brackets, `[2001:db8::1]:830`, as URLs
                 // write it.
                 None => address

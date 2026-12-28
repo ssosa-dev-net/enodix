@@ -321,6 +321,8 @@ impl SerialPorts for SystemSerialPorts {
         if let Some(problem) = PortNameRule::this_system().problem(port) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
         }
+        #[cfg(target_os = "linux")]
+        refuse_a_terminal_in_use(port)?;
         let opened = serialport::new(port, parameters.baud_rate)
             .data_bits(data_bits)
             .parity(parity)
@@ -376,6 +378,48 @@ fn port_info(port: serialport::SerialPortInfo) -> SerialPortInfo {
         name: port.port_name,
         kind,
     }
+}
+
+/// Refuses a pseudo terminal that programs run in, such as a terminal
+/// window's: opened as a port, it would take what is typed there. The end of
+/// a forwarded console (`socat pty,...`) has none.
+#[cfg(target_os = "linux")]
+fn refuse_a_terminal_in_use(port: &str) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    /// The device numbers of the pseudo terminals' ends under `/dev/pts`.
+    const PSEUDO: std::ops::RangeInclusive<u32> = 136..=143;
+    // One that is not there is said so by opening it.
+    let Ok(device) = std::fs::metadata(port).map(|there| there.rdev()) else {
+        return Ok(());
+    };
+    let (major, minor) = (libc::major(device), libc::minor(device));
+    if !PSEUDO.contains(&major) {
+        return Ok(());
+    }
+    // As the kernel writes it in `/proc/<pid>/stat`.
+    let number = (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12);
+    let runs_there = |stat: String| {
+        // After the program's name in parentheses: state, parent, group,
+        // session, terminal.
+        let after = stat.rsplit_once(") ").map_or("", |(_, after)| after);
+        let terminal = after.split(' ').nth(4).and_then(|text| text.parse().ok());
+        terminal.is_some_and(|terminal: i32| terminal as u32 == number)
+    };
+    let in_use = std::fs::read_dir("/proc")?
+        .flatten()
+        .filter(|entry| entry.file_name().as_encoded_bytes()[0].is_ascii_digit())
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
+        .any(runs_there);
+    if in_use {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "`{}` is not opened as a serial port: it is a terminal that programs run in",
+                port.escape_debug()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses an open descriptor that is not a terminal (#90).
