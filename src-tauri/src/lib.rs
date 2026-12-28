@@ -447,8 +447,7 @@ impl Shell {
             let Ok(state) = AppState::try_load(&self.data_folder) else {
                 return;
             };
-            state
-                .known_workspaces(None)
+            AppState::known_workspaces(&state, None)
                 .into_iter()
                 .map(|known| known.path)
                 .filter(|path| !same_folder(path, workspace.root()))
