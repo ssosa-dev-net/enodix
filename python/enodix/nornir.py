@@ -190,8 +190,8 @@ SSH_PORT_LIBRARIES = ("netmiko", "scrapli", "napalm")
 #: The connection plugins the package fills in a login for.
 LOGIN_LIBRARIES = SSH_PORT_LIBRARIES
 #: NAPALM drivers that go through Netmiko, to which ``optional_args``
-#: reach (``netmiko_helpers.netmiko_args``): the only ones that check the
-#: key against the app's. Every other driver (``junos`` through PyEZ, which
+#: reach (``netmiko_helpers.netmiko_args``): the only ones this plugin sets
+#: the check of the key against the app's up for. Every other driver (``junos`` through PyEZ, which
 #: accepts any key; ``iosxr_netconf``; ``eos`` and ``nxos`` over HTTPS...)
 #: gets no login unless named.
 NAPALM_CHECKED_DRIVERS = ("ios", "nxos_ssh")

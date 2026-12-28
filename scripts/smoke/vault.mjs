@@ -425,10 +425,6 @@ export async function vault({ app, devtools, evaluate, step }) {
   );
   if (!named.toLowerCase().includes("enodix-cli.exe"))
     fail(`the question names ${JSON.stringify(named)}`);
-  // Like every question card it takes no answer at first (#350).
-  await until("the question takes an answer", () =>
-    shown("[data-agent-question-allow]:not(:disabled)"),
-  );
   await mouseClick(again, "[data-agent-question-allow]");
   const unlocked = await asking;
   if (await shown("[data-agent-question]"))

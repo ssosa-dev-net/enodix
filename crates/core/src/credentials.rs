@@ -49,7 +49,7 @@ mod secrets;
 mod vault;
 mod vault_offer;
 
-pub(crate) use access::Members;
+pub(crate) use access::{now_ms, Members};
 pub use access::{
     AgentAccess, AgentApproval, AgentDecision, AgentQuestion, AgentRequest, AgentRequestKind,
     AgentSessionUse, AgentToken, JobGrant, AGENT_TOKEN_VARIABLE, APPROVAL_LIFETIME, CLI_NAME,

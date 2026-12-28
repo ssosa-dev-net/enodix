@@ -158,6 +158,8 @@ fn a_file_that_cannot_be_read_now_is_not_replaced() {
     std::os::unix::fs::symlink(&file, &file).unwrap();
 
     assert_eq!(Preferences::load(data.path()), Preferences::default());
+    let error = Preferences::try_load(data.path()).unwrap_err();
+    assert!(error.to_string().contains("preferences.yaml"), "{error}");
     let error = Preferences::default().save(data.path()).unwrap_err();
 
     assert!(error.to_string().contains("preferences.yaml"), "{error}");

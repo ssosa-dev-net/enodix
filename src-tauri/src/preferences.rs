@@ -22,13 +22,22 @@ pub(super) struct UserPreferences {
     now: Mutex<Preferences>,
     /// See [`Self::saving`].
     saving: Mutex<()>,
+    /// Why the file could not be read at launch: these are the defaults
+    /// then, and saving them would lose what it holds.
+    unread: Option<String>,
 }
 
 impl UserPreferences {
-    pub(super) fn new(preferences: Preferences) -> Self {
+    /// The preferences kept in `data_folder`.
+    pub(super) fn read(data_folder: &Path) -> Self {
+        let (preferences, unread) = match Preferences::try_load(data_folder) {
+            Ok(preferences) => (preferences, None),
+            Err(error) => (Preferences::load(data_folder), Some(error.to_string())),
+        };
         Self {
             now: Mutex::new(preferences),
             saving: Mutex::new(()),
+            unread,
         }
     }
 
@@ -52,6 +61,12 @@ async fn change_preferences(
     edit_off_main(app, move |app| {
         let preferred = app.state::<UserPreferences>();
         let _saving = preferred.saving();
+        if let Some(error) = &preferred.unread {
+            return Err(format!(
+                "nothing was changed: your preferences could not be read when the app \
+                 started. Close the app and start it again ({error})"
+            ));
+        }
         let before = preferred.lock().clone();
         let mut next = before.clone();
         change(&mut next)?;

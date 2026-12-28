@@ -413,7 +413,7 @@ impl Access {
             first
         });
         (on || *self.standing.borrow() == Standing::Asked).then(|| {
-            let cookie = self.cookie.iter().map(|b| format!("{b:02x}")).collect();
+            let cookie = crate::logging::hex(self.cookie);
             (COOKIE_PROTOCOL, cookie, self.display.screen)
         })
     }

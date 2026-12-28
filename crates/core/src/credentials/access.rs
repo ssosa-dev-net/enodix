@@ -205,7 +205,7 @@ impl fmt::Debug for AgentApproval {
 fn random_hex() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("the system gives random bytes");
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::logging::hex(bytes)
 }
 
 /// A job's proof that it may ask: 32 random bytes from the system, as hex,
@@ -1545,7 +1545,7 @@ fn named_hosts<T: AsRef<str>>(hosts: &[T]) -> String {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)

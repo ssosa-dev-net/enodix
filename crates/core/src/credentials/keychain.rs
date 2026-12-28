@@ -1057,8 +1057,9 @@ mod os {
     }
 
     /// The connection, or why there is none. Once made it is kept while its
-    /// Secret Service runs ([`call_once`]); a failure is kept for [`LOOK_AGAIN_AFTER`] (or until
-    /// [`look_again`]), then the Secret Service is looked for again.
+    /// Secret Service runs ([`call_once`]); a failure is kept for
+    /// [`LOOK_AGAIN_AFTER`] (or until [`look_again`]), then the Secret
+    /// Service is looked for again.
     fn connection() -> Result<Arc<Mutex<Connected>>, String> {
         let mut probe = probe().lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(connected) = &probe.connected {
@@ -1148,6 +1149,7 @@ mod os {
                 .build(),
         )
         .map_err(|e| absent(&e))?;
+        let before = owner(&bus).ok();
         let service = SecretService::connect_with_existing(EncryptionType::Dh, bus.clone())
             .map_err(|e| absent(&e))?;
         if let Err(error) = service.get_default_collection() {
@@ -1155,7 +1157,12 @@ mod os {
                 "the Secret Service has no default keyring to keep them in ({error})"
             ));
         }
+        // Asked again: the session may be with the one that ended meanwhile.
+        // (None before: the first call may have started it.)
         let owner = owner(&bus).map_err(|e| absent(&e))?;
+        if before.is_some_and(|before| before != owner) {
+            return Err(absent(&"it was just started again"));
+        }
         Ok(Connected {
             service,
             bus,
@@ -1183,11 +1190,18 @@ mod os {
         gone: bool,
     }
 
-    /// Runs `call`, which may change something, with the connection
-    /// ([`call_once`]).
+    /// Runs `call`, which may change something and so is never run twice,
+    /// with the connection ([`call_once`]): a new one if the Secret Service
+    /// was gone before.
     fn call<T: Send + 'static>(
         call: impl FnOnce(&Connected) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
+        read_call(|connected| {
+            if connected.is_gone() {
+                return Err(StoreError("the Secret Service has ended".into()));
+            }
+            Ok(())
+        })?;
         call_once(call).map_err(|failed| failed.error)
     }
 
@@ -1197,9 +1211,10 @@ mod os {
         call: impl FnOnce(&Connected) -> Result<T, StoreError> + Clone + Send + 'static,
     ) -> Result<T, StoreError> {
         match call_once(call.clone()) {
-            Err(Failed { gone: true, .. }) => self::call(call),
-            done => done.map_err(|failed| failed.error),
+            Err(Failed { gone: true, .. }) => call_once(call),
+            done => done,
         }
+        .map_err(|failed| failed.error)
     }
 
     /// Runs `call` with the connection, on a thread of its own, waiting

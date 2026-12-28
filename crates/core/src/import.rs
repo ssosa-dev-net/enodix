@@ -299,8 +299,12 @@ pub(crate) fn write_planned_in(
         reason,
     };
 
+    let refused = loops_of_the_chosen(workspace, planned, replace);
     let mut writes = Vec::new();
-    for planned in planned {
+    for (index, planned) in planned.iter().enumerate() {
+        if refused.contains_key(&index) {
+            continue;
+        }
         match (planned.outcome, planned.host) {
             (PreviewOutcome::Create { .. }, Some(host)) => writes.push(HostWrite::New {
                 folder: host.folder.clone(),
@@ -319,7 +323,13 @@ pub(crate) fn write_planned_in(
     let written = workspace.write_imported_in(writes, folder_settings);
     let mut outcomes = written.outcomes.into_iter();
 
-    for planned in planned {
+    for (index, planned) in planned.iter().enumerate() {
+        if let Some(reason) = refused.get(&index) {
+            report
+                .failed
+                .push(entry(planned, None, Some(reason.clone())));
+            continue;
+        }
         match (planned.outcome, planned.host) {
             (PreviewOutcome::Create { .. }, Some(_)) => match outcomes.next() {
                 Some(WriteOutcome::Created(id)) => {
@@ -1048,22 +1058,44 @@ fn loop_reason(names: &[&str]) -> String {
 
 /// Refuses the jump host of each entry on a loop that goes through a host of
 /// the workspace, as the hosts will be once every entry is written. A loop
-/// of new hosts only is left to [`settle_jump_hosts`]. Each host is passed
-/// once.
+/// the entries form by themselves is left to [`settle_jump_hosts`].
 fn refuse_loops_through_workspace(
     workspace: &Workspace,
     own: &[Option<HostId>],
     by_id: &HashMap<String, usize>,
     jump: &mut [Jump],
 ) {
-    // The jump host `id` will have; an entry that names none keeps the one
-    // its host has, or its folder's.
-    let next = |id: &HostId, jump: &[Jump]| -> Option<HostId> {
-        match by_id.get(&names::folded(id.as_str())).map(|at| &jump[*at]) {
-            Some(Jump::Entry(target)) => return own[*target].clone(),
-            Some(Jump::Workspace(target)) => return Some(target.clone()),
-            Some(Jump::None | Jump::Refused(_)) | None => {}
+    let entry = |id: &HostId| by_id.get(&names::folded(id.as_str())).copied();
+    let named = |id: &HostId| match &jump[entry(id)?] {
+        Jump::Entry(target) => own[*target].clone(),
+        Jump::Workspace(target) => Some(target.clone()),
+        Jump::None | Jump::Refused(_) => None,
+    };
+    let starts = own.iter().flatten().filter(|id| named(id).is_some());
+    let mut loops = jump_loops(workspace, starts, named);
+    loops.retain(|ids| {
+        !ids.iter()
+            .all(|id| entry(id).is_some_and(|at| matches!(jump[at], Jump::Entry(_))))
+    });
+    for ids in loops {
+        let reason = loop_of(&ids);
+        for at in ids.iter().filter_map(entry) {
+            if matches!(jump[at], Jump::Workspace(_) | Jump::Entry(_)) {
+                jump[at] = Jump::Refused(reason.clone());
+            }
         }
+    }
+}
+
+/// The loops of jump hosts that the ways from `starts` end in: `named` gives
+/// the jump host an import writes for a host; one it gives none for keeps
+/// its own, or its folder's. Each host is passed once.
+fn jump_loops<'a>(
+    workspace: &Workspace,
+    starts: impl Iterator<Item = &'a HostId>,
+    named: impl Fn(&HostId) -> Option<HostId>,
+) -> Vec<Vec<HostId>> {
+    let kept = |id: &HostId| -> Option<HostId> {
         let set = match workspace.resolve_host(id) {
             Some(host) => host.settings.jump_host,
             None => {
@@ -1080,38 +1112,70 @@ fn refuse_loops_through_workspace(
         let target = workspace.find_host_id(set.value.trim())?;
         (target != *id || set.origin == Origin::Host).then_some(target)
     };
+    let mut loops = Vec::new();
     // The start whose way each host is on.
     let mut passed: HashMap<HostId, usize> = HashMap::new();
-    for start in 0..jump.len() {
-        if !matches!(jump[start], Jump::Workspace(_)) {
-            continue;
-        }
+    for (start, id) in starts.enumerate() {
         let mut path: Vec<HostId> = Vec::new();
-        let mut at = own[start].clone();
+        let mut at = Some(id.clone());
         while let Some(id) = at {
             match passed.get(&id) {
                 Some(way) if *way == start => {
                     let from = path.iter().position(|seen| *seen == id).unwrap_or(0);
-                    let ids: Vec<&str> = path[from..].iter().map(HostId::as_str).collect();
-                    let reason = loop_reason(&ids);
-                    for id in &path[from..] {
-                        if let Some(entry) = by_id.get(&names::folded(id.as_str())) {
-                            if matches!(jump[*entry], Jump::Workspace(_) | Jump::Entry(_)) {
-                                jump[*entry] = Jump::Refused(reason.clone());
-                            }
-                        }
-                    }
+                    loops.push(path.split_off(from));
                     break;
                 }
                 Some(_) => break,
                 None => {
                     passed.insert(id.clone(), start);
-                    at = next(&id, jump);
+                    at = named(&id).or_else(|| kept(&id));
                     path.push(id);
                 }
             }
         }
     }
+    loops
+}
+
+/// [`loop_reason`] of the hosts `ids`.
+fn loop_of(ids: &[HostId]) -> String {
+    let ids: Vec<&str> = ids.iter().map(HostId::as_str).collect();
+    loop_reason(&ids)
+}
+
+/// Why each of `planned` that would be written cannot be: its jump host
+/// would form a loop, as the hosts that exist and are not in `replace` stay
+/// as they are (the preview takes every entry as written).
+fn loops_of_the_chosen(
+    workspace: &Workspace,
+    planned: &[Planned<'_>],
+    replace: &[HostId],
+) -> HashMap<usize, String> {
+    let mut written: HashMap<HostId, (usize, HostId)> = HashMap::new();
+    let mut starts: Vec<&HostId> = Vec::new();
+    for (index, planned) in planned.iter().enumerate() {
+        let id = match planned.outcome {
+            PreviewOutcome::Create { id } => id,
+            PreviewOutcome::Exists { id } if replace.contains(id) => id,
+            _ => continue,
+        };
+        let jump_host = planned
+            .host
+            .and_then(|host| host.settings.jump_host.as_ref());
+        if let Some(jump_host) = jump_host {
+            starts.push(id);
+            written.insert(id.clone(), (index, HostId::new(jump_host)));
+        }
+    }
+    let named = |id: &HostId| written.get(id).map(|(_, jump_host)| jump_host.clone());
+    let mut refused = HashMap::new();
+    for ids in jump_loops(workspace, starts.into_iter(), named) {
+        let reason = loop_of(&ids);
+        for (index, _) in ids.iter().filter_map(|id| written.get(id)) {
+            refused.insert(*index, reason.clone());
+        }
+    }
+    refused
 }
 
 impl ImportReport {

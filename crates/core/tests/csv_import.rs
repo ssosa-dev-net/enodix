@@ -1805,6 +1805,43 @@ fn a_loop_through_a_host_that_is_not_in_the_file_fails_the_row() {
 }
 
 #[test]
+fn a_loop_through_a_jump_host_given_by_name_fails_the_row() {
+    // b keeps its jump host, as its cell is empty.
+    let (_temp, root, mut workspace) = workspace_of(&[
+        ("a.yaml", "address: 10.0.0.1\n"),
+        ("b.yaml", "address: 10.0.0.2\njump_host: a.yaml\n"),
+    ]);
+    let job = with_jump_hosts("a,10.0.0.1,b\nb,10.0.0.2,\n", "");
+    let replace = [HostId::new("a.yaml"), HostId::new("b.yaml")];
+    let report = job.run(&mut workspace, &replace).unwrap();
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(loops(failed[0].2.as_ref()), "{failed:?}");
+    assert_eq!(read(&root, "a.yaml"), "address: 10.0.0.1\n");
+}
+
+#[test]
+fn a_loop_through_a_host_that_is_not_confirmed_fails_the_row() {
+    // With both rows written there is no loop; with b's alone there is.
+    let (_temp, root, mut workspace) = workspace_of(&[
+        ("a.yaml", "address: 10.0.0.1\njump_host: b.yaml\n"),
+        ("b.yaml", "address: 10.0.0.2\n"),
+        ("c.yaml", "address: 10.0.0.3\n"),
+    ]);
+    let job = with_jump_hosts("a,10.0.0.1,c.yaml\nb,10.0.0.2,a.yaml\n", "");
+    let report = job.run(&mut workspace, &[HostId::new("b.yaml")]).unwrap();
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(loops(failed[0].2.as_ref()), "{failed:?}");
+    assert_eq!(read(&root, "b.yaml"), "address: 10.0.0.2\n");
+
+    let replace = [HostId::new("a.yaml"), HostId::new("b.yaml")];
+    let report = job.run(&mut workspace, &replace).unwrap();
+    assert!(report.failed.is_empty());
+    assert!(read(&root, "b.yaml").contains("jump_host: a.yaml"));
+}
+
+#[test]
 fn two_rows_that_are_one_host_of_the_workspace_fail_the_second() {
     let (_temp, root, mut workspace) =
         workspace_of(&[("sw1.yaml", "name: core\naddress: 10.0.0.1\n")]);

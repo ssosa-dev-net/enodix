@@ -12,9 +12,9 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 
-use enodix_core::credentials::{CredentialStore, KeychainStore};
+use enodix_core::credentials::{CredentialStore, KeychainStore, SecretValue};
 use futures::StreamExt;
 use zbus::message::Type;
 use zbus::{MessageStream, ObjectPath, Variant};
@@ -28,6 +28,9 @@ const ITEM: &str = "/org/freedesktop/secrets/collection/test/1";
 /// session encrypts it whose service gave 1 as its public key: the shared
 /// secret is then 1 too, so the key is always the same. The IV is all zeros.
 const SECRET: &str = "6fc1d4e38d25bf89bcf85ced8b96f6699e3f51520f3515be5b59a607ff77bd04b98f70d96cf506bafaf266c165dea403454bbc4b44c7a06d86457d26d21d44d89192f9ecb5fa718149d41cf06add17a7";
+
+/// What the item holds: its IV and its bytes.
+static KEPT: Mutex<Option<(Vec<u8>, Vec<u8>)>> = Mutex::new(None);
 
 struct Bus {
     daemon: Child,
@@ -160,13 +163,33 @@ async fn answer(
                     )
                     .await;
             }
-            let value: Vec<u8> = (0..SECRET.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(&SECRET[at..at + 2], 16).unwrap())
-                .collect();
+            let kept = KEPT.lock().unwrap().clone();
+            let (iv, value) = kept.unwrap_or_else(|| {
+                let first = (0..SECRET.len())
+                    .step_by(2)
+                    .map(|at| u8::from_str_radix(&SECRET[at..at + 2], 16).unwrap())
+                    .collect();
+                (vec![0u8; 16], first)
+            });
             connection
-                .reply(&header, &((own, vec![0u8; 16], value, "text/plain"),))
+                .reply(&header, &((own, iv, value, "text/plain"),))
                 .await
+        }
+        "SetSecret" => {
+            let body = call.body();
+            let ((with, iv, value, _),): ((ObjectPath<'_>, Vec<u8>, Vec<u8>, String),) =
+                body.deserialize()?;
+            if with != own {
+                return connection
+                    .reply_error(
+                        &header,
+                        "org.freedesktop.Secret.Error.NoSession",
+                        &"The session does not exist",
+                    )
+                    .await;
+            }
+            *KEPT.lock().unwrap() = Some((iv, value));
+            connection.reply(&header, &()).await
         }
         other => {
             connection
@@ -202,4 +225,11 @@ fn a_secret_service_started_again_is_used_at_once() {
     let second = Service::start(&bus.address, "/org/freedesktop/secrets/session/second");
     assert_eq!(read().unwrap().as_deref(), Some("s3cret"));
     second.stop();
+    // A change is asked of the new one too, the first time.
+    let third = Service::start(&bus.address, "/org/freedesktop/secrets/session/third");
+    store
+        .put_secret(SCOPE, "token", &SecretValue::new("changed"))
+        .unwrap();
+    assert_eq!(read().unwrap().as_deref(), Some("changed"));
+    third.stop();
 }

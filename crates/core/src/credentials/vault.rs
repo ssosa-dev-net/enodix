@@ -94,6 +94,7 @@ use super::{
     ScopedProfile, ScopedSecret, SecretValue, StoreContents, StoreError,
 };
 use crate::data_folders::rename_patiently;
+use crate::logging::hex;
 use crate::policy::Forbidden;
 
 /// The vault's file name in the data folder.
@@ -433,7 +434,7 @@ impl Sealed {
             hash.update(b"/");
             hash.update(part.as_bytes());
         }
-        hex(&hash.finalize())
+        hex(hash.finalize())
     }
 }
 
@@ -1349,8 +1350,8 @@ impl Vault {
         let check = seal(&check_nonce, b"", b"/check")?;
         let nonce = XNonce::generate();
         let ciphertext = seal(&nonce, &plain, b"/body")?;
-        sealed.check = hex(&[&check_nonce[..], &check].concat());
-        sealed.nonce = hex(&nonce);
+        sealed.check = hex([&check_nonce[..], &check].concat());
+        sealed.nonce = hex(nonce);
         sealed.body = hex(&ciphertext);
         sealed.checksum = sealed.digest();
         let file = serde_json::to_vec_pretty(&sealed)
@@ -1923,10 +1924,6 @@ fn remove_leftovers(path: &Path) {
             let _ = fs::remove_file(entry.path());
         }
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {

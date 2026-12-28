@@ -5,10 +5,11 @@
 //! its Python package (`python -m enodix.enrich`, [`ENRICH_MODULE`]) as a
 //! script job. Pre-flight keeps the hosts it can reach: SSH, a platform
 //! definition with a NAPALM driver that checks the host key
-//! ([`napalm_driver`]), a stored credential profile, no jump host. The
-//! script asks NAPALM for each host's facts with the host's own login and
-//! writes them to the file [`FACTS_VARIABLE`] names ([`FACTS_FORMAT`]); the
-//! job reads that file when the script ends and keeps the [`CollectedFacts`] with the run.
+//! ([`napalm_driver`]), a stored credential profile, and jump hosts, if any,
+//! that can be tunnelled. The script asks NAPALM for each host's facts with
+//! the host's own login and writes them to the file [`FACTS_VARIABLE`] names
+//! ([`FACTS_FORMAT`]); the job reads that file when the script ends and
+//! keeps the [`CollectedFacts`] with the run.
 //!
 //! Nothing is written until the user applies a [`preview`]: per host, what
 //! the device reports that the host does not have yet ([`ChangeKind::New`])

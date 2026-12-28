@@ -108,18 +108,21 @@ let listening = false;
 function followHosts() {
   if (listening) return;
   listening = true;
-  onHostsMoved((moves) => {
+  onHostsMoved((moves, root) => {
+    const shown = inventory.workspace?.root === root;
     for (const { from, to } of moves) {
       if (from === to) continue;
+      const draft = drafts[from];
+      // A host of a workspace left meanwhile is another one, of the same id.
+      if (!shown && draft?.workspace !== root) continue;
       // Whatever went from or was edited under `to` before was another host.
       movedTo.delete(to);
-      delete drafts[to];
+      if (drafts[to]?.workspace === root) delete drafts[to];
       movedTo.set(from, to);
-      const draft = drafts[from];
       if (!draft) continue;
       const copy = $state.snapshot(draft) as Draft;
       delete drafts[from];
-      const saved = savedHost(to);
+      const saved = shown ? savedHost(to) : null;
       // A name not being edited follows the host's new name.
       const name =
         copy.edited.name === copy.base.name && saved ? saved.name : null;

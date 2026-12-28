@@ -443,7 +443,11 @@ impl Shell {
                 .app_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            AppState::load(&self.data_folder)
+            // Not known now: whose logs are whose is not either. Next time.
+            let Ok(state) = AppState::try_load(&self.data_folder) else {
+                return;
+            };
+            state
                 .known_workspaces(None)
                 .into_iter()
                 .map(|known| known.path)
@@ -7363,7 +7367,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(tftp::TftpServers::default());
             app.manage(sftp::SftpServers::default());
             app.manage(ftp::FtpServers::default());
-            let preferences = Preferences::load(&data_folder);
+            let preferred = UserPreferences::read(&data_folder);
+            let preferences = preferred.lock().clone();
             app.state::<Configs>()
                 .0
                 .set_git_repositories(preferences.git_repositories());
@@ -7392,7 +7397,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             shared_jumps.set_sharing(preferences.jump_sharing());
             jumps::tell_windows(app.handle().clone(), shared_jumps.clone());
             policy::tell_windows(app.handle().clone(), locker.clone(), shared_jumps.clone());
-            app.manage(UserPreferences::new(preferences));
+            app.manage(preferred);
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks
             // if the preference says so.

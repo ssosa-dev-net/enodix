@@ -2590,8 +2590,9 @@ fn script_runnable(
 
 /// How `host` takes part in filling in from devices (its NAPALM driver)
 /// and the name of its definition, or why it cannot: it is not reached
-/// over SSH, its definition has no NAPALM driver that checks its host key, it has no stored
-/// profile, or it is behind jump hosts that cannot be tunnelled.
+/// over SSH, its definition has no NAPALM driver that checks its host key,
+/// it has no stored profile, or it is behind jump hosts that cannot be
+/// tunnelled.
 fn enrich_runnable(
     workspace: &Workspace,
     profiles: &Profiles<'_>,

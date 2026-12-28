@@ -287,17 +287,18 @@ impl TaskScheduler {
                 .args(["/FO", "CSV", "/NH"]))
         };
         let folder = query(&["/TN", &format!("\\{}\\", self.folder)])?;
-        if folder.status.success() {
-            return Ok(self.ids_in_listing(&decode(&folder.stdout)));
+        let mut listing = decode(&folder.stdout);
+        if !folder.status.success() {
+            // One unreadable task makes a query fail too, with the others
+            // listed: what either lists is there.
+            let all = decode(&query(&[])?.stdout);
+            if !all.lines().any(|line| line.starts_with("\"\\")) {
+                return Err(said("Task Scheduler", &folder));
+            }
+            listing.push('\n');
+            listing.push_str(&all);
         }
-        let all = decode(&query(&[])?.stdout);
-        // One unreadable task makes this query fail too, with the others
-        // listed.
-        if all.lines().any(|line| line.starts_with("\"\\")) {
-            Ok(Vec::new())
-        } else {
-            Err(said("Task Scheduler", &folder))
-        }
+        Ok(self.ids_in_listing(&listing))
     }
 
     /// The task of the schedule `id`, and whose it is: none when there is
