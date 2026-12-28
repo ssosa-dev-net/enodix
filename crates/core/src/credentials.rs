@@ -2480,11 +2480,7 @@ impl<'a> Profiles<'a> {
             return leg.sends_secret.then(|| change(None));
         };
         let same_way = kept.way == leg.way;
-        // Turning TLS on is no reason to ask.
-        let same_place = kept.place.same(&leg.now)
-            || (!kept.place.tls
-                && leg.now.tls
-                && kept.place.same(&leg.now.clone().with_tls(false)));
+        let same_place = stays_there(&kept.place, &leg.now);
         let same_profile = kept
             .profile
             .as_deref()
@@ -2554,11 +2550,12 @@ impl<'a> Profiles<'a> {
     }
 
     /// Keeps where `leg` goes now, with its profile (#343), and whether it
-    /// moved there with nobody asked, as it sends no secret.
+    /// moved there with nobody asked, as it sends no secret. Another profile
+    /// at the same place is no move.
     fn remember(&self, kept: &mut KeptOfScope<'_>, leg: &Leg) -> std::io::Result<()> {
         let unasked = !leg.sends_secret
             && match kept.by(&leg.host, leg.way) {
-                Some(before) => before.unasked || self.change_of(kept, leg).is_some(),
+                Some(before) => before.unasked || !stays_there(&before.place, &leg.now),
                 None => true,
             };
         let profile = (leg.way != LoginWay::Proxy).then_some(leg.profile.as_str());
@@ -2595,6 +2592,12 @@ impl<'a> Profiles<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether a login that went to `before` stays there going to `now`. Turning
+/// TLS on is no reason to ask.
+fn stays_there(before: &LoginPlace, now: &LoginPlace) -> bool {
+    before.same(now) || (!before.tls && now.tls && before.same(&now.clone().with_tls(false)))
 }
 
 impl Profiles<'_> {

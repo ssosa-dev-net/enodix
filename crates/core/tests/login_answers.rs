@@ -1119,6 +1119,30 @@ fn enter_enable_turned_on_after_a_move_nobody_was_asked_about_waits() {
     );
 }
 
+/// A key's or an agent's login in between, at the same place, is no move:
+/// the password chosen again in the app goes there without a question.
+#[test]
+fn another_profile_at_the_same_place_is_no_move() {
+    let with = |profile: &str| {
+        telnet_host(2301, ANSWER).replace("profile: lab", &format!("profile: {profile}"))
+    };
+    let mut lab = Lab::new(&[("r1.yaml", with("lab"))]);
+    let agent = ProfileAuth::Agent {
+        key: None,
+        only_this_key: false,
+    };
+    lab.profile_with("agent", agent, None);
+    assert_eq!(telnet_waits(&lab), None);
+    lab.rewrite("r1.yaml", &with("agent"));
+    assert_eq!(telnet_waits(&lab), None);
+    lab.rewrite("r1.yaml", &with("lab"));
+    let id = HostId::new("r1.yaml");
+    lab.places
+        .profile_chosen(&lab.workspace, &id, Some("agent"), "lab")
+        .unwrap();
+    assert_eq!(telnet_waits(&lab), None);
+}
+
 #[test]
 fn a_telnet_login_waits_when_its_jump_hosts_change() {
     let jump = |address: &str| format!("address: {address}\ncredential_profile: key\n");
