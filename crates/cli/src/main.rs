@@ -689,14 +689,7 @@ pub(crate) fn warn(problem: impl std::fmt::Display) {
 /// `text` of several lines for a terminal: its line breaks stay, any other
 /// control or invisible character is written out as [`visible`] does it.
 pub(crate) fn visible_lines(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\n' => shown.push(c),
-            c => shown.push_str(&visible(c.encode_utf8(&mut [0; 4]))),
-        }
-    }
-    shown
+    text.split('\n').map(visible).collect::<Vec<_>>().join("\n")
 }
 
 /// Writes `value`, called `what`, to stdout as indented JSON.

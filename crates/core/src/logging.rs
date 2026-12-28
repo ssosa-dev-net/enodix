@@ -622,7 +622,7 @@ impl std::fmt::Debug for Creating {
 }
 
 /// What a log leaves free on its disk ([`SessionLog::with_disk_reserve`]).
-const DISK_RESERVE: u64 = 256 << 20;
+const DISK_RESERVE: u64 = 64 << 20;
 
 /// How much a log writes before it looks at the disk's free space again.
 const LOOK_EVERY: u64 = 1 << 20;

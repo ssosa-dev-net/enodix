@@ -220,6 +220,12 @@ pub enum SessionTarget {
 }
 
 impl SessionTarget {
+    /// Whether the device may keep what stands on the line when the
+    /// connection ends, as behind a serial port or a console server.
+    fn line_outlives_connection(&self) -> bool {
+        matches!(self, Self::Telnet(_) | Self::Raw(_) | Self::Serial(_))
+    }
+
     /// Whether the session's traffic is safe from eavesdroppers on the
     /// network: SSH encrypts it, and telnet over TLS (#133); plain telnet
     /// and raw TCP send everything, passwords included, in the clear. A
@@ -3286,8 +3292,10 @@ impl SessionManager {
         let multi_send = self.inner.multi_send.clone();
         let step_runs = self.inner.step_runs.clone();
         let script_lines = self.inner.script_lines.clone();
-        // Of the connection before this one.
-        script_lines.remove(id);
+        // What a script typed before stands on a console's line still.
+        if !entry.target.line_outlives_connection() {
+            script_lines.remove(id);
+        }
         let moves: Arc<[crate::credentials::AddressChange]> = entry
             .origin
             .as_ref()

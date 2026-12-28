@@ -3384,9 +3384,13 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
             continue;
         }
         let entry_path = join(&path, &entry_name);
-        let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-        // One that is refused is reported by the reading below.
-        let is_dir = plain_file::metadata(&entry.path()).is_ok_and(|there| there.is_dir());
+        let kind = entry.file_type().ok();
+        let is_link = kind.is_some_and(|kind| kind.is_symlink());
+        let is_dir = match kind {
+            Some(kind) if !is_link => kind.is_dir(),
+            // One that is refused is reported by the reading below.
+            _ => plain_file::is_dir(&entry.path()),
+        };
 
         if is_dir && is_link {
             // A link can point back up the tree; folders are real directories.

@@ -1,6 +1,6 @@
 //! The room a download, or an upload to a temporary server, leaves on this
-//! computer's disk: a device chooses how much it sends, so the disk is looked at before the file is made and again
-//! as it grows.
+//! computer's disk: a device chooses how much it sends, so the disk is looked
+//! at before the file is made and again as it grows.
 
 use std::path::{Path, PathBuf};
 

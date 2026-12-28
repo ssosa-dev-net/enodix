@@ -22,7 +22,7 @@ use enodix_core::script_sessions::{
 };
 use enodix_core::session::{
     AntiIdle, AntiIdleText, SessionEvent, SessionEvents, SessionId, SessionManager, SessionRecord,
-    SessionRecords, SessionState, SessionTarget, SshTarget, TerminalSize,
+    SessionRecords, SessionState, SessionTarget, SshTarget, TelnetTarget, TerminalSize,
 };
 use enodix_core::workspace::{Environment, HostId};
 use support::{device_prompt, known_hosts, next_state, output_ending_with, TestSshServer, WAIT};
@@ -329,9 +329,14 @@ async fn a_line_that_waits_for_a_file_transfer_goes_with_the_grant() {
 async fn a_line_left_on_a_console_is_still_there_after_a_reconnect() {
     let mut lab = Lab::new();
     let server = support::telnet::TestTelnetServer::start().await;
-    let (id, mut events) = lab
-        .manager
-        .open(SessionTarget::Telnet(server.target()), SIZE);
+    let target = TelnetTarget {
+        anti_idle: Some(AntiIdle {
+            every: Duration::from_millis(100),
+            send: Some(AntiIdleText::new("\r")),
+        }),
+        ..server.target()
+    };
+    let (id, mut events) = lab.manager.open(SessionTarget::Telnet(target), SIZE);
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     consume(events);
@@ -343,6 +348,9 @@ async fn a_line_left_on_a_console_is_still_there_after_a_reconnect() {
     lab.records.record(id, record);
     let (_grant, run) = lab.run();
     lab.granted(&run, &["r1"]).await;
+    while server.lines().is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     lab.scripts.send(&run, id, "relo", false).await.unwrap();
 
     lab.manager.close(id).unwrap();
@@ -355,6 +363,9 @@ async fn a_line_left_on_a_console_is_still_there_after_a_reconnect() {
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     consume(events);
+    let entered = server.lines().len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(server.lines().len(), entered, "nothing enters that line");
     let (_grant, later) = lab.run();
     lab.granted(&later, &["r1"]).await;
     let scripts = lab.scripts.clone();

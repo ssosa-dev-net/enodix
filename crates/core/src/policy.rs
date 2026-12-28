@@ -347,7 +347,12 @@ impl fmt::Display for Mistake {
 /// Whether `real`, a real path, is `folder` or in it, a whole name at a time
 /// and only by names the system takes for the same: here a match allows.
 fn is_within(real: &Path, folder: &Path) -> bool {
-    let folder = app_folder(folder);
+    let folder = match cfg!(windows) {
+        // Real paths have no other separator.
+        true => PathBuf::from(folder.to_string_lossy().replace('/', r"\")),
+        false => folder.to_path_buf(),
+    };
+    let folder = app_folder(&folder);
     let mut real = parts_of(real).into_iter();
     parts_of(&folder).iter().all(|part| {
         real.next()

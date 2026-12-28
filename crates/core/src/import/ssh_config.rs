@@ -351,6 +351,14 @@ impl SshConfig {
         }
     }
 
+    /// Whether `written` is on a network share, and not in the user's own
+    /// `.ssh`, which may be on one and be named in full.
+    fn on_anothers_share(&self, written: &str) -> bool {
+        let own =
+            |dir: &PathBuf| !dir.as_os_str().is_empty() && Path::new(written).starts_with(dir);
+        on_a_share(written) && !self.ssh_dir.as_ref().is_some_and(own)
+    }
+
     /// The files an `Include` value names: a path, or a pattern in its last
     /// part, in order of name.
     fn include_paths(&self, written: &str) -> Result<Vec<PathBuf>, String> {
@@ -362,18 +370,14 @@ impl SshConfig {
         {
             under(&home, rest)
         } else {
-            let path = PathBuf::from(written);
-            // One in the user's own folders may be named in full.
-            if on_a_share(written)
-                && !(path.starts_with(&ssh_dir) && !ssh_dir.as_os_str().is_empty())
-            {
+            if self.on_anothers_share(written) {
                 return Err(
                     "not read: a file on a network share is not opened, as that would \
                             sign in to its server with your account; copy it to this computer"
                         .into(),
                 );
             }
-            path
+            PathBuf::from(written)
         };
         if crate::session::device_name(&path.to_string_lossy()).is_some() {
             return Err("not read: it is a device, not a file".into());
@@ -537,7 +541,7 @@ impl SshConfig {
                 "the path of the key file is longer than {MAX_PATH} characters"
             ));
         }
-        if on_a_share(written) {
+        if self.on_anothers_share(written) {
             return Err(format!(
                 "{written} is on a network share, and opening it would sign in to its server with \
                  your account: copy the key to this computer, or choose it yourself in Logins"

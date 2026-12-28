@@ -120,8 +120,7 @@ const REPLACED_WAIT: Duration = Duration::from_millis(500);
 const SILENT_AFTER: Duration = Duration::from_millis(500);
 
 /// Why a transfer a newer request replaced ended.
-const REPLACED: &str =
-    "a newer request from the same address replaced it before the device answered";
+const REPLACED: &str = "a newer request took its place before the device answered";
 
 /// How many times a packet is sent again before the transfer is given up.
 pub const RETRIES: u32 = 5;
@@ -846,8 +845,9 @@ async fn take_request(
 }
 
 /// A transfer's place in [`MAX_TRANSFERS_PER_ADDRESS`] and
-/// [`MAX_TRANSFERS`], given back when dropped: as the transfer ends, or as soon as the device is done with it
-/// (an upload's last acknowledgement sent, see [`receive_file`]).
+/// [`MAX_TRANSFERS`], given back when dropped: as the transfer ends, or as
+/// soon as the device is done with it (an upload's last acknowledgement sent,
+/// see [`receive_file`]).
 struct AddressSlot {
     shared: Arc<Shared>,
     address: IpAddr,

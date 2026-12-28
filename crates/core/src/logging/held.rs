@@ -89,11 +89,18 @@ mod platform {
 
     pub(super) type Folder = File;
 
+    /// How a folder is opened, only to reach what is in it: on Linux also one
+    /// that the user may not list.
+    #[cfg(target_os = "linux")]
+    const FOLDER: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+    #[cfg(not(target_os = "linux"))]
+    const FOLDER: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
+
     pub(super) fn root(path: &Path) -> io::Result<Folder> {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .custom_flags(FOLDER | libc::O_CLOEXEC)
             .open(path)
     }
 
@@ -129,8 +136,7 @@ mod platform {
         name: &str,
         create: bool,
     ) -> io::Result<()> {
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
-        let mut next = open_at(folder, name, flags);
+        let mut next = open_at(folder, name, FOLDER);
         let is_missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
         if create && next.as_ref().is_err_and(is_missing) {
             let name_c = c_name(name)?;
@@ -138,7 +144,7 @@ mod platform {
             let made = done(unsafe { libc::mkdirat(folder.as_raw_fd(), name_c.as_ptr(), 0o700) });
             match made {
                 Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-                _ => next = open_at(folder, name, flags),
+                _ => next = open_at(folder, name, FOLDER),
             }
         }
         *folder = next?;

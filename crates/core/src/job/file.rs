@@ -632,10 +632,11 @@ impl Sender {
         cancel: &mut watch::Receiver<bool>,
     ) -> (HostState, Option<u64>) {
         let remote = remote(host);
-        // SCP writes over the file there as it goes, so a pinned file is read
-        // again whole; over SFTP the copy is compared before it takes its
-        // place. A file gone is the engine's to say (it names the file).
-        let whole = self.file.sha256.is_some() && ready.link.protocol() == Protocol::Scp;
+        // SCP, and SFTP where the device cannot rename, write over the file
+        // there as they go, so a pinned file is read again whole; a copy
+        // beside it is compared before it takes its place. A file gone is the engine's to say (it names the file).
+        let whole = self.file.sha256.is_some()
+            && (self.overwrite || ready.link.protocol() == Protocol::Scp);
         let file = self.file.clone();
         let changed = tokio::task::spawn_blocking(move || match whole {
             true => match planned_hashes(&file) {

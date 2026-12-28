@@ -96,11 +96,6 @@ fn hosts_word(count: usize) -> &'static str {
     }
 }
 
-/// Whether `path` is a folder, or a link to one.
-fn is_folder(path: &Path) -> bool {
-    crate::plain_file::metadata(path).is_ok_and(|there| there.is_dir())
-}
-
 impl Workspace {
     /// Whether deleted hosts and folders go to the system's recycle bin
     /// where there is one. The app turns it on; it is off by default, so
@@ -159,7 +154,7 @@ impl Workspace {
                 continue;
             }
             contents.nothing_to_lose = false;
-            if !shown || name.starts_with('_') || is_folder(&entry.path()) {
+            if !shown || name.starts_with('_') || crate::plain_file::is_dir(&entry.path()) {
                 continue;
             }
             if let Some(stem) = yaml_stem(&name) {

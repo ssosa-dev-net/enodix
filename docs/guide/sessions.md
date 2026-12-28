@@ -965,8 +965,8 @@ A session opens and works without waiting for its log: if the disk or share
 takes long to create the file, the output is kept and written once the file is
 there, unless the session closes first (it waits 3 seconds for its log). If the
 disk or share is too slow to keep up, the file cannot be created, a write
-fails, or less than 256 MB of the disk is free, the log gives up: the session goes on, says **Not logging**, and the
-rest of it is not logged. The log, if there is one, then has no footer; instead
+fails, or less than 64 MB of the disk is free, the log gives up: the session
+goes on, says **Not logging**, and the rest of it is not logged. The log, if there is one, then has no footer; instead
 its last line says so, as soon as the disk answers again: `§ --- the log gave
 up at <time>: <why>; <n> bytes of output waiting to be written were dropped,
 and nothing after them is in this log ---`. A log the disk had not finished
@@ -1640,7 +1640,8 @@ hashed into the approval, so when that file changes the app asks again,
 and jobs, config backups and script tunnels fail on that host until you
 approve the command again. Such a file may be up to 16 MiB. An argument that
 is a command line itself (`-o "ProxyCommand=..."`) is checked word by word in
-the same way. The program starts in an empty folder of its own, not in your
+the same way, so the path of a program named there must have no space. The
+program starts in an empty folder of its own, not in your
 home folder, so a script or a configuration file must be named by its full
 path (`node /home/me/relay.mjs`, not `node relay.mjs`). A value put in
 for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and

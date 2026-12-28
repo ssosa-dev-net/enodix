@@ -108,7 +108,7 @@ Save the configuration:
   while a step waits, its line is sent, and the step goes on waiting. The
   answer to a question about a password, a token or another secret is sent
   only while the device waits at that question, not when the words show in
-  other output.
+  other output, so its pattern must match within the last line.
 - **stop** lists patterns that end the run as soon as one shows, before
   anything more is sent. The run says at which step it stopped, after which
   line, and the line of output that matched.

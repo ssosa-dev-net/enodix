@@ -286,6 +286,11 @@
     }
     return Object.values(groups);
   });
+
+  /** The groups of [`sent`] the user opened or closed. Only what is open is
+   * drawn: thousands of hosts can each have lines of their own. */
+  const sentOpen = $state<Record<string, boolean>>({});
+  const isOpen = (host: PlannedHost) => sentOpen[host.id] ?? sent.length <= 20;
 </script>
 
 <FoldingSection
@@ -501,26 +506,31 @@
             {/each}
           </ul>
           {#each sent as { host, names } (host.id)}
-            <details data-schedule-plan-sent={host.id} open={sent.length <= 20}>
+            <details
+              data-schedule-plan-sent={host.id}
+              open={isOpen(host)}
+              ontoggle={(event) =>
+                (sentOpen[host.id] = event.currentTarget.open)}
+            >
               <summary
                 >{names.length === plan.plan.hosts.length
                   ? "Every host"
                   : visible(names.join(", "))}</summary
               >
-              {#if host.destination && plan.plan.file}
+              {#if isOpen(host) && host.destination && plan.plan.file}
                 <p>
                   Gets the file <code>{visible(plan.plan.file.name)}</code>
                   ({sizeText(plan.plan.file.size)}) as
                   <code>{visible(host.destination)}</code>
                 </p>
               {/if}
-              {#if host.fetchFrom}
+              {#if isOpen(host) && host.fetchFrom}
                 <p>
                   <code>{visible(host.fetchFrom)}</code> is fetched into
                   <code>{visible(host.fetchInto ?? "")}</code>
                 </p>
               {/if}
-              {#if host.lines?.length}
+              {#if isOpen(host) && host.lines?.length}
                 <ol>
                   {#each host.lines as line, index (index)}
                     <li>

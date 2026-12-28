@@ -808,8 +808,8 @@ impl LoginPlaces {
     /// nothing kept and waits. What was kept for a host no longer in the
     /// workspace and never logged in to is forgotten, so a host removed and
     /// added again outside the app asks. A telnet place kept before its jump
-    /// hosts were recorded gets those of now, once. The app runs it each time it opens
-    /// (or reloads) a workspace whose folder is approved;
+    /// hosts were recorded gets those of now, once. The app runs it each time
+    /// it opens (or reloads) a workspace whose folder is approved;
     /// [`super::Profiles::with_places`] too.
     pub fn note_hosts(&self, workspace: &Workspace) -> io::Result<()> {
         let scope = workspace.credential_scope();

@@ -180,9 +180,9 @@ pub fn check_pattern(pattern: &str) -> Result<(), String> {
 /// of names.
 const MAX_PATTERN: usize = 10_000;
 
-/// How large a compiled pattern may be, in bytes, and what searching with it
-/// may keep.
-const PATTERN_SIZE_LIMIT: usize = 1024 * 1024;
+/// How large a compiled pattern may be, in bytes: room for a count such as
+/// `[\w.-]{1,63}`, which is large with every letter there is.
+const PATTERN_SIZE_LIMIT: usize = 4 << 20;
 
 fn compile(pattern: &str) -> Result<Regex, String> {
     let length = pattern.chars().count();
@@ -193,7 +193,6 @@ fn compile(pattern: &str) -> Result<Regex, String> {
     }
     RegexBuilder::new(pattern)
         .size_limit(PATTERN_SIZE_LIMIT)
-        .dfa_size_limit(PATTERN_SIZE_LIMIT)
         .build()
         .map_err(|error| format!("the pattern cannot be used: {error}"))
 }

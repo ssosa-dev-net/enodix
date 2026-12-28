@@ -672,11 +672,6 @@ fn folder_identity(path: &Path) -> io::Result<FolderIdentity> {
     }
 }
 
-/// Whether `path` is a folder, or a link to one.
-fn is_folder(path: &Path) -> bool {
-    plain_file::metadata(path).is_ok_and(|there| there.is_dir())
-}
-
 /// The workspace files an event is about, or `None` if it does not concern
 /// the workspace (reads, hidden entries).
 fn relevant_files(event: &notify::Event, prefixes: &[PathBuf]) -> Option<Vec<String>> {
@@ -697,7 +692,7 @@ fn relevant_files(event: &notify::Event, prefixes: &[PathBuf]) -> Option<Vec<Str
     let files: Vec<String> = event
         .paths
         .iter()
-        .filter(|path| !(folder_touched && is_folder(path)))
+        .filter(|path| !(folder_touched && plain_file::is_dir(path)))
         .filter_map(|path| relative(path, prefixes))
         .collect();
     (!files.is_empty()).then_some(files)

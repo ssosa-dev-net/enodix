@@ -2663,7 +2663,7 @@ fn led_by_links(path: &std::path::Path, root: &std::path::Path) -> Result<PathBu
     let in_workspace = |path: &std::path::Path| inside(&real_path(path, &here), &root).is_some();
     if !in_workspace(&real) && path.ancestors().any(in_workspace) {
         return Err(format!(
-            "a link in the workspace folder leads from there to {}: choose that place itself if you mean it",
+            "a link in the workspace folder, or a `..`, leads out of it to {}: choose that place itself if you mean it",
             real.display()
         ));
     }

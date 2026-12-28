@@ -852,18 +852,14 @@ mod platform {
 
     pub(super) fn free_space(path: &Path) -> Option<u64> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut free = 0u64;
-        // SAFETY: a NUL-ended path and a pointer to a u64; the totals are
-        // not asked for.
+        let (mut free, mut size) = (0u64, 0u64);
+        // SAFETY: a NUL-ended path and pointers to two u64; the free space
+        // of all users is not asked for.
         let ok = unsafe {
-            GetDiskFreeSpaceExW(
-                wide.as_ptr(),
-                &mut free,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut size, std::ptr::null_mut())
         };
-        (ok != 0).then_some(free)
+        // A disk of no size at all does not say.
+        (ok != 0 && size != 0).then_some(free)
     }
 }
 

@@ -8,9 +8,9 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-/// How many links are followed on the way to a file. The system gives up at
-/// as many or fewer.
-const MOST_LINKS: usize = 40;
+/// How many links are followed on the way to a file: the system follows no
+/// more, so a path with more is refused.
+const MOST_LINKS: usize = 64;
 
 /// The bytes of the file at `path`. One of more than `most` fails with
 /// [`io::ErrorKind::FileTooLarge`] and no more than that is read of it; what
@@ -54,6 +54,11 @@ fn not_plain(path: &Path) -> io::Error {
 pub(crate) fn metadata(path: &Path) -> io::Result<Metadata> {
     refuse_shares(path)?;
     fs::metadata(path)
+}
+
+/// Whether a folder, or a link to one, is at `path`, as [`metadata`] finds it.
+pub(crate) fn is_dir(path: &Path) -> bool {
+    metadata(path).is_ok_and(|there| there.is_dir())
 }
 
 /// Whether a plain file is at `path`, as [`metadata`] finds it.
@@ -125,7 +130,7 @@ fn leads_to_share(mut at: PathBuf, path: &Path) -> bool {
             continue;
         };
         if links > MOST_LINKS {
-            return false;
+            return true;
         }
         if is_share(&target) && !same_volume(&target, &at) {
             return true;
@@ -140,6 +145,10 @@ fn leads_to_share(mut at: PathBuf, path: &Path) -> bool {
 /// a device path.
 pub(crate) fn is_share(path: &Path) -> bool {
     let text = path.to_string_lossy();
+    // A disk of this computer, mounted at a folder.
+    if text.to_ascii_lowercase().starts_with(r"\\?\volume{") {
+        return false;
+    }
     let drive_in_full = text
         .strip_prefix(r"\??\")
         .is_some_and(|rest| rest.as_bytes().get(1) != Some(&b':'));
@@ -147,7 +156,7 @@ pub(crate) fn is_share(path: &Path) -> bool {
 }
 
 /// Whether both are on the same share or drive: a workspace opened from a
-/// share may link to its own files in full.
+/// share may link to its own files by the share's own path.
 fn same_volume(a: &Path, b: &Path) -> bool {
     use std::path::Prefix;
     let volume = |path: &Path| match path.components().next()? {

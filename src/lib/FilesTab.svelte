@@ -673,13 +673,14 @@
   });
 
   function show(next: Listing) {
-    if (next.folder !== listing?.folder) selected = [];
-    else
+    if (next.folder !== listing?.folder) {
+      selected = [];
+      space = undefined;
+      rowsShown = ROWS_SHOWN;
+    } else
       selected = selected.filter((name) =>
         next.entries.some((entry) => entry.name === name),
       );
-    if (next.folder !== listing?.folder) space = undefined;
-    if (next.folder !== listing?.folder) rowsShown = ROWS_SHOWN;
     listing = next;
     path = next.folder;
     void refreshSpace(next.folder);

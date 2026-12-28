@@ -453,8 +453,8 @@ fn hidden(c: char) -> bool {
 
 /// `text` for a terminal or a log: each control character and each
 /// invisible or text-reordering one as `\u{..}`, and a backslash doubled
-/// where `u{` follows it, so `\u{202e}` typed as text never passes for an
-/// escaped character (#387). Names and server texts come from another system,
+/// where `u{` follows it, so `\u{202e}` typed as text does not look like
+/// an escaped character (#387). Names and server texts come from another system,
 /// a workspace from somebody else, and a device sends what it likes, so
 /// anything printed of them goes through this.
 pub fn visible(text: &str) -> String {

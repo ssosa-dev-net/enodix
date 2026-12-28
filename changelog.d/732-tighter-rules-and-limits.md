@@ -68,7 +68,7 @@ Changed
 - What a device, a file or a workspace can take of this computer now has
   limits, far above normal use, and what is over one is refused or left out
   with the reason: login banners, transfers and temporary servers (16 MB of
-  the disk stay free), session logs (256 MB stay free), tables, templates,
+  the disk stay free), session logs (64 MB stay free), tables, templates,
   highlight rules, YAML aliases, folder depth, forwards and tunnels [732].
 - One device cannot keep the others out of a temporary file server by asking
   too often or by never logging in [732].
