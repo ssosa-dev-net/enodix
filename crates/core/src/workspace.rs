@@ -31,7 +31,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,6 +57,7 @@ mod buttons;
 mod checks;
 pub(crate) mod depth;
 mod discard;
+mod entries;
 mod filters;
 #[cfg(any(test, fuzzing))]
 pub(crate) mod fuzzed;
@@ -336,6 +337,9 @@ struct Places {
     /// (in tree order: a folder's hosts, then its folders') whose id it is
     /// ignoring case and Unicode form.
     lower: HashMap<String, HostId>,
+    /// A host's name as names are compared → the host that has it, `None`
+    /// where several do.
+    named: HashMap<String, Option<HostId>>,
 }
 
 impl Places {
@@ -348,6 +352,11 @@ impl Places {
                     .lower
                     .entry(names::folded(host.id.as_str()))
                     .or_insert_with(|| host.id.clone());
+                places
+                    .named
+                    .entry(names::folded(&host.name))
+                    .and_modify(|only| *only = None)
+                    .or_insert_with(|| Some(host.id.clone()));
             }
             for (index, child) in folder.folders.iter().enumerate() {
                 way.push(index);
@@ -385,6 +394,20 @@ impl Folder {
     pub fn host_count(&self) -> usize {
         self.hosts.len() + self.folders.iter().map(Folder::host_count).sum::<usize>()
     }
+
+    /// The ids of the hosts in this folder and all folders below it, in tree
+    /// order: a folder's own hosts, then each subfolder's.
+    pub fn host_ids(&self) -> Vec<HostId> {
+        fn collect(folder: &Folder, ids: &mut Vec<HostId>) {
+            ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
+            for child in &folder.folders {
+                collect(child, ids);
+            }
+        }
+        let mut ids = Vec::new();
+        collect(self, &mut ids);
+        ids
+    }
 }
 
 /// Identifies a host within its workspace: the host file's path relative to
@@ -403,8 +426,19 @@ impl HostId {
     }
 
     /// The folder path and the file name.
-    fn split(&self) -> (&str, &str) {
+    pub(crate) fn split(&self) -> (&str, &str) {
         self.0.rsplit_once('/').unwrap_or(("", &self.0))
+    }
+
+    /// The path of the folder the host is in, empty for the root.
+    pub(crate) fn folder(&self) -> &str {
+        self.split().0
+    }
+
+    /// The host file's name without its extension.
+    pub(crate) fn stem(&self) -> &str {
+        let (_, file) = self.split();
+        file.rsplit_once('.').map_or(file, |(stem, _)| stem)
     }
 }
 
@@ -1085,15 +1119,39 @@ impl Workspace {
         let id = identity::load_id(&root, &mut problems);
         let tree = load_folder(&root, name, String::new(), &mut problems);
         problems.extend(shared_ids(&tree));
-        let roles = load_roles(&root, &mut problems);
-        let filters = load_filters(&root, &mut problems);
-        let highlights = load_highlights(&root, &mut problems);
+        let roles = load_file(
+            &root,
+            ROLES_FILE,
+            &mut problems,
+            roles::built_in,
+            roles::with_workspace_roles,
+        );
+        let filters = load_file(&root, FILTERS_FILE, &mut problems, Vec::new, filters::load);
+        let highlights = load_file(
+            &root,
+            HIGHLIGHTS_FILE,
+            &mut problems,
+            crate::highlight::built_in_rules,
+            highlights::load,
+        );
         let highlighter = compile_highlights(&highlights);
-        let platforms = Arc::new(load_platforms(&root, &mut problems));
-        let snippets = load_snippets(&root, &mut problems);
-        let buttons = load_buttons(&root, &mut problems);
-        let jobs = load_jobs(&root, &mut problems);
-        let checks = load_checks(&root, &mut problems);
+        let platforms = Arc::new(load_file(
+            &root,
+            PLATFORMS_FILE,
+            &mut problems,
+            crate::platform::built_in_platforms,
+            platforms::load,
+        ));
+        let snippets = load_file(
+            &root,
+            SNIPPETS_FILE,
+            &mut problems,
+            Vec::new,
+            snippets::load,
+        );
+        let buttons = load_file(&root, BUTTONS_FILE, &mut problems, Vec::new, buttons::load);
+        let jobs = load_file(&root, JOBS_FILE, &mut problems, Vec::new, jobs::load);
+        let checks = load_file(&root, CHECKS_FILE, &mut problems, Vec::new, checks::load);
         let index = SearchIndex::build(&tree, |id| roles::find(&roles, id).map(|r| r.name.clone()));
         let places = Places::of(&tree);
         problems.sort_by(|a, b| a.file.cmp(&b.file));
@@ -1199,59 +1257,45 @@ impl Workspace {
 
     /// The ids of the hosts whose resolved `auto_reconnect` is on.
     pub fn hosts_reconnecting_by_themselves(&self) -> std::collections::BTreeSet<HostId> {
-        fn walk<'a>(
-            folder: &'a Folder,
-            levels: &mut Vec<Level<'a>>,
-            found: &mut std::collections::BTreeSet<HostId>,
-        ) {
-            levels.push(Level::of(folder));
-            for host in &folder.hosts {
-                levels.push(Level {
-                    origin: Origin::Host,
-                    settings: &host.settings,
-                    tags: &host.tags,
-                });
-                if settings::resolve(levels).auto_reconnect.value {
-                    found.insert(host.id.clone());
-                }
-                levels.pop();
-            }
-            for child in &folder.folders {
-                walk(child, levels, found);
-            }
-            levels.pop();
-        }
         let mut found = std::collections::BTreeSet::new();
-        walk(&self.tree, &mut Vec::new(), &mut found);
+        self.each_resolved(|id, settings| {
+            if settings.auto_reconnect.value {
+                found.insert(id.clone());
+            }
+        });
         found
     }
 
     /// [`ResolvedHost::paste_safety`] for every host, by host id: its
     /// environment (for its sessions' colours) and paste line delay.
     pub fn host_paste_safety(&self) -> BTreeMap<HostId, PasteSafety> {
+        let mut found = BTreeMap::new();
+        self.each_resolved(|id, settings| {
+            found.insert(id.clone(), PasteSafety::of(settings));
+        });
+        found
+    }
+
+    /// Gives `take` every host's id with the settings that apply to it, in
+    /// tree order.
+    fn each_resolved(&self, mut take: impl FnMut(&HostId, &EffectiveSettings)) {
         fn walk<'a>(
             folder: &'a Folder,
             levels: &mut Vec<Level<'a>>,
-            found: &mut BTreeMap<HostId, PasteSafety>,
+            take: &mut dyn FnMut(&HostId, &EffectiveSettings),
         ) {
             levels.push(Level::of(folder));
             for host in &folder.hosts {
-                levels.push(Level {
-                    origin: Origin::Host,
-                    settings: &host.settings,
-                    tags: &host.tags,
-                });
-                found.insert(host.id.clone(), PasteSafety::of(&settings::resolve(levels)));
+                levels.push(Level::of_host(host));
+                take(&host.id, &settings::resolve(levels));
                 levels.pop();
             }
             for child in &folder.folders {
-                walk(child, levels, found);
+                walk(child, levels, take);
             }
             levels.pop();
         }
-        let mut found = BTreeMap::new();
-        walk(&self.tree, &mut Vec::new(), &mut found);
-        found
+        walk(&self.tree, &mut Vec::new(), &mut take);
     }
 
     fn role_shown(&self, host: &Host) -> Option<Role> {
@@ -1328,7 +1372,7 @@ impl Workspace {
     pub fn delete_filter(&mut self, shown: &SavedFilter) -> Result<(), EditError> {
         self.edit_file(FILTERS_FILE.into(), |document| {
             filter_as_shown(document, shown)?;
-            filters::remove(document, &shown.name);
+            entries::remove(document, &shown.name);
             Ok(())
         })
     }
@@ -1396,7 +1440,7 @@ impl Workspace {
         self.edit_file(HIGHLIGHTS_FILE.into(), |document| {
             let (rules, _) = highlights::load(document);
             rule_as_shown(document, &rules, shown)?;
-            if !highlights::remove(document, &shown.name) {
+            if !entries::remove(document, &shown.name) {
                 return Err(EditError::Invalid(format!(
                     "the highlight rule {} is built in: turn it off instead",
                     shown.name.trim()
@@ -1554,7 +1598,7 @@ impl Workspace {
             }
             // One that cannot be read is not listed, and not written over.
             let new_name = shown.is_none() || !definition.is_named(&previous);
-            if new_name && platforms::has(document, &definition.name) {
+            if new_name && entries::has(document, &definition.name) {
                 return Err(EditError::AlreadyExists(format!(
                     "platform {}",
                     definition.name
@@ -1585,7 +1629,7 @@ impl Workspace {
         self.edit_file(PLATFORMS_FILE.into(), |document| {
             let (listed, _) = platforms::load(document);
             platform_as_shown(document, &listed, shown)?;
-            if !platforms::remove(document, &shown.name) {
+            if !entries::remove(document, &shown.name) {
                 return Err(EditError::Invalid(format!(
                     "the platform {} is built in and unchanged",
                     shown.name.trim()
@@ -1655,7 +1699,7 @@ impl Workspace {
     pub fn delete_snippet(&mut self, shown: &Snippet) -> Result<(), EditError> {
         self.edit_file(SNIPPETS_FILE.into(), |document| {
             snippet_as_shown(document, shown)?;
-            snippets::remove(document, &shown.name);
+            entries::remove(document, &shown.name);
             Ok(())
         })
     }
@@ -1701,7 +1745,7 @@ impl Workspace {
     pub fn delete_job(&mut self, shown: &SavedJob) -> Result<(), EditError> {
         self.edit_file(JOBS_FILE.into(), |document| {
             job_as_shown(document, shown)?;
-            jobs::remove(document, &shown.name);
+            entries::remove(document, &shown.name);
             Ok(())
         })
     }
@@ -1749,7 +1793,7 @@ impl Workspace {
     pub fn delete_check_rule(&mut self, shown: &CheckRule) -> Result<(), EditError> {
         self.edit_file(CHECKS_FILE.into(), |document| {
             check_as_shown(document, shown)?;
-            checks::remove(document, &shown.name);
+            entries::remove(document, &shown.name);
             Ok(())
         })
     }
@@ -1904,11 +1948,7 @@ impl Workspace {
         let host = self.host(id)?;
         let (folder, _) = id.split();
         let mut levels = self.levels(folder)?;
-        levels.push(Level {
-            origin: Origin::Host,
-            settings: &host.settings,
-            tags: &host.tags,
-        });
+        levels.push(Level::of_host(host));
         let settings = settings::resolve(&levels);
         Some(ResolvedHost {
             host: host.clone(),
@@ -2792,6 +2832,14 @@ impl<'a> Level<'a> {
             tags: &folder.tags,
         }
     }
+
+    fn of_host(host: &'a Host) -> Self {
+        Self {
+            origin: Origin::Host,
+            settings: &host.settings,
+            tags: &host.tags,
+        }
+    }
 }
 
 /// What is about to be created under a name.
@@ -3195,10 +3243,15 @@ fn check_size(file: &str, text: &str) -> Result<(), EditError> {
 
 fn put_text(root: &Path, file: &str, text: &str, put: Put) -> Result<(), EditError> {
     check_size(file, text)?;
-    let path = root.join(file);
+    let mut path = root.join(file);
+    if matches!(put, Put::Replace) {
+        if let Some(linked) = linked_file(root, file)? {
+            path = linked;
+        }
+    }
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let temporary = path.with_file_name(format!(".{file_name}.tmp"));
-    fs::write(&temporary, text)
+    write_temporary(&temporary, &path, text)
         .and_then(|()| match put {
             Put::Replace => fs::rename(&temporary, &path),
             Put::New => rename_new(&temporary, &path),
@@ -3209,77 +3262,63 @@ fn put_text(root: &Path, file: &str, text: &str, put: Put) -> Result<(), EditErr
         })
 }
 
-/// The built-in roles with those of the workspace's roles file, if it has
-/// one. A bad file or role definition becomes a problem; the rest load.
-fn load_roles(root: &Path, problems: &mut Vec<Problem>) -> Vec<Role> {
-    let path = root.join(ROLES_FILE);
-    if !path.is_file() {
-        return roles::built_in();
+/// The file `file` leads to if it is a symbolic link, so that a save changes
+/// that file and leaves the link. Only within the workspace: a workspace
+/// that came from somewhere else must not name other files to write.
+fn linked_file(root: &Path, file: &str) -> Result<Option<PathBuf>, EditError> {
+    let path = root.join(file);
+    if !fs::symlink_metadata(&path).is_ok_and(|there| there.is_symlink()) {
+        return Ok(None);
     }
-    let problem = |message| Problem {
-        file: ROLES_FILE.into(),
-        message,
-    };
-    match read_mapping(&path) {
-        Ok(document) => {
-            let (roles, errors) = roles::with_workspace_roles(&document);
-            problems.extend(errors.into_iter().map(problem));
-            roles
-        }
-        Err(message) => {
-            problems.push(problem(message));
-            roles::built_in()
-        }
+    let target = fs::canonicalize(&path).map_err(io_error(file))?;
+    if !target.starts_with(fs::canonicalize(root).map_err(io_error(file))?) {
+        return Err(EditError::Invalid(format!(
+            "{file} is a link to a file outside the workspace, so it was not saved: change that \
+             file itself, or put a file in the place of the link"
+        )));
     }
+    Ok(Some(target))
 }
 
-/// The workspace's highlight rules and the built-in ones. A bad file or rule
-/// definition becomes a problem; the rest load.
-fn load_highlights(root: &Path, problems: &mut Vec<Problem>) -> Vec<ListedRule> {
-    let path = root.join(HIGHLIGHTS_FILE);
-    if !path.is_file() {
-        return crate::highlight::built_in_rules();
+/// Writes `text` to `temporary`, which is to replace `path`: with the
+/// permissions of the file that is there, set before anything is in it.
+fn write_temporary(temporary: &Path, path: &Path, text: &str) -> io::Result<()> {
+    // One left by a save that was cut short may be read-only.
+    let _ = fs::remove_file(temporary);
+    let mut out = fs::File::create(temporary)?;
+    #[cfg(unix)]
+    if let Ok(there) = fs::metadata(path) {
+        // Some file systems have none to set.
+        let _ = out.set_permissions(there.permissions());
     }
-    let problem = |message| Problem {
-        file: HIGHLIGHTS_FILE.into(),
-        message,
-    };
-    match read_mapping(&path) {
-        Ok(document) => {
-            let (rules, errors) = highlights::load(&document);
-            problems.extend(errors.into_iter().map(problem));
-            rules
-        }
-        Err(message) => {
-            problems.push(problem(message));
-            crate::highlight::built_in_rules()
-        }
-    }
+    #[cfg(not(unix))]
+    let _ = path;
+    out.write_all(text.as_bytes())
 }
 
-/// The built-in platform definitions with those of the workspace's
-/// platforms file, if it has one. A bad file or definition becomes a
-/// problem; the rest load.
-fn load_platforms(root: &Path, problems: &mut Vec<Problem>) -> Vec<ListedPlatform> {
-    let path = root.join(PLATFORMS_FILE);
+/// What `load` reads from the workspace file `file` (at the workspace root),
+/// with what it cannot read; `missing` without the file, or with one that
+/// cannot be read at all. Every fault becomes a problem; the rest loads.
+fn load_file<T>(
+    root: &Path,
+    file: &str,
+    problems: &mut Vec<Problem>,
+    missing: impl Fn() -> T,
+    load: impl FnOnce(&Mapping) -> (T, Vec<String>),
+) -> T {
+    let path = root.join(file);
     if !path.is_file() {
-        return crate::platform::built_in_platforms();
+        return missing();
     }
-    let problem = |message| Problem {
-        file: PLATFORMS_FILE.into(),
-        message,
+    let (loaded, errors) = match read_mapping(&path) {
+        Ok(document) => load(&document),
+        Err(message) => (missing(), vec![message]),
     };
-    match read_mapping(&path) {
-        Ok(document) => {
-            let (platforms, errors) = platforms::load(&document);
-            problems.extend(errors.into_iter().map(problem));
-            platforms
-        }
-        Err(message) => {
-            problems.push(problem(message));
-            crate::platform::built_in_platforms()
-        }
-    }
+    problems.extend(errors.into_iter().map(|message| Problem {
+        file: file.into(),
+        message,
+    }));
+    loaded
 }
 
 fn compile_highlights(rules: &[ListedRule]) -> Highlighter {
@@ -3289,126 +3328,6 @@ fn compile_highlights(rules: &[ListedRule]) -> Highlighter {
         .map(|listed| listed.rule.clone())
         .collect();
     Highlighter::new(&usable)
-}
-
-/// The workspace's saved jobs, if it has a jobs file. A bad file or job
-/// definition becomes a problem; the rest load.
-fn load_jobs(root: &Path, problems: &mut Vec<Problem>) -> Vec<SavedJob> {
-    let path = root.join(JOBS_FILE);
-    if !path.is_file() {
-        return Vec::new();
-    }
-    let problem = |message| Problem {
-        file: JOBS_FILE.into(),
-        message,
-    };
-    match read_mapping(&path) {
-        Ok(document) => {
-            let (jobs, errors) = jobs::load(&document);
-            problems.extend(errors.into_iter().map(problem));
-            jobs
-        }
-        Err(message) => {
-            problems.push(problem(message));
-            Vec::new()
-        }
-    }
-}
-
-/// The workspace's configuration checks, if it has a checks file. A bad file
-/// or rule definition becomes a problem; the rest load.
-fn load_checks(root: &Path, problems: &mut Vec<Problem>) -> Vec<CheckRule> {
-    let path = root.join(CHECKS_FILE);
-    if !path.is_file() {
-        return Vec::new();
-    }
-    let problem = |message| Problem {
-        file: CHECKS_FILE.into(),
-        message,
-    };
-    match read_mapping(&path) {
-        Ok(document) => {
-            let (rules, errors) = checks::load(&document);
-            problems.extend(errors.into_iter().map(problem));
-            rules
-        }
-        Err(message) => {
-            problems.push(problem(message));
-            Vec::new()
-        }
-    }
-}
-
-/// The workspace's snippets, if it has a snippets file. A bad file or
-/// snippet definition becomes a problem; the rest load.
-fn load_snippets(root: &Path, problems: &mut Vec<Problem>) -> Vec<Snippet> {
-    let path = root.join(SNIPPETS_FILE);
-    if !path.is_file() {
-        return Vec::new();
-    }
-    let problem = |message| Problem {
-        file: SNIPPETS_FILE.into(),
-        message,
-    };
-    match read_mapping(&path) {
-        Ok(document) => {
-            let (snippets, errors) = snippets::load(&document);
-            problems.extend(errors.into_iter().map(problem));
-            snippets
-        }
-        Err(message) => {
-            problems.push(problem(message));
-            Vec::new()
-        }
-    }
-}
-
-/// The snippets the platforms pin to the button bar, if the workspace has
-/// a buttons file. A bad file or list becomes a problem; the rest load.
-fn load_buttons(root: &Path, problems: &mut Vec<Problem>) -> Vec<buttons::PlatformButtons> {
-    let path = root.join(BUTTONS_FILE);
-    if !path.is_file() {
-        return Vec::new();
-    }
-    let problem = |message| Problem {
-        file: BUTTONS_FILE.into(),
-        message,
-    };
-    match read_mapping(&path) {
-        Ok(document) => {
-            let (lists, errors) = buttons::load(&document);
-            problems.extend(errors.into_iter().map(problem));
-            lists
-        }
-        Err(message) => {
-            problems.push(problem(message));
-            Vec::new()
-        }
-    }
-}
-
-/// The workspace's saved filters, if it has a filters file. A bad file or
-/// filter definition becomes a problem; the rest load.
-fn load_filters(root: &Path, problems: &mut Vec<Problem>) -> Vec<SavedFilter> {
-    let path = root.join(FILTERS_FILE);
-    if !path.is_file() {
-        return Vec::new();
-    }
-    let problem = |message| Problem {
-        file: FILTERS_FILE.into(),
-        message,
-    };
-    match read_mapping(&path) {
-        Ok(document) => {
-            let (filters, errors) = filters::load(&document);
-            problems.extend(errors.into_iter().map(problem));
-            filters
-        }
-        Err(message) => {
-            problems.push(problem(message));
-            Vec::new()
-        }
-    }
 }
 
 fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Problem>) -> Folder {

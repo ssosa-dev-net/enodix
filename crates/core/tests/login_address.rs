@@ -16,8 +16,8 @@ use std::path::Path;
 
 use enodix_core::credentials::{
     AddressChanges, AuthDraft, CredentialProfile, CredentialStore, FolderAccess, HostLogin,
-    LoginPlace, LoginPlaces, MemoryStore, ProfileAuth, ProfileDraft, ProfileError, Profiles,
-    SecretError, Secrets,
+    LoginPlace, LoginPlaces, LoginWay, MemoryStore, ProfileAuth, ProfileDraft, ProfileError,
+    Profiles, SecretError, Secrets,
 };
 use enodix_core::files::{FileConnection, OpeningEvent};
 use enodix_core::job::{self, JobStep, JobTarget, SkipReason};
@@ -1327,6 +1327,40 @@ fn a_yes_to_the_waiting_logins_keeps_only_what_was_shown() {
         lab.profiles().login(&host_id("r9.yaml")).unwrap(),
         HostLogin::Moved(_)
     ));
+}
+
+/// One proxy login used at two proxies is two waiting logins kept in one
+/// place: once the yes to the first is kept, the second is compared with it,
+/// in the same call.
+#[test]
+fn a_yes_counts_for_the_next_login_kept_in_the_same_place() {
+    let through = |proxy: &str| format!("address: 10.0.0.1\nproxy: {proxy}\nproxy_login: squid\n");
+    let (first, second) = ("socks5://192.0.2.10:1080", "socks5://192.0.2.20:1080");
+    let lab = Lab::new(&[("r1.yaml", through(first)), ("r2.yaml", through(second))]);
+    let scope = lab.workspace.credential_scope();
+    lab.places.mark_proxy_login(&scope, "squid", true).unwrap();
+    let kept = || {
+        lab.places
+            .last_by(&scope, &host_id("squid"), LoginWay::Proxy)
+            .map(|place| place.address)
+    };
+
+    let waiting = lab.profiles().logins_waiting().unwrap();
+    let now: Vec<&str> = waiting.iter().map(|one| one.now.address.as_str()).collect();
+    assert_eq!(now, [first, second]);
+    assert!(waiting.iter().all(|one| one.was.is_none()), "{waiting:?}");
+
+    // A yes to the first alone: what is left says where it last went.
+    let left = lab.profiles().accept_logins(&waiting[..1]).unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].now.address, second);
+    let was = left[0].was.as_ref().map(|place| place.address.as_str());
+    assert_eq!(was, Some(first));
+    assert_eq!(kept().as_deref(), Some(first));
+
+    // A yes to both: the first goes there already, the second is kept last.
+    assert!(lab.profiles().accept_logins(&waiting).unwrap().is_empty());
+    assert_eq!(kept().as_deref(), Some(second));
 }
 
 /// Hosts the app itself adds (a new host, an import) are seen as they are:

@@ -85,7 +85,8 @@ Each time an SSH session to that host connects, enodix saves its
 configuration once, on a second channel of the same connection. Nothing
 shows in your terminal and the terminal never waits for it.
 
-A device that refuses a second channel gets a second login with the host's
+A device that refuses a second channel, or does not answer within the
+connect timeout, gets a second login with the host's
 stored credential profile instead, so a device that asks for a one-time code
 or a push at login will ask twice. It does not apply to telnet or serial
 hosts, nor to a host with no usable platform or no show-config command.
@@ -272,7 +273,13 @@ masked:
   `pre-shared-key`, MACsec `cak`), `private-key`, `secret-key`,
   `preshared-key`, `shared-key` and `passphrase`, WireGuard's `PrivateKey`, Junos `encrypted-password` and
   `ascii-text`, any `<word>-password` or `-secret`, `password=<value>`, and
-  a password in a URL (`ftp://user:<masked>@host/`);
+  a password in a URL (`ftp://user:<masked>@host/`) or before the `@` of a
+  mail server (`mail-server user:<masked>@host`, also in an EEM applet or
+  variable);
+- EEM variables whose name ends in `password`, `secret` or the like, the
+  `static-wep-key` of a WLAN, the `token` of a `parameter-map type umbrella
+  global`, and the name of a Junos `snmp trap-group`, which its traps carry as
+  their community;
 - any hash: `$1$`, `$5$`, `$6$`, `$8$`, `$9$`, `$y$`, `$2b$`, SR Linux
   `$aes1$`;
 - blocks of several lines: everything between a `-----BEGIN ...-----` line
@@ -311,7 +318,7 @@ These are not covered, and a secret in them stays:
 - a banner, and a description, remark, alias or comment line (a sentence
   with the word "password" in a banner of several lines may be masked in
   part and reported);
-- the Junos `community public {` of the braces form;
+- the Junos `community public {` and `trap-group public {` of the braces form;
 - a password in clear text that is, or starts with, a word of the commands
   themselves (`enable secret policy`);
 - the second half of a password in clear text with a space in it, when a
@@ -332,11 +339,11 @@ device. Look through the first masked file of each with care.
 | Fortinet FortiOS | every value after `ENC`, the community names under `config system snmp community` |
 | Palo Alto PAN-OS | every value its master key encrypts (`-AQ==...`), `phash`, `authpwd`, `privpwd`, `snmp-community-string`, trap communities; as `set` commands and with braces |
 | HPE Aruba AOS-CX | every value after `ciphertext` or `plaintext`, `auth-pass`, `priv-pass`, `snmp-server host ... community` |
-| MikroTik RouterOS | the parameters that MikroTik lists as sensitive (`password=`, `secret=`, `passphrase=`, `private-key=`, `auth-key=`, `pin=` and more), the names under `/snmp community`. A line broken with `\` that holds a secret becomes one line |
+| MikroTik RouterOS | the parameters that MikroTik lists as sensitive (`password=`, `secret=`, `passphrase=`, `private-key=`, `auth-key=`, `pin=` and more), the names under `/snmp community`, the values under `/container envs`. A line broken with `\` that holds a secret becomes one line |
 | Check Point Gaia | `password-hash`, `grub2-password-hash`, `auth-pass-phrase` and `privacy-pass-phrase` (hashed or not), `authtype simple`, the communities of `snmp traps receiver` |
-| Huawei VRP | every value between `%^%#`, `%@%@` or `%$%$` marks, `irreversible-cipher`, `authentication-mode` and `privacy-mode` with their key, `snmp-agent community`, the community of a trap host (`securityname`), `md5-password`, `pass-phrase` |
+| Huawei VRP | every value between `%^%#`, `%@%@` or `%$%$` marks, `irreversible-cipher`, `authentication-mode` and `privacy-mode` with their key, `snmp-agent community`, the community of a trap host (`securityname`), `md5-password`, `mpls rsvp-te authentication`, `pass-phrase` |
 | HPE ArubaOS-Switch (ProCurve) | `encrypted-key`, `key-value`, `encrypted-authentication-key`, `password manager` and `operator`, `snmpv3 community`, `snmp-server host` |
-| VyOS | the `set` commands: quoted values after `password`, `key`, `md5-key`, `secret`, `passphrase`, `cak`, and SNMP communities |
+| VyOS | the `set` commands: quoted values after `password`, `key`, `md5-key`, `secret`, `passphrase`, `cak`, a container's `environment ... value`, telegraf's `authentication token`, and SNMP communities |
 | NVIDIA Cumulus Linux (NVUE) | `nv set` commands and the YAML of `nv config show`: `password`, `secret`, `readonly-community`, `community-password`, `auth-md5`, `auth-sha`, `encrypt-aes`, `ntp key ... value` |
 | SONiC | `config_db.json` with a line for each value: `passkey`, `auth_password` and other names that end in `password` or `secret`, MACsec `primary_cak`, the names under `SNMP_COMMUNITY`, the values under `NTP_KEY` |
 

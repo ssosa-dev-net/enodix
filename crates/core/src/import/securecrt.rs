@@ -30,8 +30,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::sessions::{decode_text, description, Session};
-use super::{cap_reason, read_reason};
+use super::sessions::{capped, decode_text, description, source_of, unreadable, Session};
+use super::{read_capped, read_reason};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
 use crate::workspace::Settings;
@@ -77,13 +77,7 @@ impl SecureCrt {
         if meta.is_dir() {
             Self::read_folder(path)
         } else {
-            if meta.len() > MAX_XML_BYTES {
-                return Err(SecureCrtError::Io(format!(
-                    "the file is larger than {} MiB",
-                    MAX_XML_BYTES / 1024 / 1024
-                )));
-            }
-            let bytes = std::fs::read(path).map_err(|e| SecureCrtError::Io(read_reason(&e)))?;
+            let bytes = read_capped(path, MAX_XML_BYTES).map_err(SecureCrtError::Io)?;
             Self::parse_xml(&decode_text(&bytes).ok_or(SecureCrtError::NotText)?)
         }
     }
@@ -158,57 +152,18 @@ fn read_dir(
         if *files > MAX_FILES {
             return Err(SecureCrtError::TooMany);
         }
-        let source = join_source(folders, stem);
-        let mut session = match std::fs::metadata(entry.path()) {
-            Ok(meta) if meta.len() > MAX_INI_BYTES => unreadable(
-                folders,
-                stem,
-                &source,
-                format!(
-                    "the file is larger than {} MiB",
-                    MAX_INI_BYTES / 1024 / 1024
-                ),
-            ),
-            _ => match std::fs::read(entry.path()) {
-                Ok(bytes) => match decode_text(&bytes) {
-                    Some(text) => {
-                        let raw = parse_ini(&text);
-                        map_session(&raw, folders.clone(), stem.to_string(), None)
-                    }
-                    None => unreadable(
-                        folders,
-                        stem,
-                        &source,
-                        "the file is not UTF-8 or UTF-16 text".into(),
-                    ),
-                },
-                Err(error) => unreadable(folders, stem, &source, read_reason(&error)),
-            },
+        let source = source_of(folders, stem);
+        let text = read_capped(&entry.path(), MAX_INI_BYTES).and_then(|bytes| {
+            decode_text(&bytes).ok_or_else(|| "the file is not UTF-8 or UTF-16 text".into())
+        });
+        let mut session = match text {
+            Ok(text) => map_session(&parse_ini(&text), folders.clone(), stem.to_string(), None),
+            Err(reason) => unreadable(folders, stem, reason),
         };
         session.source = source;
         out.push(session);
     }
     Ok(())
-}
-
-fn unreadable(folders: &[String], name: &str, source: &str, reason: String) -> Session {
-    Session {
-        source: source.to_string(),
-        folders: folders.to_vec(),
-        name: name.to_string(),
-        key: names::folded(source),
-        unsupported: Some(format!("cannot read the file: {reason}")),
-        ..Session::default()
-    }
-}
-
-fn join_source(folders: &[String], name: &str) -> String {
-    folders
-        .iter()
-        .map(String::as_str)
-        .chain([name])
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 // --- The values of a session ------------------------------------------------
@@ -606,7 +561,7 @@ fn walk(folder: &Key, path: &mut Vec<String>, out: &mut Vec<Session>) {
         }
         if is_session(key) {
             let mut session = map_session(&key.raw, path.clone(), key.name.clone(), None);
-            session.source = join_source(path, &key.name);
+            session.source = source_of(path, &key.name);
             out.push(session);
         } else if !key.keys.is_empty() {
             path.push(key.name.clone());
@@ -637,7 +592,7 @@ fn apply(
 
 /// What a session of SecureCRT becomes.
 fn map_session(raw: &Raw, folders: Vec<String>, name: String, line: Option<usize>) -> Session {
-    let source = join_source(&folders, &name);
+    let source = source_of(&folders, &name);
     let mut session = Session {
         key: names::folded(&source),
         source,
@@ -835,10 +790,7 @@ fn map_session(raw: &Raw, folders: Vec<String>, name: String, line: Option<usize
         );
     }
     session.settings = settings;
-    session.left_out = left_out
-        .into_iter()
-        .map(|reason| cap_reason(&reason))
-        .collect();
+    session.left_out = capped(left_out);
     session
 }
 

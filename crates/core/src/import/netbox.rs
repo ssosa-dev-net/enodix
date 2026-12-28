@@ -143,8 +143,7 @@ pub enum NetBoxError {
     TooMany,
 }
 
-/// What narrows the devices; each list is "any of" and the lists are "and"
-/// (the systems' own filters).
+/// What narrows the devices; each list is "any of" and the lists are "and".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetBoxFilters {
     /// Site slugs (Nautobot: location names or ids).
@@ -199,8 +198,23 @@ impl NetBoxQuery {
         }
     }
 
-    /// The address of the devices' list, with the filters, before paging.
-    fn devices_url(&self) -> Result<Url, NetBoxError> {
+    /// The addresses of the devices' list, with the filters, before paging:
+    /// one for each tag, as the systems themselves give only the devices that
+    /// have every tag asked for.
+    fn devices_urls(&self) -> Result<Vec<Url>, NetBoxError> {
+        let mut tags: Vec<Option<&str>> = Vec::new();
+        for tag in &self.filters.tags {
+            if !tags.contains(&Some(tag)) {
+                tags.push(Some(tag));
+            }
+        }
+        if tags.is_empty() {
+            tags.push(None);
+        }
+        tags.into_iter().map(|tag| self.devices_url(tag)).collect()
+    }
+
+    fn devices_url(&self, with_tag: Option<&str>) -> Result<Url, NetBoxError> {
         let text = self.url.trim();
         let mut url = Url::parse(text).map_err(|_| NetBoxError::NotAUrl(text.to_string()))?;
         let allowed = match url.scheme() {
@@ -236,12 +250,14 @@ impl NetBoxQuery {
             for (name, values) in [
                 (site, &self.filters.sites),
                 ("role", &self.filters.roles),
-                (tag, &self.filters.tags),
                 ("status", &self.filters.statuses),
             ] {
                 for value in values {
                     query.append_pair(name, value);
                 }
+            }
+            if let Some(value) = with_tag {
+                query.append_pair(tag, value);
             }
             if self.flavor == Flavor::Nautobot {
                 query.append_pair("depth", "1");
@@ -250,13 +266,16 @@ impl NetBoxQuery {
         Ok(url)
     }
 
-    /// Every device the filters match, as the API wrote them. Reads page
+    /// Every device the filters match, once, as the API wrote them. Reads page
     /// after page: only the position a page's `next` link names is used,
     /// never its host, so the token is sent to the address given and nowhere
     /// else (and a system behind a proxy that writes the wrong host in the
     /// links still pages).
     pub async fn fetch(&self, token: &SecretValue) -> Result<Vec<Value>, NetBoxError> {
-        let first = self.devices_url()?;
+        let urls = self.devices_urls()?;
+        let several = urls.len() > 1;
+        let mut urls = urls.into_iter();
+        let mut first = urls.next().expect("one address at least");
         let secret = token.expose().trim();
         if secret.is_empty() {
             return Err(NetBoxError::EmptyToken);
@@ -306,7 +325,14 @@ impl NetBoxQuery {
         let mut total: usize = 0;
         let mut url = first.clone();
         let mut seen: HashSet<String> = HashSet::new();
-        for _ in 0..MAX_PAGES {
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            if pages > MAX_PAGES {
+                return Err(NetBoxError::Unreadable(format!(
+                    "{name} has more than {MAX_PAGES} pages of devices: narrow it with a filter"
+                )));
+            }
             if !seen.insert(url.query().unwrap_or_default().to_string()) {
                 return Err(NetBoxError::Unreadable(format!(
                     "{name}'s paging does not advance (it gave the same page twice)"
@@ -372,25 +398,26 @@ impl NetBoxQuery {
                     (self.max_total_bytes / 1024 / 1024).max(1)
                 )));
             }
-            let page: Value = serde_json::from_slice(&body).map_err(|_| {
+            let mut page: Value = serde_json::from_slice(&body).map_err(|_| {
                 NetBoxError::Unreadable(format!(
                     "{name} did not answer with JSON: is {} the address of its API?",
                     host_of(&url)
                 ))
             })?;
-            let Some(results) = page.get("results").and_then(Value::as_array) else {
+            let Some(Value::Array(results)) = page.get_mut("results").map(Value::take) else {
                 return Err(NetBoxError::Unreadable(format!(
                     "{name}'s answer has no list of results: is {} the address of its API?",
                     host_of(&url)
                 )));
             };
-            devices.extend(results.iter().cloned());
+            let empty = results.is_empty();
+            devices.extend(results);
             if devices.len() > MAX_DEVICES {
                 return Err(NetBoxError::TooMany);
             }
             let next = page.get("next").and_then(Value::as_str);
             match next {
-                Some(next) if !results.is_empty() => {
+                Some(next) if !empty => {
                     let next = Url::parse(next).map_err(|_| {
                         NetBoxError::Unreadable(format!(
                             "{name} gave a next page that is no address"
@@ -399,12 +426,22 @@ impl NetBoxQuery {
                     url = first.clone();
                     url.set_query(next.query());
                 }
-                _ => return Ok(devices),
+                _ => match urls.next() {
+                    Some(next) => {
+                        first = next;
+                        url = first.clone();
+                        seen.clear();
+                    }
+                    None => break,
+                },
             }
         }
-        Err(NetBoxError::Unreadable(format!(
-            "{name} has more than {MAX_PAGES} pages of devices: narrow it with a filter"
-        )))
+        if several {
+            // A device with two of the tags came twice.
+            let mut ids = HashSet::new();
+            devices.retain(|device| id_of(device).is_none_or(|id| ids.insert(id)));
+        }
+        Ok(devices)
     }
 }
 
@@ -817,9 +854,9 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
 /// make a reason of any length.
 const SHARED_NAMED: usize = 5;
 
-/// The device id a host carries, if any.
-fn marker_of<'a>(host: &'a Host, marker: &str) -> Option<&'a str> {
-    host.custom
+/// The device id among the custom fields of a host or a session, if any.
+fn marker_of<'a>(custom: &'a [CustomField], marker: &str) -> Option<&'a str> {
+    custom
         .iter()
         .find(|field| field.key == marker)
         .map(|field| field.value.as_str())
@@ -853,7 +890,7 @@ fn shared_id(flavor: Flavor, device: &str, hosts: &[HostId]) -> String {
 /// synced from, with the system.
 pub(crate) fn synced_as(host: &Host) -> Vec<(&str, String)> {
     let devices = Flavor::ALL.into_iter().map(|flavor| {
-        let device = marker_of(host, flavor.marker())?;
+        let device = marker_of(&host.custom, flavor.marker())?;
         Some((device, host.synced_from(flavor.record())?))
     });
     // Which system's, by its place.
@@ -867,7 +904,7 @@ pub(crate) fn synced_as(host: &Host) -> Vec<(&str, String)> {
 pub(crate) fn shared_ids(tree: &Folder) -> Vec<Problem> {
     fn walk<'a>(folder: &'a Folder, marker: &str, found: &mut HashMap<&'a str, Vec<&'a Host>>) {
         for host in &folder.hosts {
-            if let Some(device) = marker_of(host, marker) {
+            if let Some(device) = marker_of(&host.custom, marker) {
                 found.entry(device).or_default().push(host);
             }
         }
@@ -1094,7 +1131,7 @@ impl NetBoxSync {
                 if !ours(host) || seen.contains(&host.id) {
                     continue;
                 }
-                if let Some(device) = marker_of(host, marker) {
+                if let Some(device) = marker_of(&host.custom, marker) {
                     seen.insert(host.id.clone());
                     found.push(Marked {
                         device: device.to_string(),
@@ -1130,13 +1167,8 @@ impl NetBoxSync {
             hosts.sort();
         }
         let marker = self.flavor.marker();
-        let device_of = |session: &Session| {
-            session
-                .custom
-                .iter()
-                .find(|field| field.key == marker)
-                .map(|field| field.value.clone())
-        };
+        let mut platforms: HashMap<String, String> = HashMap::new();
+        let mut renames = Renames::new(workspace);
         let mut present: HashSet<String> = HashSet::new();
         let mut sessions: Vec<Session> = self
             .sessions
@@ -1148,10 +1180,14 @@ impl NetBoxSync {
                 }
                 for field in &mut session.fields {
                     if field.field == HostField::Platform {
-                        field.value = platform_of(workspace, &field.value);
+                        let slug = std::mem::take(&mut field.value);
+                        field.value = platforms
+                            .entry(slug)
+                            .or_insert_with_key(|slug| platform_of(workspace, slug))
+                            .clone();
                     }
                 }
-                if let Some(device) = device_of(&session) {
+                if let Some(device) = marker_of(&session.custom, marker).map(str::to_string) {
                     match by_device.get(device.as_str()).map(Vec::as_slice) {
                         None | Some([]) => {}
                         Some([id]) => session.existing = Some(id.clone()),
@@ -1165,7 +1201,8 @@ impl NetBoxSync {
                     present.insert(device);
                 }
                 session.rename = rename
-                    && rename_of(workspace, &session)
+                    && renames
+                        .of(&session)
                         .is_some_and(|rename| rename.refused.is_none());
                 session
             })
@@ -1298,6 +1335,7 @@ fn synced(
     import: &SessionImport,
     hosts: Vec<SessionPreviewHost>,
 ) -> Vec<NetBoxPreviewHost> {
+    let mut renames = Renames::new(workspace);
     hosts
         .into_iter()
         .zip(&import.sessions)
@@ -1306,7 +1344,7 @@ fn synced(
                 (&host.outcome, &session.existing),
                 (PreviewOutcome::Exists { id }, Some(existing)) if id == existing
             );
-            let rename = synced.then(|| rename_of(workspace, session)).flatten();
+            let rename = synced.then(|| renames.of(session)).flatten();
             let clears_on_update = match (&host.outcome, &host.host) {
                 (PreviewOutcome::Exists { id }, Some(imported)) if synced => workspace
                     .host(id)
@@ -1316,11 +1354,7 @@ fn synced(
                     .filter(|clears| !clears.is_empty()),
                 _ => None,
             };
-            let device = session
-                .custom
-                .iter()
-                .find(|field| field.key == marker)
-                .map(|field| field.value.clone());
+            let device = marker_of(&session.custom, marker).map(str::to_string);
             NetBoxPreviewHost {
                 host,
                 synced,
@@ -1332,38 +1366,59 @@ fn synced(
         .collect()
 }
 
-/// The rename of the host a session already is, when the device's name is
-/// not the host's.
-fn rename_of(workspace: &Workspace, session: &Session) -> Option<Rename> {
-    let id = session.existing.as_ref()?;
-    let host = workspace.host(id)?;
-    if host.name == session.name || session.unsupported.is_some() {
-        return None;
+/// The hosts of each folder by the names a rename in it would clash with,
+/// each folder's worked out once: 20 000 devices may be in one.
+struct Renames<'a> {
+    workspace: &'a Workspace,
+    /// A folder's path → each name as names are compared → the hosts called
+    /// so, or whose file is, in the folder's order.
+    folders: HashMap<String, HashMap<String, Vec<&'a HostId>>>,
+}
+
+impl<'a> Renames<'a> {
+    fn new(workspace: &'a Workspace) -> Self {
+        Self {
+            workspace,
+            folders: HashMap::new(),
+        }
     }
-    let folder = id
-        .as_str()
-        .rsplit_once('/')
-        .map_or("", |(folder, _)| folder);
-    // Another host of the folder called so, or whose file is.
-    let stem = |other: &HostId| {
-        let file = other.as_str().rsplit('/').next().unwrap_or_default();
-        file.rsplit_once('.')
-            .map_or(file, |(stem, _)| stem)
-            .to_string()
-    };
-    let taken = workspace.folder(folder).and_then(|folder| {
-        folder.hosts.iter().find(|other| {
-            other.id != *id
-                && (names::same_name(&other.name, &session.name)
-                    || names::same_name(&stem(&other.id), &session.name))
+
+    /// The rename of the host a session already is, when the device's name
+    /// is not the host's.
+    fn of(&mut self, session: &Session) -> Option<Rename> {
+        let id = session.existing.as_ref()?;
+        let host = self.workspace.host(id)?;
+        if host.name == session.name || session.unsupported.is_some() {
+            return None;
+        }
+        let workspace = self.workspace;
+        let called = self
+            .folders
+            .entry(id.folder().to_owned())
+            .or_insert_with(|| {
+                let mut called: HashMap<String, Vec<&HostId>> = HashMap::new();
+                let folder = workspace.folder(id.folder());
+                for host in folder.iter().flat_map(|folder| &folder.hosts) {
+                    for name in [host.name.as_str(), host.id.stem()] {
+                        called
+                            .entry(names::folded(name))
+                            .or_default()
+                            .push(&host.id);
+                    }
+                }
+                called
+            });
+        // Another host of the folder called so, or whose file is.
+        let taken = called
+            .get(&names::folded(&session.name))
+            .and_then(|hosts| hosts.iter().find(|other| **other != id));
+        Some(Rename {
+            from: host.name.clone(),
+            to: session.name.clone(),
+            refused: taken
+                .map(|other| format!("{} already has that name here", visible(other.as_str()))),
         })
-    });
-    Some(Rename {
-        from: host.name.clone(),
-        to: session.name.clone(),
-        refused: taken
-            .map(|other| format!("{} already has that name here", visible(other.id.as_str()))),
-    })
+    }
 }
 
 /// The digest of a preview: everything it shows, in an order that does not
@@ -1431,8 +1486,5 @@ fn digest_of(
         missing,
     ))
     .expect("a preview serialises");
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::logging::hex(Sha256::digest(text.as_bytes()))
 }

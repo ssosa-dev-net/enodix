@@ -154,15 +154,16 @@
 
   const list = () => (mode = { kind: "list" });
 
-  async function remove(name: string) {
-    error = await deleteProfile(here, name);
-    mode = { kind: "list" };
+  /** Waits for `deleting`, asked for in the question shown now; a form
+   * opened meanwhile stays. */
+  async function deleted(deleting: Promise<string | null>) {
+    const question = mode;
+    const failed = await deleting;
+    if (mode === question) list();
+    if (failed !== null || mode.kind === "list") error = failed;
   }
-
-  async function removeSecret(name: string) {
-    error = await deleteSecret(here, name);
-    mode = { kind: "list" };
-  }
+  const remove = (name: string) => deleted(deleteProfile(here, name));
+  const removeSecret = (name: string) => deleted(deleteSecret(here, name));
 
   /** Whether the secret `name` is marked as a proxy login (#344). */
   const proxyLogin = (name: string) =>
@@ -170,8 +171,10 @@
       (marked) => marked.toLowerCase() === name.toLowerCase(),
     );
 
-  async function markProxy(name: string, on: boolean) {
-    error = await markProxyLogin(here, name, on);
+  async function markProxy(name: string, box: HTMLInputElement) {
+    error = await markProxyLogin(here, name, box.checked);
+    // Not saved: it is as it was.
+    if (error !== null) box.checked = proxyLogin(name);
   }
 
   // Escape inside a form goes back to the lists (a form's own Escape, such
@@ -415,8 +418,7 @@
                 data-secret-proxy-toggle
                 checked={proxy}
                 aria-label={`${name} is a proxy login`}
-                onchange={(event) =>
-                  markProxy(name, event.currentTarget.checked)}
+                onchange={(event) => markProxy(name, event.currentTarget)}
               />
               Proxy
             </label>

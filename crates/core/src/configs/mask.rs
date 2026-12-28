@@ -78,7 +78,7 @@ const NAMED: &str = "(?:password|passwd|passphrase|secret|pre-shared-key|psk|com
 /// The other names of a secret in RouterOS's `name=value`, from its list of
 /// menus with sensitive parameters. `public-key` and `static-transmit-key`
 /// are none.
-const ROUTEROS_NAMED: &str = r"(?:secrets|(?:sim-)?pin|cak|key|key-val|(?:[a-z0-9]+-)*(?:auth|authentication|enc|encryption|private|preshared|protection|md5)-key|static-key-\d)";
+const ROUTEROS_NAMED: &str = r"(?:secrets|(?:sim-)?pin|cak|key|key-val|(?:[a-z0-9]+-)*(?:ah|auth|authentication|enc|encryption|private|preshared|protection|md5)-key|static-key-\d)";
 
 /// A value after `name=`: a word, or what is quoted, where `\"` does not end
 /// it, or, in a script that is itself quoted, what stands between two `\"`.
@@ -300,6 +300,16 @@ fn names_no_public_key(line: &str) -> bool {
     !line.contains(" public-keys ") && !line.contains(" parameters ip key ")
 }
 
+/// RouterOS names a container's variable `key=`, its value is the secret.
+fn is_no_container_env(line: &str) -> bool {
+    !line.starts_with(place::CONTAINER_ENV)
+}
+
+/// A login before `@` in a URL has a rule of its own.
+fn holds_no_url(line: &str) -> bool {
+    !line.contains("://")
+}
+
 fn names_a_server(line: &str) -> bool {
     let line = line.to_ascii_lowercase();
     line.contains("tacacs") || line.contains("radius") || line.contains("server-private")
@@ -437,6 +447,11 @@ fn rules() -> &'static [Rule] {
         let rule = |pattern, only| make(pattern, only, After::Known);
         let whole = |pattern| make(pattern, always, After::Any);
         vec![
+            // A RouterOS container's environment: before `name=value`, which
+            // may mask a part of its value.
+            whole(format!(
+                r"(?i)(^{}(?:.*?\s)?value=)({named})", place::CONTAINER_ENV
+            )),
             // `name = value`, as a settings file has it: the rest of the
             // line. `name=value` (RouterOS `password=x`,
             // `wpa2-pre-shared-key=x`): a word, or what is quoted.
@@ -448,7 +463,7 @@ fn rules() -> &'static [Rule] {
             )),
             make(
                 format!(r"(?i)((?:^|\s)(?:[\w-]+\.)*{ROUTEROS_NAMED}=)({named})"),
-                always,
+                is_no_container_env,
                 After::Settings,
             ),
             // What only the line's place tells (`mask/place.rs`): RouterOS
@@ -617,6 +632,20 @@ fn rules() -> &'static [Rule] {
                 format!(r"(?i)(^\s*set\s+protocols\s+nhrp\s.*?\s(?:cisco-)?authentication\s+)({v})"),
                 always,
             ),
+            // VyOS `set container name c environment X value 'x'`, `set service
+            // monitoring telegraf influxdb authentication token x`.
+            whole(
+                r"(?i)(^\s*set\s+container\s+name\s+\S+\s+environment\s+\S+\s+value\s+)('[^']*'|\S.*)"
+                    .to_string(),
+            ),
+            whole(format!(
+                r"(?i)(^\s*set\s+service\s+monitoring\s+telegraf\s.*?\sauthentication\s+token\s+)({v})"
+            )),
+            // VRP `mpls rsvp-te authentication plain x`.
+            rule(
+                r"(?i)(\brsvp-te\s+authentication\s+(?:cipher|plain)\s+)(\S+)".to_string(),
+                always,
+            ),
             rule(
                 format!(r"(?i)(\bmd5-password\s+(?:plain|cipher)\s+\S+\s+)({v})"),
                 always,
@@ -693,6 +722,9 @@ fn rules() -> &'static [Rule] {
                 format!(r"(?i)(\bsnmp(?:-server)?\s+(?:mib\s+)?community(?:-map)?\s+{t})({v})"),
                 always,
             ),
+            // Junos `set snmp trap-group x targets 10.0.0.1`: the name is the
+            // community its traps are sent with.
+            whole(format!(r"(?i)(\bsnmp\s+trap-group\s+)({v})")),
             // `snmp-server host 10.0.0.1 [vrf X] [traps|informs] [version 2c] x`
             // (a version 3 host names a user: left alone).
             rule(
@@ -747,6 +779,19 @@ fn rules() -> &'static [Rule] {
             rule(
                 format!(r"(?i)(\bset-key\s+(?:(?:ascii|hex)\s+)?{t})({v})"),
                 always,
+            ),
+            // WEP: `security static-wep-key encryption 104 ascii 0 x 1`.
+            whole(
+                r"(?i)(\bstatic-wep-key\s+encryption\s+\d+\s+(?:ascii|hex)\s+(?:[08]\s+)?)(\S+)"
+                    .to_string(),
+            ),
+            // The Umbrella token of IOS XE.
+            whole(format!(r"(?i)(^{}\s*token\s+)(\S.*)", place::UMBRELLA)),
+            // Variables of EEM scripts: `event manager environment
+            // _email_password x`.
+            whole(
+                r"(?i)(\bevent\s+manager\s+environment\s+\S*(?:password|passwd|passphrase|secret|_pass|_pwd?)\s+)(\S.*)"
+                    .to_string(),
             ),
             // `key config-key password-encrypt x`.
             rule(
@@ -847,6 +892,15 @@ fn rules() -> &'static [Rule] {
             // A login in a URL: `ftp://user:pass@host/`, up to the last `@`,
             // since the password may hold one.
             whole(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)(\S+)(@)".to_string()),
+            // The same without a URL: IOS `mail-server user:pass@host`, EEM
+            // `mail server "user:pass@host"` and the variable that holds it.
+            // The user may be an address itself.
+            make(
+                r#"(?i)(\b(?:mail[-\s]server|event\s+manager\s+environment\s+\S+)\s+"?[^\s:"]+:)([^\s"]+)(@)"#
+                    .to_string(),
+                holds_no_url,
+                After::Any,
+            ),
             // A certificate or key in base64 on one line (VyOS `pki`):
             // DER always starts `MII`.
             whole(r#"()(["']?MII[A-Za-z0-9+/=]{20,}["']?)"#.to_string()),

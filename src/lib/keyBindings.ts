@@ -3,6 +3,8 @@
 // (`enodix_core::preferences`); this turns a key press into the same written
 // chord (`Ctrl+Shift+K`) so the two can be compared.
 
+import type { FontZoom } from "./preferences.svelte";
+
 export interface ShortcutAction {
   id: string;
   name: string;
@@ -290,4 +292,36 @@ export function chordFor(
   )
     return "";
   return action.chord;
+}
+
+/** Ctrl, with neither Alt nor the Windows key: what the fixed keys need. */
+const withCtrl = (event: KeyboardEvent) =>
+  event.ctrlKey && !event.altKey && !event.metaKey;
+
+/** The terminal font size a press asks for: Ctrl+= (or Ctrl++), Ctrl+-,
+ * Ctrl+0; null for any other. */
+export function zoomKey(event: KeyboardEvent): FontZoom | null {
+  if (!withCtrl(event)) return null;
+  const { code, key } = event;
+  if (code === "Equal" || code === "NumpadAdd" || key === "+" || key === "=")
+    return "in";
+  if (event.shiftKey) return null;
+  if (code === "Minus" || code === "NumpadSubtract" || key === "-")
+    return "out";
+  if (code === "Digit0" || code === "Numpad0") return "reset";
+  return null;
+}
+
+/** The step along the tabs a press asks for: Ctrl+Tab and Ctrl+PageDown to
+ * the next, Ctrl+Shift+Tab and Ctrl+PageUp to the previous; with `moves`
+ * (Ctrl+Shift+PageUp/PageDown) the tab itself goes there. Null for any
+ * other. */
+export function tabStepKey(
+  event: KeyboardEvent,
+): { forward: boolean; moves: boolean } | null {
+  if (!withCtrl(event)) return null;
+  const { key, shiftKey } = event;
+  if (key === "Tab") return { forward: !shiftKey, moves: false };
+  if (key !== "PageDown" && key !== "PageUp") return null;
+  return { forward: key === "PageDown", moves: shiftKey };
 }

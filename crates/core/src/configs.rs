@@ -40,7 +40,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::approvals::Approvals;
 use crate::diff::{diff_lines, lines, DiffLine};
+use crate::history::files_in;
 use crate::logging::ActionRecord;
+use crate::names::is_plain_name;
 use crate::workspace::{Host, HostId, Workspace};
 
 mod git;
@@ -694,12 +696,9 @@ impl ConfigStore {
         let _ = fs::remove_file(&temporary);
         let version = claimed?;
         self.record_kept(workspace, &folder, &version, text);
-        match fs::remove_file(folder.join(UNCHANGED_NOTE)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(io_error(&folder.join(UNCHANGED_NOTE))(error))
-            }
-            _ => {}
-        }
+        // The version is kept whether the note goes or not: one older than
+        // the newest version is not read.
+        let _ = fs::remove_file(folder.join(UNCHANGED_NOTE));
         Ok(SaveOutcome::Saved { version, shrunk })
     }
 
@@ -1281,19 +1280,6 @@ fn file_of(host: &HostId) -> &str {
     path.rsplit_once('/').map_or(path, |(_, file)| file)
 }
 
-/// The names of the files (not folders) in `folder`.
-fn files_in(folder: &Path) -> io::Result<Vec<std::ffi::OsString>> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            files.push(entry.file_name());
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
 /// Whether `name` is a version's file (not a note or a temporary file).
 fn is_version_file(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
@@ -1365,17 +1351,14 @@ fn version_entries(folder: &Path) -> Result<Vec<(String, DateTime<Utc>)>, Config
         let at = split_id(id).and_then(|(stamp, _)| stamp_instant(stamp, modified));
         found.push((id.to_string(), at));
     }
-    found.sort_by(|(a, a_at), (b, b_at)| {
-        let key = |id: &str, at: &Option<DateTime<Utc>>| {
-            // At the same instant a UTC name ranks above a local one.
-            (
-                *at,
-                id.contains('Z'),
-                split_id(id).map_or(1, |(_, n)| n),
-                id.to_string(),
-            )
-        };
-        key(b, b_at).cmp(&key(a, a_at))
+    found.sort_by_cached_key(|(id, at)| {
+        // At the same instant a UTC name ranks above a local one.
+        std::cmp::Reverse((
+            *at,
+            id.contains('Z'),
+            split_id(id).map_or(1, |(_, n)| n),
+            id.clone(),
+        ))
     });
     Ok(found
         .into_iter()
@@ -1430,15 +1413,6 @@ fn significant<'a>(text: &'a str, ignored: Option<&Regex>) -> Vec<&'a str> {
         .collect()
 }
 
-/// Whether `name` is one plain file name (no separators, not `.`/`..`).
-fn is_plain_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('.')
-        && !name
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
-}
-
 /// Tells the temporary files of the saves of this process apart.
 static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1466,14 +1440,33 @@ fn claim_version(folder: &Path, stamp: &str, temporary: &Path) -> Result<String,
             .open(&path)
         {
             Ok(_) => {
-                return fs::copy(temporary, folder.join(format!(".{version}.claimed.tmp")))
-                    .and_then(|_| fs::rename(folder.join(format!(".{version}.claimed.tmp")), &path))
-                    .map(|()| version)
-                    .map_err(io_error(&path));
+                let copy = folder.join(format!(".{version}.claimed.tmp"));
+                let written = fs::copy(temporary, &copy).and_then(|_| fs::rename(&copy, &path));
+                if written.is_err() {
+                    // The empty claim would be read as the newest version.
+                    let _ = fs::remove_file(&copy);
+                    let _ = fs::remove_file(&path);
+                }
+                return written.map(|()| version).map_err(io_error(&path));
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(io_error(&path)(error)),
         }
     }
     unreachable!("an unused name is found")
+}
+
+#[cfg(test)]
+mod claiming {
+    use super::*;
+
+    /// A version that cannot be written leaves nothing of itself: an empty
+    /// file would be read as the host's newest configuration.
+    #[test]
+    fn a_claim_that_fails_leaves_no_empty_version() {
+        let folder = tempfile::tempdir().unwrap();
+        let missing = folder.path().join("missing.tmp");
+        claim_version(folder.path(), "2026-01-01_10-00-00Z", &missing).unwrap_err();
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
 }

@@ -76,6 +76,7 @@
     telnetPort = 23;
     password = "";
     picked = null;
+    legacyCrypto = false;
     if (untrack(() => mode) !== "telnet") mode = "ssh";
   });
   let port = $state(22);

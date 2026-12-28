@@ -330,36 +330,20 @@ impl LoginBackup {
             profile: profile.clone(),
         };
         // Its logins stay in `secrets` until it runs.
-        let work = HostWork {
-            target: None,
-            profile,
-            enable_secret: None,
-            prompt: definition.prompt.clone(),
-            privilege_command: given(&definition.privilege_command),
-            privilege_prompt: given(&definition.privilege_prompt),
-            disable_paging: given(&definition.disable_paging),
-            lines: Vec::new(),
-            shown_lines: Vec::new(),
-            steps: None,
-            error_patterns: None,
-            pace: super::Pace::of(definition),
-            backup: Some(BackupWork::of(
-                definition,
-                command,
-                super::retention_of(&host.settings),
-            )),
-            neighbours: None,
-            napalm_driver: None,
-            remote: None,
-            fetch: None,
-            definition: None,
-            upload_check: crate::files::UploadCheck::Off,
-            listed: None,
-            // Asked nothing: the login has already been made.
-            keys: Vec::new(),
-            platform: Some(platform.clone()),
-            console: None,
-        };
+        // Asked nothing, so no keys: the login has already been made.
+        let mut work = HostWork::new(Vec::new());
+        work.profile = profile;
+        work.prompt = definition.prompt.clone();
+        work.privilege_command = given(&definition.privilege_command);
+        work.privilege_prompt = given(&definition.privilege_prompt);
+        work.disable_paging = given(&definition.disable_paging);
+        work.pace = super::Pace::of(definition);
+        work.backup = Some(BackupWork::of(
+            definition,
+            command,
+            super::retention_of(&host.settings),
+        ));
+        work.platform = Some(platform.clone());
         Some(Self {
             host: PlannedHost {
                 id: id.clone(),

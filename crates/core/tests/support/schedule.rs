@@ -18,6 +18,8 @@ struct Record {
     calls: Vec<String>,
     refuse_register: Option<String>,
     refuse_unregister: Option<String>,
+    /// The one id registrations are refused for (none: every one).
+    refused_id: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -44,6 +46,13 @@ impl MemoryScheduler {
     /// Every registration fails, saying `reason` (none: they succeed).
     pub fn refuse_registering(&self, reason: Option<&str>) {
         self.0.lock().unwrap().refuse_register = reason.map(str::to_string);
+    }
+
+    /// Registering the task `id` fails, saying `reason`; others succeed.
+    pub fn refuse_registering_one(&self, id: &str, reason: &str) {
+        let mut record = self.0.lock().unwrap();
+        record.refuse_register = Some(reason.to_string());
+        record.refused_id = Some(id.to_string());
     }
 
     /// Every removal fails, saying `reason` (none: they succeed).
@@ -77,7 +86,9 @@ impl SystemScheduler for MemoryScheduler {
     fn register(&self, task: &SystemTask) -> Result<(), String> {
         let mut record = self.0.lock().unwrap();
         if let Some(reason) = &record.refuse_register {
-            return Err(reason.clone());
+            if record.refused_id.as_ref().is_none_or(|id| *id == task.id) {
+                return Err(reason.clone());
+            }
         }
         if record.theirs.contains_key(&task.id) {
             return Err("another user's task: left as it is".into());

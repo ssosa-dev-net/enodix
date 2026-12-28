@@ -48,11 +48,11 @@
 //! used.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_norway::{Mapping, Value};
 
-use super::{plain, scalar_text};
+use super::{buttons, entries, plain, scalar_text};
 use crate::names::trimmed_key;
 use crate::platform::{
     built_in_platform, built_in_platforms, same, BuiltInPlatform, ListedPlatform,
@@ -212,18 +212,7 @@ fn other_names(fields: &Mapping) -> Result<Option<Vec<String>>, String> {
         Some(value) => vec![scalar_text(value)
             .ok_or_else(|| format!("`{OTHER_NAMES}` must be a name or a list of names"))?],
     };
-    Ok(Some(clean_names(&names)))
-}
-
-/// Names trimmed, blank ones dropped, each once (ignoring case).
-fn clean_names(names: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    names
-        .iter()
-        .map(|name| name.trim())
-        .filter(|name| !name.is_empty() && seen.insert(trimmed_key(name)))
-        .map(str::to_string)
-        .collect()
+    Ok(Some(buttons::clean(&names)))
 }
 
 /// A blank value is none.
@@ -349,7 +338,7 @@ pub(super) fn clean(definition: &PlatformDefinition) -> Result<PlatformDefinitio
         name: built_in_platform(name)
             .map_or(name, |built| built.name)
             .to_string(),
-        other_names: clean_names(&definition.other_names)
+        other_names: buttons::clean(&definition.other_names)
             .into_iter()
             .filter(|other| !same(other, name))
             .collect(),
@@ -378,7 +367,7 @@ pub(super) fn replaced(
 ) -> Vec<Option<ListedPlatform>> {
     document
         .iter()
-        .filter(|(key, _)| same_key(key, previous) || same_key(key, name))
+        .filter(|(key, _)| entries::same_key(key, previous) || entries::same_key(key, name))
         .map(|(key, values)| {
             let mut alone = Mapping::new();
             alone.insert(key.clone(), values.clone());
@@ -417,7 +406,7 @@ pub(super) fn write(document: &mut Mapping, previous: &str, definition: &Platfor
                 }
             }
             if values.is_empty() {
-                remove(document, previous);
+                entries::remove(document, previous);
                 return;
             }
         }
@@ -433,22 +422,7 @@ pub(super) fn write(document: &mut Mapping, previous: &str, definition: &Platfor
             }
         }
     }
-    let key = Value::from(name.as_str());
-    let values = Value::Mapping(values);
-    if !document.keys().any(|key| same_key(key, previous)) {
-        document.insert(key, values);
-        return;
-    }
-    *document = std::mem::take(document)
-        .into_iter()
-        .map(|(old, old_values)| {
-            if same_key(&old, previous) {
-                (key.clone(), values.clone())
-            } else {
-                (old, old_values)
-            }
-        })
-        .collect();
+    entries::put(document, previous, &name, Value::Mapping(values));
 }
 
 fn names_value(names: &[String]) -> Value {
@@ -467,23 +441,8 @@ pub(super) fn find<'a>(
         .iter()
         .find(|listed| listed.definition.is_named(name));
     let read = found.is_some_and(|found| found.source != PlatformSource::BuiltIn);
-    if !read && has(document, name) {
+    if !read && entries::has(document, name) {
         return Err(());
     }
     Ok(found)
-}
-
-/// Whether `document` has an entry called `name`, readable or not.
-pub(super) fn has(document: &Mapping, name: &str) -> bool {
-    document.keys().any(|key| same_key(key, name))
-}
-
-/// Removes the entry called `name` (ignoring case); false if there is none.
-pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
-    let key = document.keys().find(|key| same_key(key, name)).cloned();
-    key.is_some_and(|key| document.shift_remove(&key).is_some())
-}
-
-fn same_key(key: &Value, name: &str) -> bool {
-    scalar_text(key).is_some_and(|key| same(&key, name))
 }

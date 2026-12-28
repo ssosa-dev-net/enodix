@@ -222,7 +222,7 @@ fn move_files(
 }
 
 /// The names of the files (not folders) in `folder`.
-fn files_in(folder: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+pub(crate) fn files_in(folder: &Path) -> io::Result<Vec<std::ffi::OsString>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;

@@ -112,7 +112,7 @@
   let query = $state(untrack(() => initial));
   let results = $state<SearchResults | null>(null);
   /** The query `results` answer, which lags while the core answers. */
-  let answered: string | null = null;
+  let answered = $state<string | null>(null);
   let active = $state(0);
   /** The snippets found, when the query searches snippets; else null. */
   let snippetHits = $state<Snippet[] | null>(null);
@@ -175,23 +175,41 @@
     const typed = query;
     void inventory.workspace;
     let stale = false;
+    /** Shows an answer. To a query answered before, asked again as the
+     * workspace changed, the line stays on what it was on (a host: see
+     * `shown`). */
+    const put = (found: () => void) => {
+      const again = answered === typed;
+      const on = snippetHits?.[active]?.name;
+      if (again) keepCommand();
+      found();
+      if (again && on !== undefined)
+        active = snippetHits?.findIndex(({ name }) => name === on) ?? -1;
+    };
     const search = typed.startsWith(SNIPPET_PREFIX)
       ? findSnippets(typed.slice(SNIPPET_PREFIX.length)).then((found) => {
           if (stale) return;
-          snippetHits = found.slice(0, LIMIT);
-          results = null;
+          put(() => {
+            snippetHits = found.slice(0, LIMIT);
+            results = null;
+          });
         })
       : searchHosts(typed, LIMIT).then((found) => {
           if (stale) return;
-          results = found;
-          snippetHits = null;
+          put(() => {
+            results = found;
+            snippetHits = null;
+          });
         });
     search
       .then(() => {
         if (stale) return;
         // The hosts it opens on did not wait for the core: a line chosen
         // there meanwhile stays.
-        if (answered !== null || recent.length === 0 || typed.trim() !== "") {
+        if (
+          answered !== typed &&
+          (answered !== null || recent.length === 0 || typed.trim() !== "")
+        ) {
           active = 0;
           onCommand = null;
         }
@@ -259,6 +277,11 @@
     onaddress?.(address);
   }
 
+  /** Whether the lines shown are those of the query as typed now. The hosts
+   * connected to last, on which it opens, need no answer. */
+  const upToDate = () =>
+    answered === query || (answered === null && opening && recent.length > 0);
+
   /** The command on the active line. The commands follow the session in
    * front, which can end meanwhile: the line stays on its command, or on
    * none if that is gone. */
@@ -277,23 +300,40 @@
     });
   });
 
+  /** The hosts last listed for a query, while its lines were shown. As the
+   * list changes under the same query, the line stays on its host, or on
+   * nothing (-1) if that is gone: Enter never takes another one instead. */
+  let shown: { query: string; hits: SearchHit[] } | null = null;
+  $effect.pre(() => {
+    const now = { query, hits };
+    if (!upToDate()) return;
+    untrack(() => {
+      const id = shown?.query === query ? shown.hits[active]?.id : undefined;
+      if (id !== undefined && shown?.hits !== now.hits)
+        active = now.hits.findIndex((hit) => hit.id === id);
+      shown = now;
+    });
+  });
+
+  /** The pointer is on the line `index`. */
+  function point(index: number) {
+    active = index;
+    keepCommand();
+  }
+
   async function move(by: number) {
     const count =
       snippetHits?.length ??
       hostCount + commands.length + (typedAddress ? 1 : 0);
     if (count === 0) return;
-    active = (active + by + count) % count;
+    active =
+      active === -1 && by < 0 ? count - 1 : (active + by + count) % count;
     keepCommand();
     await tick();
     list
       ?.querySelector(`[data-index="${active}"]`)
       ?.scrollIntoView({ block: "nearest" });
   }
-
-  /** Whether the lines shown are those of the query as typed now. The hosts
-   * connected to last, on which it opens, need no answer. */
-  const upToDate = () =>
-    answered === query || (answered === null && opening && recent.length > 0);
 
   /** The chosen hit, for the query as typed now: if Enter beats the
    * answer to the last keystroke, the best hit of a fresh search. */
@@ -332,6 +372,8 @@
         run(command);
         return;
       }
+      // What the line was on is gone.
+      if (upToDate() && active === -1) return;
       const reveal = event.shiftKey && reveals;
       const hit = await chosen();
       if (!hit) {
@@ -392,7 +434,7 @@
           onclick={() => {
             if (target !== null) send(snippet);
           }}
-          onpointermove={() => (active = index)}
+          onpointermove={() => point(index)}
         >
           <span class="icon" aria-hidden="true">&gt;</span>
           <span class="name">{snippet.name}</span>
@@ -418,7 +460,7 @@
           data-index={index}
           data-hit={hit.id}
           onclick={() => connect(hit)}
-          onpointermove={() => (active = index)}
+          onpointermove={() => point(index)}
         >
           <span class="icon">
             {#if role}<RoleIcon {role} />{/if}
@@ -449,7 +491,7 @@
           data-index={index}
           data-palette-command={command.id}
           onclick={() => run(command)}
-          onpointermove={() => (active = index)}
+          onpointermove={() => point(index)}
         >
           <span class="icon"><Icon size={14} aria-hidden="true" /></span>
           <span class="name">{command.label}</span>
@@ -466,7 +508,7 @@
           data-index={index}
           data-palette-address={typedAddress}
           onclick={() => reach(typedAddress)}
-          onpointermove={() => (active = index)}
+          onpointermove={() => point(index)}
         >
           <span class="icon"><Plug size={14} aria-hidden="true" /></span>
           <span class="name">Connect to {typedAddress}…</span>

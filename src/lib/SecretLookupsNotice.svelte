@@ -70,7 +70,11 @@
 </script>
 
 {#if shown.length > 0}
-  <aside class="notice" aria-live="polite" data-secret-lookups={shown.length}>
+  <aside
+    class="corner-notice"
+    aria-live="polite"
+    data-secret-lookups={shown.length}
+  >
     <p class="title">Waiting for a secret manager</p>
     {#each shown as lookup (lookup.id)}
       <div
@@ -100,26 +104,13 @@
 {/if}
 
 <style>
-  .notice {
-    /* In the bottom notices (BottomNotices.svelte), which place it. */
-    display: grid;
-    gap: var(--space-1-5);
-    padding: var(--space-3);
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--accent);
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow);
-    font-size: var(--text-sm);
-  }
-
   p {
     margin: 0;
     overflow-wrap: anywhere;
   }
 
-  .title {
-    font-weight: var(--weight-semibold);
+  .corner-notice {
+    border-left: 3px solid var(--accent);
   }
 
   .lookup {

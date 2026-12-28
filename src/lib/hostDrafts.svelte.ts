@@ -13,6 +13,7 @@
 
 import {
   inventory,
+  onHostsDeleted,
   onHostsMoved,
   renameHostOrSay,
   saveHostOrSay,
@@ -100,20 +101,28 @@ function savedHost(id: string): Host | null {
 const movedTo = new Map<string, string>();
 
 // A host renamed or moved (its own rename, the tree, a folder's move)
-// keeps its edits under its new id. Listened to from the first edit: this
+// keeps its edits under its new id; one deleted loses them, as a new host of
+// that id is another device. Listened to from the first edit: this
 // module is loaded while inventory's is (they import each other).
 let listening = false;
-function followMoves() {
+function followHosts() {
   if (listening) return;
   listening = true;
-  onHostsMoved((moves) => {
+  onHostsMoved((moves, root) => {
+    const shown = inventory.workspace?.root === root;
     for (const { from, to } of moves) {
-      movedTo.set(from, to);
+      if (from === to) continue;
       const draft = drafts[from];
-      if (!draft || from === to) continue;
+      // A host of a workspace left meanwhile is another one, of the same id.
+      if (!shown && draft?.workspace !== root) continue;
+      // Whatever went from or was edited under `to` before was another host.
+      movedTo.delete(to);
+      if (drafts[to]?.workspace === root) delete drafts[to];
+      movedTo.set(from, to);
+      if (!draft) continue;
       const copy = $state.snapshot(draft) as Draft;
       delete drafts[from];
-      const saved = savedHost(to);
+      const saved = shown ? savedHost(to) : null;
       // A name not being edited follows the host's new name.
       const name =
         copy.edited.name === copy.base.name && saved ? saved.name : null;
@@ -124,6 +133,11 @@ function followMoves() {
         error: copy.error,
         waits: copy.waits,
       };
+    }
+  });
+  onHostsDeleted((gone, root) => {
+    for (const [id, draft] of Object.entries(drafts)) {
+      if (gone(id) && draft.workspace === root) delete drafts[id];
     }
   });
 }
@@ -170,12 +184,6 @@ export function unsaved(id: string | null): number {
   return draft ? changedFields(draft).length : 0;
 }
 
-/** Whether the setting `key` of the host `id` is edited and not saved. */
-export function settingEdited(id: string, key: keyof Settings): boolean {
-  const draft = draftNow(id);
-  return !!draft && !same(draft.base.settings[key], draft.edited.settings[key]);
-}
-
 /** The hosts with unsaved edits. */
 export function hostsWithUnsaved(): string[] {
   return Object.keys(drafts).filter((id) => unsaved(id) > 0);
@@ -195,7 +203,7 @@ export function edit(
   host: Host,
   changes: Partial<Host> | ((current: Host) => Partial<Host>),
 ) {
-  followMoves();
+  followHosts();
   drafts[host.id] ??= {
     workspace: workspaceHere(),
     base: $state.snapshot(host) as Host,
@@ -203,6 +211,8 @@ export function edit(
     error: null,
     waits: false,
   };
+  // A host is here again: one that went from this id was another one.
+  movedTo.delete(host.id);
   // Read back through the state, so that changes to it are seen.
   const draft = drafts[host.id];
   const { base, edited: current } = onTopOf(

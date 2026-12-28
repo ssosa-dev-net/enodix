@@ -400,7 +400,7 @@ fn list_wsl_distributions() -> Vec<String> {
     {
         use std::os::windows::process::CommandExt;
         // No console window flashing up.
-        command.creation_flags(0x0800_0000);
+        command.creation_flags(crate::process::NO_WINDOW);
     }
     let Ok(mut child) = command.spawn() else {
         return Vec::new();

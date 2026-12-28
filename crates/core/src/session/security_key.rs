@@ -45,7 +45,7 @@ pub use helper::SshSkHelper;
 
 use super::{
     passphrase, passphrase::Passphrases, LoginPrompt, LoginQuestion, OpenError, Prompter,
-    QuestionId, SessionEvent, SshAuth,
+    SessionEvent, SshAuth,
 };
 
 /// How long one login may wait for its security key, from the first
@@ -498,21 +498,17 @@ impl<'a> KeySigner<'a> {
                  connect again and touch the key."
             )
         };
-        let prompt = LoginPrompt {
-            id: QuestionId::default(),
-            name: "Security key PIN".into(),
-            instructions: format!(
+        let prompt = LoginPrompt::asking(
+            "Security key PIN",
+            format!(
                 "{why} The PIN is used for this login only and stays on this computer. Too many \
                  wrong PINs lock the key."
             ),
-            questions: vec![LoginQuestion {
+            vec![LoginQuestion {
                 text: "PIN: ".into(),
                 echo: false,
             }],
-            passphrase: None,
-            device: None,
-            sent_to: None,
-        };
+        );
         let answers = tokio::time::timeout_at(deadline, self.prompter.ask_kept_here(prompt)).await;
         let mut answers = match answers {
             Err(_) => return Err(SecurityKeyFailure::TimedOut.into()),
@@ -557,7 +553,7 @@ impl russh::Signer for KeySigner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{JumpAccess, QuestionIds, UserWait};
+    use crate::session::{JumpAccess, UserWait};
 
     /// Never answers, and says when it was given up.
     struct Untouched(Arc<std::sync::atomic::AtomicBool>);
@@ -592,22 +588,15 @@ mod tests {
         let (events, mut told) = mpsc::unbounded_channel();
         let (_answers, answers) = mpsc::unbounded_channel();
         let mut prompter = Prompter {
-            events,
-            answers,
             jump_host: Some("bastion".into()),
             host: "192.0.2.1".into(),
-            user: UserWait::default(),
-            banners: None,
-            notices: None,
-            ids: QuestionIds,
-            password_refused: Arc::default(),
-            trying: None,
-            pass: None,
-            again: None,
-            automatic: false,
-            jumps: JumpAccess::for_plan(),
-            attended: true,
-            warned: Arc::default(),
+            ..Prompter::new(
+                events,
+                answers,
+                UserWait::default(),
+                JumpAccess::for_plan(),
+                true,
+            )
         };
         let mut signer = KeySigner {
             authenticator: Arc::new(Untouched(Arc::clone(&given_up))),

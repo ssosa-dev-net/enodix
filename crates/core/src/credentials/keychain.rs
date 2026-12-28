@@ -304,17 +304,7 @@ impl KeychainStore {
     /// secret, read again just before: an entry with no copy here, or a
     /// copy that differs, stays. Returns how many were removed.
     pub fn remove_copied_from(&self, former: &KeychainStore) -> Result<usize, StoreError> {
-        let mut removed = 0;
-        for pair in self.pairs_with(former)? {
-            let (Some(blob), Some(here)) = (os::read(&pair.former)?, os::read(&pair.current)?)
-            else {
-                continue;
-            };
-            if *here == *blob && os::delete(&pair.former)? {
-                removed += 1;
-            }
-        }
-        Ok(removed)
+        self.remove_equal(former, |pair| &pair.former)
     }
 
     /// Removes each entry here that is a copy of the entry of `former` of
@@ -322,13 +312,23 @@ impl KeychainStore {
     /// [`copy_entries_from`](Self::copy_entries_from) for a move that is
     /// given up. `former` is not changed; an entry here that differs stays.
     pub fn remove_copies_of(&self, former: &KeychainStore) -> Result<usize, StoreError> {
+        self.remove_equal(former, |pair| &pair.current)
+    }
+
+    /// Removes `which` of each pair with `former` that holds the same secret
+    /// under both names, read just before. Returns how many were removed.
+    fn remove_equal(
+        &self,
+        former: &KeychainStore,
+        which: fn(&Pair) -> &str,
+    ) -> Result<usize, StoreError> {
         let mut removed = 0;
         for pair in self.pairs_with(former)? {
             let (Some(blob), Some(here)) = (os::read(&pair.former)?, os::read(&pair.current)?)
             else {
                 continue;
             };
-            if *here == *blob && os::delete(&pair.current)? {
+            if *here == *blob && os::delete(which(&pair))? {
                 removed += 1;
             }
         }
@@ -1005,6 +1005,30 @@ mod os {
     struct Connected {
         service: SecretService<'static>,
         bus: Connection,
+        /// Who gave the service then: a name of the bus never used again.
+        owner: String,
+    }
+
+    impl Connected {
+        /// Whether that Secret Service is gone (ended, or another one
+        /// started since), and this connection's session with it.
+        fn is_gone(&self) -> bool {
+            owner(&self.bus).ok().as_ref() != Some(&self.owner)
+        }
+    }
+
+    /// Who gives the Secret Service on `bus` now.
+    fn owner(bus: &Connection) -> Result<String, zbus::Error> {
+        const BUS: &str = "org.freedesktop.DBus";
+        block_on(bus.call_method(
+            Some(BUS),
+            "/org/freedesktop/DBus",
+            Some(BUS),
+            "GetNameOwner",
+            &(DESTINATION,),
+        ))?
+        .body()
+        .deserialize()
     }
 
     /// How long the reason a look found no Secret Service is kept before
@@ -1032,9 +1056,10 @@ mod os {
         PROBE.get_or_init(Mutex::default)
     }
 
-    /// The connection, or why there is none. Once made it is kept for the
-    /// run; a failure is kept for [`LOOK_AGAIN_AFTER`] (or until
-    /// [`look_again`]), then the Secret Service is looked for again.
+    /// The connection, or why there is none. Once made it is kept while its
+    /// Secret Service runs ([`call_once`]); a failure is kept for
+    /// [`LOOK_AGAIN_AFTER`] (or until [`look_again`]), then the Secret
+    /// Service is looked for again.
     fn connection() -> Result<Arc<Mutex<Connected>>, String> {
         let mut probe = probe().lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(connected) = &probe.connected {
@@ -1089,6 +1114,17 @@ mod os {
             self.late = None;
             connected
         }
+
+        /// Drops `gone`, unless another one was made since.
+        fn drop_connection(&mut self, gone: &Arc<Mutex<Connected>>) {
+            if self
+                .connected
+                .as_ref()
+                .is_some_and(|kept| Arc::ptr_eq(kept, gone))
+            {
+                self.connected = None;
+            }
+        }
     }
 
     /// Forgets why the last look found no Secret Service, so that the next
@@ -1113,6 +1149,7 @@ mod os {
                 .build(),
         )
         .map_err(|e| absent(&e))?;
+        let before = owner(&bus).ok();
         let service = SecretService::connect_with_existing(EncryptionType::Dh, bus.clone())
             .map_err(|e| absent(&e))?;
         if let Err(error) = service.get_default_collection() {
@@ -1120,7 +1157,17 @@ mod os {
                 "the Secret Service has no default keyring to keep them in ({error})"
             ));
         }
-        Ok(Connected { service, bus })
+        // Asked again: the session may be with the one that ended meanwhile.
+        // (None before: the first call may have started it.)
+        let owner = owner(&bus).map_err(|e| absent(&e))?;
+        if before.is_some_and(|before| before != owner) {
+            return Err(absent(&"it was just started again"));
+        }
+        Ok(Connected {
+            service,
+            bus,
+            owner,
+        })
     }
 
     /// Starts looking for the Secret Service, without waiting.
@@ -1137,25 +1184,72 @@ mod os {
         connection().err()
     }
 
-    /// Runs `call` with the connection, on a thread of its own, waiting
-    /// for it at most [`CALL_WAIT`]; refused at once while the default
-    /// collection is locked.
+    /// A call that failed, and whether its Secret Service was gone.
+    struct Failed {
+        error: StoreError,
+        gone: bool,
+    }
+
+    /// Runs `call`, which may change something and so is never run twice,
+    /// with the connection ([`call_once`]): a new one if the Secret Service
+    /// was gone before.
     fn call<T: Send + 'static>(
         call: impl FnOnce(&Connected) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
+        read_call(|connected| {
+            if connected.is_gone() {
+                return Err(StoreError("the Secret Service has ended".into()));
+            }
+            Ok(())
+        })?;
+        call_once(call).map_err(|failed| failed.error)
+    }
+
+    /// Runs `call`, which only reads, with the connection ([`call_once`]);
+    /// once more, with a new one, if the Secret Service was gone.
+    fn read_call<T: Send + 'static>(
+        call: impl FnOnce(&Connected) -> Result<T, StoreError> + Clone + Send + 'static,
+    ) -> Result<T, StoreError> {
+        match call_once(call.clone()) {
+            Err(Failed { gone: true, .. }) => call_once(call),
+            done => done,
+        }
+        .map_err(|failed| failed.error)
+    }
+
+    /// Runs `call` with the connection, on a thread of its own, waiting
+    /// for it at most [`CALL_WAIT`]; refused at once while the default
+    /// collection is locked. If it fails and the Secret Service is gone, the
+    /// connection is dropped, for the next call to make another.
+    fn call_once<T: Send + 'static>(
+        call: impl FnOnce(&Connected) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, Failed> {
+        let failed = |error| Failed { error, gone: false };
         let connected =
-            connection().map_err(|reason| StoreError(format!("no keychain: {reason}")))?;
+            connection().map_err(|reason| failed(StoreError(format!("no keychain: {reason}"))))?;
         let (sender, answer) = mpsc::channel();
         std::thread::spawn(move || {
-            let connected = connected.lock().unwrap_or_else(PoisonError::into_inner);
-            let done = unlocked(&connected.service).and_then(|()| call(&connected));
+            let held = connected.lock().unwrap_or_else(PoisonError::into_inner);
+            let done = unlocked(&held.service)
+                .and_then(|()| call(&held))
+                .map_err(|error| Failed {
+                    error,
+                    gone: held.is_gone(),
+                });
+            drop(held);
+            if matches!(done, Err(Failed { gone: true, .. })) {
+                probe()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .drop_connection(&connected);
+            }
             let _ = sender.send(done);
         });
         answer.recv_timeout(CALL_WAIT).unwrap_or_else(|_| {
-            Err(StoreError(format!(
+            Err(failed(StoreError(format!(
                 "the Secret Service did not answer within {} s; a change asked for may still be made: look again before trying again",
                 CALL_WAIT.as_secs()
-            )))
+            ))))
         })
     }
 
@@ -1310,7 +1404,7 @@ mod os {
     fn matching(filter: &str, secrets: bool) -> Result<Vec<(String, Blob)>, StoreError> {
         let start = filter.strip_suffix('*').unwrap_or(filter).to_owned();
         let service_name = service_of(&start).to_owned();
-        call(move |connected| {
+        read_call(move |connected| {
             let attributes = HashMap::from([("service", service_name.as_str())]);
             let mut found = Vec::new();
             let mut seen = std::collections::HashSet::new();
@@ -1357,7 +1451,7 @@ mod os {
 
     pub fn read(target: &str) -> Result<Option<Blob>, StoreError> {
         let target = target.to_owned();
-        call(move |connected| read_with(&connected.service, &target))
+        read_call(move |connected| read_with(&connected.service, &target))
     }
 
     /// Writes the item (the existing one, given the application attribute

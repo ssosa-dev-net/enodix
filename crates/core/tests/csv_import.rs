@@ -1729,6 +1729,140 @@ fn jump_hosts_that_loop_among_the_rows_fail_those_rows() {
     assert!(!root.join("Empty/d.yaml").exists());
 }
 
+/// A workspace of `files`, opened.
+fn workspace_of(files: &[(&str, &str)]) -> (TempDir, std::path::PathBuf, Workspace) {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("ws");
+    for (path, text) in files {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    let workspace = Workspace::open(&root).unwrap();
+    (temp, root, workspace)
+}
+
+fn with_jump_hosts(rows: &str, target: &str) -> CsvImport {
+    import(
+        &format!("name,address,jump host\n{rows}"),
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::JumpHost),
+        ],
+        target,
+    )
+}
+
+fn loops(reason: Option<&String>) -> bool {
+    reason.is_some_and(|reason| reason.starts_with("the jump hosts form a loop: "))
+}
+
+#[test]
+fn jump_hosts_that_loop_among_replaced_hosts_fail_those_rows() {
+    let (_temp, root, mut workspace) = workspace_of(&[
+        ("a.yaml", "address: 10.0.0.1\n"),
+        ("b.yaml", "address: 10.0.0.2\n"),
+    ]);
+    let job = with_jump_hosts(
+        "a,10.0.0.1,b.yaml\nb,10.0.0.2,a.yaml\nc,10.0.0.3,a.yaml\n",
+        "",
+    );
+    let replace = [HostId::new("a.yaml"), HostId::new("b.yaml")];
+    let report = job.run(&mut workspace, &replace).unwrap();
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(
+        failed.iter().all(|entry| loops(entry.2.as_ref())),
+        "{failed:?}"
+    );
+    // c goes through a as it stays: reached directly.
+    assert_eq!(created(&report), ["c.yaml"]);
+    assert_eq!(read(&root, "a.yaml"), "address: 10.0.0.1\n");
+    assert_eq!(read(&root, "b.yaml"), "address: 10.0.0.2\n");
+}
+
+#[test]
+fn a_loop_through_a_host_that_is_not_in_the_file_fails_the_row() {
+    // x goes through r already; n would be reached through its folder's x.
+    let (_temp, root, mut workspace) = workspace_of(&[
+        ("r.yaml", "address: 10.0.0.1\n"),
+        ("x.yaml", "address: 10.0.0.2\njump_host: r.yaml\n"),
+        ("Site/_folder.yaml", "jump_host: x.yaml\n"),
+    ]);
+    let replace = [HostId::new("r.yaml")];
+    let job = with_jump_hosts("r,10.0.0.1,x.yaml\n", "");
+    let report = job.run(&mut workspace, &replace).unwrap();
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(loops(failed[0].2.as_ref()), "{failed:?}");
+    assert_eq!(read(&root, "r.yaml"), "address: 10.0.0.1\n");
+
+    // A way through a host of the workspace that does not come back is fine.
+    let job = with_jump_hosts("n,10.0.0.3,x.yaml\n", "Site");
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Site/n.yaml"]);
+}
+
+#[test]
+fn a_loop_through_a_jump_host_given_by_name_fails_the_row() {
+    // b keeps its jump host, as its cell is empty.
+    let (_temp, root, mut workspace) = workspace_of(&[
+        ("a.yaml", "address: 10.0.0.1\n"),
+        ("b.yaml", "address: 10.0.0.2\njump_host: a.yaml\n"),
+    ]);
+    let job = with_jump_hosts("a,10.0.0.1,b\nb,10.0.0.2,\n", "");
+    let replace = [HostId::new("a.yaml"), HostId::new("b.yaml")];
+    let report = job.run(&mut workspace, &replace).unwrap();
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(loops(failed[0].2.as_ref()), "{failed:?}");
+    assert_eq!(read(&root, "a.yaml"), "address: 10.0.0.1\n");
+}
+
+#[test]
+fn a_loop_through_a_host_that_is_not_confirmed_fails_the_row() {
+    // With both rows written there is no loop; with b's alone there is.
+    let (_temp, root, mut workspace) = workspace_of(&[
+        ("a.yaml", "address: 10.0.0.1\njump_host: b.yaml\n"),
+        ("b.yaml", "address: 10.0.0.2\n"),
+        ("c.yaml", "address: 10.0.0.3\n"),
+    ]);
+    let job = with_jump_hosts("a,10.0.0.1,c.yaml\nb,10.0.0.2,a.yaml\n", "");
+    let report = job.run(&mut workspace, &[HostId::new("b.yaml")]).unwrap();
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(loops(failed[0].2.as_ref()), "{failed:?}");
+    assert_eq!(read(&root, "b.yaml"), "address: 10.0.0.2\n");
+
+    let replace = [HostId::new("a.yaml"), HostId::new("b.yaml")];
+    let report = job.run(&mut workspace, &replace).unwrap();
+    assert!(report.failed.is_empty());
+    assert!(read(&root, "b.yaml").contains("jump_host: a.yaml"));
+}
+
+#[test]
+fn two_rows_that_are_one_host_of_the_workspace_fail_the_second() {
+    let (_temp, root, mut workspace) =
+        workspace_of(&[("sw1.yaml", "name: core\naddress: 10.0.0.1\n")]);
+    let job = import(
+        "name,address\nsw1,10.0.0.8\ncore,10.0.0.9\n",
+        vec![field(HostField::Name), field(HostField::Address)],
+        "",
+    );
+    let report = job.run(&mut workspace, &[HostId::new("sw1.yaml")]).unwrap();
+    assert_eq!(report.updated.len(), 1);
+    assert_eq!(
+        entries(&report.failed),
+        [(
+            Some(3),
+            "core".to_string(),
+            Some("sw1 is the same host, sw1.yaml: keep one of them".to_string())
+        )]
+    );
+    assert_eq!(read(&root, "sw1.yaml"), "name: core\naddress: 10.0.0.8\n");
+}
+
 #[test]
 fn a_credential_profile_header_is_a_profile_not_a_secret() {
     let headers: Vec<String> = ["Credential profile", "Credentials"]

@@ -484,8 +484,8 @@ impl Windows {
         let first = layout.pending.first()?;
         let workspace = layout.made_for.get(first)?.clone();
         let open = workspace.among(open).ok();
-        let hosts = open.map(Workspace::production_hosts).unwrap_or_default();
-        let production = |host: &HostId| hosts.contains(host);
+        let production =
+            |host: &HostId| open.is_some_and(|workspace| workspace.touches_production(host));
         let tabs = layout.closed_tabs(&production);
         let mut released = Vec::new();
         let together = self.at_once.remove(&window).filter(|_| open.is_some());
@@ -779,17 +779,7 @@ impl Windows {
     /// to the group, in the pane's order, and returns them (nothing
     /// changes if there are none).
     pub fn join_pane(&mut self, window: WindowId, pane: PaneId) -> Result<Vec<TabId>, LayoutError> {
-        let layout = self.existing(window)?;
-        let joining: Vec<TabId> = layout
-            .pane(pane)
-            .ok_or(LayoutError::NoSuchPane(pane))?
-            .tabs
-            .iter()
-            .copied()
-            .filter(|&tab| {
-                !layout.is_view(tab) && !self.in_group(window, tab) && !self.is_solo(window, tab)
-            })
-            .collect();
+        let joining = self.joinable(window, pane)?;
         if !joining.is_empty() {
             self.group
                 .members
@@ -830,8 +820,19 @@ impl Windows {
         confirmed: bool,
         safety: impl Fn(SessionId) -> PasteSafety,
     ) -> Result<Vec<TabId>, LayoutError> {
+        let joining = self.joinable(window, pane)?;
+        if !confirmed {
+            self.refuse_unconfirmed(window, &joining, &safety)?;
+        }
+        self.join_pane(window, pane)
+    }
+
+    /// The session tabs of `window`'s `pane` that a join of the pane adds to
+    /// the group: those not in it yet, without the ones that never join it
+    /// (a local shell).
+    fn joinable(&self, window: WindowId, pane: PaneId) -> Result<Vec<TabId>, LayoutError> {
         let layout = self.existing(window)?;
-        let joining: Vec<TabId> = layout
+        Ok(layout
             .pane(pane)
             .ok_or(LayoutError::NoSuchPane(pane))?
             .tabs
@@ -840,11 +841,7 @@ impl Windows {
             .filter(|&tab| {
                 !layout.is_view(tab) && !self.in_group(window, tab) && !self.is_solo(window, tab)
             })
-            .collect();
-        if !confirmed {
-            self.refuse_unconfirmed(window, &joining, &safety)?;
-        }
-        self.join_pane(window, pane)
+            .collect())
     }
 
     /// Refuses a join of `tabs` that was not confirmed if one of them needs

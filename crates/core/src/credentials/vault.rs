@@ -93,6 +93,8 @@ use super::{
     key, CredentialProfile, CredentialStore, MemoryStore, OneChange, ProfileAuth, ProfileSummary,
     ScopedProfile, ScopedSecret, SecretValue, StoreContents, StoreError,
 };
+use crate::data_folders::rename_patiently;
+use crate::logging::hex;
 use crate::policy::Forbidden;
 
 /// The vault's file name in the data folder.
@@ -432,7 +434,7 @@ impl Sealed {
             hash.update(b"/");
             hash.update(part.as_bytes());
         }
-        hex(&hash.finalize())
+        hex(hash.finalize())
     }
 }
 
@@ -1348,8 +1350,8 @@ impl Vault {
         let check = seal(&check_nonce, b"", b"/check")?;
         let nonce = XNonce::generate();
         let ciphertext = seal(&nonce, &plain, b"/body")?;
-        sealed.check = hex(&[&check_nonce[..], &check].concat());
-        sealed.nonce = hex(&nonce);
+        sealed.check = hex([&check_nonce[..], &check].concat());
+        sealed.nonce = hex(nonce);
         sealed.body = hex(&ciphertext);
         sealed.checksum = sealed.digest();
         let file = serde_json::to_vec_pretty(&sealed)
@@ -1858,7 +1860,7 @@ pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()>
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        rename_over(&temporary, path)?;
+        rename_patiently(&temporary, path, HELD_BY_ANOTHER)?;
         sync_folder(path);
         Ok(())
     })();
@@ -1871,34 +1873,7 @@ pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()>
 /// How long a rename over the vault waits for a program that holds the
 /// file without letting it be replaced (Windows: an antivirus scanner
 /// looking at it) before the write fails.
-#[cfg(windows)]
 const HELD_BY_ANOTHER: Duration = Duration::from_secs(3);
-
-/// Renames `from` over `to`. On Windows a rename over a file another
-/// program holds open without sharing its deletion is refused (access
-/// denied, or a sharing violation) for as long as it holds it: tried again
-/// until it lets go, for [`HELD_BY_ANOTHER`].
-fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        let until = std::time::Instant::now() + HELD_BY_ANOTHER;
-        loop {
-            match fs::rename(from, to) {
-                Err(error)
-                    if (error.kind() == std::io::ErrorKind::PermissionDenied
-                        || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
-                        && std::time::Instant::now() < until =>
-                {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                other => return other,
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    fs::rename(from, to)
-}
 
 /// Flushes the rename of `path` to the disk where the system needs it
 /// asked for (Linux: the folder's entry), so that a power cut after a write
@@ -1949,10 +1924,6 @@ fn remove_leftovers(path: &Path) {
             let _ = fs::remove_file(entry.path());
         }
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {

@@ -16,6 +16,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -1376,31 +1377,39 @@ fn read_proxy_login(document: &Mapping) -> Result<Option<String>, String> {
     Ok(name)
 }
 
-pub(super) fn read_port(document: &Mapping) -> Result<Option<u16>, String> {
-    let error = || format!("`{PORT}` must be a number from 1 to 65535");
-    match document.get(PORT).map(plain) {
+/// The whole number of `key`, in `range`; anything else there is `error`.
+fn read_number(
+    document: &Mapping,
+    key: &str,
+    range: RangeInclusive<u32>,
+    error: impl Fn() -> String,
+) -> Result<Option<u32>, String> {
+    match document.get(key).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => number
             .as_u64()
-            .and_then(|port| u16::try_from(port).ok())
-            .filter(|port| *port != 0)
+            .and_then(|number| u32::try_from(number).ok())
+            .filter(|number| range.contains(number))
             .map(Some)
             .ok_or_else(error),
         Some(_) => Err(error()),
     }
 }
 
+pub(super) fn read_port(document: &Mapping) -> Result<Option<u16>, String> {
+    let port = read_number(document, PORT, 1..=u32::from(u16::MAX), || {
+        format!("`{PORT}` must be a number from 1 to 65535")
+    })?;
+    Ok(port.map(|port| port as u16))
+}
+
 fn read_connect_timeout(document: &Mapping) -> Result<Option<u32>, String> {
-    let error = || connect_timeout_error(&format!("`{CONNECT_TIMEOUT}`"));
-    match document.get(CONNECT_TIMEOUT).map(plain) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_u64()
-            .filter(|seconds| (1..=u64::from(MAX_CONNECT_TIMEOUT_SECONDS)).contains(seconds))
-            .map(|seconds| Some(seconds as u32))
-            .ok_or_else(error),
-        Some(_) => Err(error()),
-    }
+    read_number(
+        document,
+        CONNECT_TIMEOUT,
+        1..=MAX_CONNECT_TIMEOUT_SECONDS,
+        || connect_timeout_error(&format!("`{CONNECT_TIMEOUT}`")),
+    )
 }
 
 fn connect_timeout_error(what: &str) -> String {
@@ -1436,16 +1445,9 @@ fn keepalive_max_error(what: &str) -> String {
 }
 
 fn read_keepalive_max(document: &Mapping) -> Result<Option<u32>, String> {
-    let error = || keepalive_max_error(&format!("`{KEEPALIVE_MAX}`"));
-    match document.get(KEEPALIVE_MAX).map(plain) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_u64()
-            .filter(|count| (1..=u64::from(MAX_KEEPALIVE_MAX)).contains(count))
-            .map(|count| Some(count as u32))
-            .ok_or_else(error),
-        Some(_) => Err(error()),
-    }
+    read_number(document, KEEPALIVE_MAX, 1..=MAX_KEEPALIVE_MAX, || {
+        keepalive_max_error(&format!("`{KEEPALIVE_MAX}`"))
+    })
 }
 
 fn typed_text_error(what: &str, most: usize) -> String {
@@ -1464,16 +1466,9 @@ fn read_typed_text(document: &Mapping, key: &str, most: usize) -> Result<Option<
 }
 
 fn read_keep(document: &Mapping, key: &str, max: u32, unit: &str) -> Result<Option<u32>, String> {
-    let error = || keep_error(&format!("`{key}`"), max, unit);
-    match document.get(key).map(plain) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_u64()
-            .filter(|count| *count <= u64::from(max))
-            .map(|count| Some(count as u32))
-            .ok_or_else(error),
-        Some(_) => Err(error()),
-    }
+    read_number(document, key, 0..=max, || {
+        keep_error(&format!("`{key}`"), max, unit)
+    })
 }
 
 fn log_max_size_error(what: &str) -> String {
@@ -1481,16 +1476,9 @@ fn log_max_size_error(what: &str) -> String {
 }
 
 fn read_log_max_size(document: &Mapping) -> Result<Option<u32>, String> {
-    let error = || log_max_size_error(&format!("`{LOG_MAX_SIZE}`"));
-    match document.get(LOG_MAX_SIZE).map(plain) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_u64()
-            .filter(|mib| *mib <= u64::from(MAX_LOG_MAX_SIZE_MIB))
-            .map(|mib| Some(mib as u32))
-            .ok_or_else(error),
-        Some(_) => Err(error()),
-    }
+    read_number(document, LOG_MAX_SIZE, 0..=MAX_LOG_MAX_SIZE_MIB, || {
+        log_max_size_error(&format!("`{LOG_MAX_SIZE}`"))
+    })
 }
 
 fn keep_error(what: &str, max: u32, unit: &str) -> String {
@@ -1498,16 +1486,12 @@ fn keep_error(what: &str, max: u32, unit: &str) -> String {
 }
 
 fn read_paste_line_delay(document: &Mapping) -> Result<Option<u32>, String> {
-    let error = || paste_line_delay_error(&format!("`{PASTE_LINE_DELAY}`"));
-    match document.get(PASTE_LINE_DELAY).map(plain) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_u64()
-            .filter(|ms| *ms <= u64::from(MAX_PASTE_LINE_DELAY_MS))
-            .map(|ms| Some(ms as u32))
-            .ok_or_else(error),
-        Some(_) => Err(error()),
-    }
+    read_number(
+        document,
+        PASTE_LINE_DELAY,
+        0..=MAX_PASTE_LINE_DELAY_MS,
+        || paste_line_delay_error(&format!("`{PASTE_LINE_DELAY}`")),
+    )
 }
 
 fn paste_line_delay_error(what: &str) -> String {
@@ -1515,16 +1499,12 @@ fn paste_line_delay_error(what: &str) -> String {
 }
 
 fn read_paste_wait_prompt(document: &Mapping) -> Result<Option<u32>, String> {
-    let error = || paste_wait_prompt_error(&format!("`{PASTE_WAIT_PROMPT}`"));
-    match document.get(PASTE_WAIT_PROMPT).map(plain) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_u64()
-            .filter(|secs| *secs <= u64::from(MAX_PASTE_WAIT_PROMPT_SECS))
-            .map(|secs| Some(secs as u32))
-            .ok_or_else(error),
-        Some(_) => Err(error()),
-    }
+    read_number(
+        document,
+        PASTE_WAIT_PROMPT,
+        0..=MAX_PASTE_WAIT_PROMPT_SECS,
+        || paste_wait_prompt_error(&format!("`{PASTE_WAIT_PROMPT}`")),
+    )
 }
 
 fn paste_wait_prompt_error(what: &str) -> String {
@@ -1537,18 +1517,9 @@ fn paste_wait_prompt_error(what: &str) -> String {
 /// be used is added to `unusable`.
 fn serial_from_mapping(serial: &Mapping, unusable: &mut Vec<String>) -> SerialSettings {
     let key = |name: &str| format!("{SERIAL}.{name}");
-    let number = |name: &str, low: u64, high: u64| -> Result<Option<u64>, String> {
-        match serial.get(name).map(plain) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::Number(number)) => number
-                .as_u64()
-                .filter(|n| (low..=high).contains(n))
-                .map(Some)
-                .ok_or(()),
-            Some(_) => Err(()),
-        }
-        .map_err(|()| {
-            if high == u64::from(u32::MAX) {
+    let number = |name: &str, low: u32, high: u32| {
+        read_number(serial, name, low..=high, || {
+            if high == u32::MAX {
                 format!("`{}` must be a positive whole number", key(name))
             } else if high - low == 1 {
                 format!("`{}` must be {low} or {high}", key(name))
@@ -1566,7 +1537,7 @@ fn serial_from_mapping(serial: &Mapping, unusable: &mut Vec<String>) -> SerialSe
     };
     SerialSettings {
         port: usable(port, unusable),
-        baud_rate: usable(number(BAUD_RATE, 1, u64::from(u32::MAX)), unusable).map(|n| n as u32),
+        baud_rate: usable(number(BAUD_RATE, 1, u32::MAX), unusable),
         data_bits: usable(number(DATA_BITS, 5, 8), unusable).map(|n| n as u8),
         parity: usable(
             read_choice(serial, PARITY, Parity::parse, Parity::expected)

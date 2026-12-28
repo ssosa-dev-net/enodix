@@ -8,7 +8,7 @@ import NeighboursView from "./NeighboursView.svelte";
 import { inventory } from "./inventory.svelte";
 import { liveJobs } from "./jobs.svelte";
 import type { Device, NeighbourList, NewHost } from "./neighbours";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 import { workspaceView } from "../test/workspace";
 
 let shell: FakeShell;
@@ -246,5 +246,23 @@ test("the list is forgotten only after a yes", async () => {
   list = { hosts: [], links: [], devices: [] };
   await click("[data-neighbours=clear-yes]");
   expect(shell.called("neighbours_clear")).toHaveLength(1);
+  expect(one("[data-neighbours-empty]")).not.toBeNull();
+});
+
+test("a list asked for before the clearing does not come back", async () => {
+  await show();
+  const late = pending<NeighbourList>();
+  shell.answer("neighbours_list", () => late.promise);
+  liveJobs.neighbours += 1;
+  await settle();
+  shell.answer("neighbours_list", () => ({
+    hosts: [],
+    links: [],
+    devices: [],
+  }));
+  await click("[data-neighbours=clear]");
+  await click("[data-neighbours=clear-yes]");
+  late.resolve(found());
+  await shown();
   expect(one("[data-neighbours-empty]")).not.toBeNull();
 });

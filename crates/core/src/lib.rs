@@ -49,6 +49,7 @@ pub mod script_sessions;
 pub mod scrollback;
 pub mod serve;
 pub mod session;
+mod settings_file;
 pub mod steps;
 pub mod tables;
 pub mod template;

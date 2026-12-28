@@ -18,8 +18,8 @@ use serde::Serialize;
 use super::csv::HostField;
 use super::{
     cap_reason, existing_hosts, profiles_to_set_up, settle_entries, write_planned, ExistingProfile,
-    FieldValue, ImportReport, ImportedHost, JumpEntry, Planned, PreviewOutcome, ProfileChoice,
-    ProposedProfile, ReportEntry, SettleEntry,
+    FieldValue, ImportReport, ImportedHost, Planned, PreviewEntry, PreviewOutcome, ProfileChoice,
+    ProposedProfile, ReportEntry,
 };
 use crate::names;
 use crate::workspace::import::check_import_name;
@@ -137,48 +137,29 @@ pub struct SessionPreviewHost {
     pub username: Option<String>,
 }
 
-impl JumpEntry for SessionPreviewHost {
+impl PreviewEntry for SessionPreviewHost {
+    fn line(&self) -> Option<usize> {
+        Some(self.line)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
 
-    fn id(&self) -> Option<HostId> {
-        match (&self.outcome, &self.host) {
-            (PreviewOutcome::Create { id } | PreviewOutcome::Exists { id }, Some(_)) => {
-                Some(id.clone())
-            }
-            _ => None,
-        }
+    fn outcome(&self) -> &PreviewOutcome {
+        &self.outcome
     }
 
-    fn jump_host(&mut self) -> Option<&mut Option<String>> {
-        self.host.as_mut().map(|host| &mut host.settings.jump_host)
+    fn host(&self) -> Option<&ImportedHost> {
+        self.host.as_ref()
     }
 
-    fn fail(&mut self, reason: String) {
-        self.outcome = PreviewOutcome::Fail { reason };
-        self.host = None;
+    fn result_mut(&mut self) -> (&mut PreviewOutcome, &mut Option<ImportedHost>) {
+        (&mut self.outcome, &mut self.host)
     }
-}
 
-impl SettleEntry for SessionPreviewHost {
     fn username(&self) -> Option<&str> {
         self.username.as_deref()
-    }
-
-    fn imported(&self) -> bool {
-        self.host.is_some()
-    }
-
-    fn set_profile(&mut self, name: &str) {
-        if let Some(host) = &mut self.host {
-            host.settings.credential_profile = Some(name.to_string());
-        }
-    }
-
-    fn fail_profile(&mut self, reason: String) {
-        self.outcome = PreviewOutcome::Fail { reason };
-        self.host = None;
     }
 }
 
@@ -255,22 +236,7 @@ impl SessionImport {
             &self.existing_profiles,
         );
 
-        // Only the folders the hosts that will be written need.
-        let mut needed: HashSet<String> = HashSet::new();
-        for host in &hosts {
-            if let (PreviewOutcome::Create { .. }, Some(imported)) = (&host.outcome, &host.host) {
-                let mut path = String::new();
-                for name in imported.folder.split('/').filter(|name| !name.is_empty()) {
-                    path = join(&path, name);
-                    needed.insert(names::folded(&path));
-                }
-            }
-        }
-        let new_folders = folders
-            .order
-            .into_iter()
-            .filter(|folder| needed.contains(&names::folded(folder)))
-            .collect();
+        let new_folders = folders.needed(&hosts);
 
         // What was left out of each session that is imported.
         let mut skipped = Vec::new();
@@ -308,30 +274,9 @@ impl SessionImport {
             skipped: preview.skipped.clone(),
             ..ImportReport::default()
         };
-        let planned: Vec<Planned<'_>> = preview
-            .hosts
-            .iter()
-            .map(|host| Planned {
-                line: Some(host.line),
-                name: &host.name,
-                outcome: &host.outcome,
-                host: host.host.as_ref(),
-            })
-            .collect();
+        let planned: Vec<Planned<'_>> = preview.hosts.iter().map(PreviewEntry::planned).collect();
         write_planned(workspace, &planned, replace, &mut report);
-        report.profiles = profiles_to_set_up(
-            preview.hosts.iter().map(|host| {
-                (
-                    Some(host.line),
-                    host.username.as_deref(),
-                    host.host
-                        .as_ref()
-                        .and_then(|host| host.settings.credential_profile.as_deref()),
-                )
-            }),
-            &preview.proposed_profiles,
-            &report,
-        );
+        report.profiles = profiles_to_set_up(&preview.hosts, &preview.proposed_profiles, &report);
         Ok(report)
     }
 
@@ -414,10 +359,7 @@ impl SessionImport {
             if let Some(claim) = claimed.get(id).filter(|claim| claim.index != index) {
                 return fail(format!("the host {id} belongs to {}", claim.owner));
             }
-            let folder = id
-                .as_str()
-                .rsplit_once('/')
-                .map_or("", |(folder, _)| folder);
+            let folder = id.folder();
             imported.folder = folder.to_string();
             imported.rename = session.rename;
             let key = format!("{}/{}", names::folded(folder), names::folded(&name));
@@ -433,7 +375,8 @@ impl SessionImport {
                 session.username.clone(),
             );
         }
-        let folder = match folders.resolve(workspace, &self.target, &session.folders) {
+        let path = session.folders.iter().map(String::as_str);
+        let folder = match folders.resolve(workspace, &self.target, path) {
             Ok(folder) => folder,
             Err(reason) => return fail(format!("folder {}: {reason}", session.folders.join("/"))),
         };
@@ -483,7 +426,7 @@ struct Claim {
 /// The folders of an import: matched to existing ones ignoring case, new
 /// ones kept in the spelling first met.
 #[derive(Default)]
-struct Folders {
+pub(crate) struct Folders {
     /// New folders by lower-case path, as first written.
     new: HashMap<String, String>,
     /// The new folders, parents first.
@@ -491,20 +434,19 @@ struct Folders {
 }
 
 impl Folders {
-    /// The workspace path of the folder `path` names below `target`.
-    fn resolve(
+    /// The workspace path of the folder the names of `path` lead to below
+    /// `target`: each matched to an existing folder ignoring case, or to a
+    /// new folder of the import.
+    pub(crate) fn resolve<'a>(
         &self,
         workspace: &Workspace,
         target: &str,
-        path: &[String],
+        path: impl IntoIterator<Item = &'a str>,
     ) -> Result<String, String> {
         let mut current = target.to_string();
         let mut existing = workspace.folder(&current);
-        for name in path
-            .iter()
-            .map(|name| name.trim())
-            .filter(|n| !n.is_empty())
-        {
+        let names = path.into_iter().map(str::trim);
+        for name in names.filter(|name| !name.is_empty()) {
             let name = check_import_name(name)?;
             let child = existing.and_then(|folder| {
                 folder
@@ -525,7 +467,7 @@ impl Folders {
     }
 
     /// Records the folders of `folder` that do not exist yet.
-    fn note_new(&mut self, workspace: &Workspace, folder: &str) {
+    pub(crate) fn note_new(&mut self, workspace: &Workspace, folder: &str) {
         let mut current = String::new();
         for name in folder.split('/').filter(|name| !name.is_empty()) {
             current = join(&current, name);
@@ -537,6 +479,25 @@ impl Folders {
             }
         }
     }
+
+    /// The new folders the hosts that will be written need, parents first
+    /// (one that failed to find its jump host needs none).
+    pub(crate) fn needed<E: PreviewEntry>(self, entries: &[E]) -> Vec<String> {
+        let mut needed: HashSet<String> = HashSet::new();
+        for entry in entries {
+            if let (PreviewOutcome::Create { .. }, Some(host)) = (entry.outcome(), entry.host()) {
+                // The folder and every folder above it.
+                let mut path = String::new();
+                for name in host.folder.split('/').filter(|name| !name.is_empty()) {
+                    path = join(&path, name);
+                    needed.insert(names::folded(&path));
+                }
+            }
+        }
+        let mut folders = self.order;
+        folders.retain(|folder| needed.contains(&names::folded(folder)));
+        folders
+    }
 }
 
 /// A description field for a session.
@@ -546,6 +507,35 @@ pub(crate) fn description(text: &str) -> Option<FieldValue> {
         field: HostField::Description,
         value: text,
     })
+}
+
+/// Where a session is in the other tool: its folders and its name.
+pub(crate) fn source_of(folders: &[String], name: &str) -> String {
+    folders
+        .iter()
+        .map(String::as_str)
+        .chain([name])
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The session of a file that could not be read, with why.
+pub(crate) fn unreadable(folders: &[String], name: &str, reason: String) -> Session {
+    let source = source_of(folders, name);
+    Session {
+        key: names::folded(&source),
+        source,
+        folders: folders.to_vec(),
+        name: name.to_string(),
+        unsupported: Some(format!("cannot read the file: {reason}")),
+        ..Session::default()
+    }
+}
+
+/// The notes of what a session leaves out, each cut to the length of a
+/// reason.
+pub(crate) fn capped(left_out: Vec<String>) -> Vec<String> {
+    left_out.iter().map(|note| cap_reason(note)).collect()
 }
 
 /// The text of a file of another tool: UTF-16 or UTF-8 by its byte order mark

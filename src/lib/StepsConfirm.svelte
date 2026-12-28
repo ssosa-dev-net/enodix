@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { onEscape } from "./keys";
   import GuardedLines from "./GuardedLines.svelte";
   import { focusUncovered } from "./overWindow";
   import { ENVIRONMENT_NAMES, type GuardedLine } from "./paste";
@@ -44,13 +45,7 @@
     ),
   );
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
+  const onkeydown = onEscape(() => oncancel());
 </script>
 
 <div
@@ -61,7 +56,7 @@
   {onkeydown}
 >
   <form
-    class="card"
+    class="question-card"
     class:production={environment === "production"}
     data-steps-confirm={environment ?? "none"}
     data-steps-count={count}
@@ -106,42 +101,19 @@
 
 <style>
   .overlay {
-    position: absolute;
-    inset: 0;
     z-index: 3;
-    display: grid;
-    place-items: center;
     padding: var(--space-4);
-    background: var(--backdrop);
-    overflow: auto;
   }
 
-  .card {
+  .question-card {
     width: min(36rem, 100%);
     max-height: 100%;
-    display: grid;
     grid-template-rows: auto auto minmax(0, 1fr) auto auto;
     gap: var(--space-2-5);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
   }
 
-  .card.production {
+  .question-card.production {
     border: 2px solid var(--env-production);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    overflow-wrap: anywhere;
-  }
-
-  p {
-    margin: 0;
-    font-size: var(--text-sm);
   }
 
   .warning {
@@ -166,11 +138,5 @@
     font-family: var(--font-mono);
     font-size: var(--text-xs);
     overflow-wrap: anywhere;
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 </style>

@@ -339,8 +339,8 @@ impl Layout {
             if let SavedTab::Host { host, name, .. } = saved {
                 if let Some(moved) = moves.iter().find(|moved| moved.from == *host) {
                     // One without a name of its own goes by its file's.
-                    if name == file_stem(&moved.from) {
-                        *name = file_stem(&moved.to).to_owned();
+                    if name == moved.from.stem() {
+                        *name = moved.to.stem().to_owned();
                     }
                     *host = moved.to.clone();
                 }
@@ -561,12 +561,6 @@ impl Layout {
             }
         }
     }
-}
-
-/// The file name of `host` without its extension.
-fn file_stem(host: &HostId) -> &str {
-    let file = host.as_str().rsplit('/').next().unwrap_or_default();
-    file.rsplit_once('.').map_or(file, |(stem, _)| stem)
 }
 
 /// `shares` if they fit `count` children (each above zero), else equal

@@ -30,8 +30,8 @@ use serde_norway::{Mapping, Value};
 
 use super::csv::HostField;
 use super::{
-    existing_hosts, is_secret_name, write_planned_in, FieldValue, ImportReport, ImportedHost,
-    Planned, PreviewOutcome, ReportEntry, PASSWORDS_SKIPPED,
+    existing_hosts, is_secret_name, repeated_host, write_planned_in, FieldValue, ImportReport,
+    ImportedHost, Planned, PreviewOutcome, ReportEntry, PASSWORDS_SKIPPED,
 };
 use crate::names;
 use crate::workspace::depth::nested_deeper_than;
@@ -449,6 +449,8 @@ impl<'a> Resolver<'a> {
         let mut existing_in: HashMap<String, HashMap<String, HostId>> = HashMap::new();
         // Hosts planned by folder and lower-case name → their name and line.
         let mut planned: HashMap<(String, String), (&str, Option<usize>)> = HashMap::new();
+        // The hosts of the workspace that are planned → the first's name.
+        let mut taken: HashMap<HostId, &str> = HashMap::new();
         let mut hosts = Vec::new();
         for entry in &self.inventory.hosts {
             let result = self.host(entry, target);
@@ -480,7 +482,15 @@ impl<'a> Resolver<'a> {
                 .entry(host.folder.clone())
                 .or_insert_with(|| existing_hosts(workspace, &host.folder));
             let outcome = match existing.get(&key.1) {
-                Some(id) => PreviewOutcome::Exists { id: id.clone() },
+                Some(id) => match taken.get(id) {
+                    Some(first) => PreviewOutcome::Fail {
+                        reason: repeated_host(first, id),
+                    },
+                    None => {
+                        taken.insert(id.clone(), &entry.name);
+                        PreviewOutcome::Exists { id: id.clone() }
+                    }
+                },
                 None => PreviewOutcome::Create {
                     id: HostId::new(join(
                         &host.folder,
@@ -488,7 +498,8 @@ impl<'a> Resolver<'a> {
                     )),
                 },
             };
-            hosts.push(preview(outcome, Some(host)));
+            let host = (!matches!(outcome, PreviewOutcome::Fail { .. })).then_some(host);
+            hosts.push(preview(outcome, host));
         }
         NornirPreview {
             hosts,

@@ -53,7 +53,7 @@
 </script>
 
 {#if shown > 0}
-  <aside class="notice" aria-live="polite" data-agent-notice={shown}>
+  <aside class="corner-notice" aria-live="polite" data-agent-notice={shown}>
     <p class="title">A program asked the app for access</p>
     {#each stolen.slice(-SHOWN) as request, index (index)}
       <p class="detail stolen" data-agent-notice-item="stolen">
@@ -102,39 +102,11 @@
 {/if}
 
 <style>
-  .notice {
-    /* In the bottom notices (BottomNotices.svelte), which place it. */
-    display: grid;
-    gap: var(--space-1-5);
-    padding: var(--space-3) var(--space-3);
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--warning);
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow);
-    font-size: var(--text-sm);
-  }
-
-  p {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .title {
-    font-weight: var(--weight-semibold);
-  }
-
   .stolen {
     color: var(--danger);
   }
 
   .hint {
     color: var(--muted);
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-1-5);
   }
 </style>

@@ -999,6 +999,76 @@ fn a_secret_that_reads_like_a_describing_word_is_masked() {
     }
 }
 
+/// Secrets that stand after a word no rule knew.
+#[test]
+fn secrets_of_mail_servers_containers_and_the_like_are_masked() {
+    for (line, expected) in [
+        (
+            "mail-server bob:Pr0be@Mail@smtp.example.com priority 1",
+            "mail-server bob:<masked>@smtp.example.com priority 1",
+        ),
+        (
+            "action 1.0 mail server \"bob@example.com:Pr0be@10.0.0.9\" to \"$_email_to\" from \"r1@example.com\"",
+            "action 1.0 mail server \"bob@example.com:<masked>@10.0.0.9\" to \"$_email_to\" from \"r1@example.com\"",
+        ),
+        (
+            "event manager environment _email_server bob@example.com:Pr0be@smtp.example.com",
+            "event manager environment _email_server bob@example.com:<masked>@smtp.example.com",
+        ),
+        (
+            "event manager environment _url https://bob:Pr0be@192.0.2.9/x",
+            "event manager environment _url https://bob:<masked>@192.0.2.9/x",
+        ),
+        (
+            "event manager environment _email_password Pr0be Two",
+            "event manager environment _email_password <masked>",
+        ),
+        (
+            "event manager environment _password Pr0be",
+            "event manager environment _password <masked>",
+        ),
+        (
+            "set snmp trap-group Pr0beComm version v2",
+            "set snmp trap-group <masked> version v2",
+        ),
+        (
+            "set snmp trap-group \"Pr0be Comm\" targets 10.0.0.1",
+            "set snmp trap-group <masked> targets 10.0.0.1",
+        ),
+        (
+            "/container envs add key=DB_PASSWORD name=db value=\"Pr0be Db\"",
+            "/container envs add key=DB_PASSWORD name=db value=<masked>",
+        ),
+        (
+            "/container/envs/add list=db key=DB_PASSWORD value=Pr0beDb",
+            "/container/envs/add list=db key=DB_PASSWORD value=<masked>",
+        ),
+        (
+            "mpls rsvp-te authentication plain Pr0beTe",
+            "mpls rsvp-te authentication plain <masked>",
+        ),
+    ] {
+        hides(line, expected, false);
+    }
+    for line in [
+        "mail-server smtp.example.com priority 1",
+        "mail-server 2001:db8::1 priority 2",
+        "action 1.0 mail server \"$_email_server\" to \"bob@example.com\" from \"r1@example.com\"",
+        "event manager environment _email_server smtp.example.com",
+        "event manager environment _email_to bob@example.com",
+        "event manager environment _bypass 1",
+        "event manager environment _password_age 90",
+        "mpls rsvp-te authentication keychain KC",
+        "mpls rsvp-te authentication lifetime 01:00:00",
+        "set container name db image 'postgres:16'",
+        "/container add interface=veth1 envlist=db root-dir=disk1/db",
+        "/ip firewall layer7-protocol add name=x value=y",
+        "parameter-map type inspect global\n token bucket",
+    ] {
+        hides(line, line, false);
+    }
+}
+
 #[test]
 fn how_a_protocol_authenticates_is_no_secret() {
     for line in [

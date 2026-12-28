@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { onEscape } from "./keys";
   import GuardedLines from "./GuardedLines.svelte";
   import {
     ENVIRONMENT_NAMES,
@@ -88,13 +89,7 @@
     ),
   );
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
+  const onkeydown = onEscape(() => oncancel());
 </script>
 
 <div
@@ -105,7 +100,7 @@
   {onkeydown}
 >
   <form
-    class="card"
+    class="question-card"
     class:production={environment === "production"}
     data-paste-confirm={environment ?? "none"}
     data-paste-members={members?.length}
@@ -201,54 +196,37 @@
 
 <style>
   .overlay {
-    position: absolute;
-    inset: 0;
     z-index: 3;
-    display: grid;
-    place-items: center;
     padding: var(--space-4);
-    background: var(--backdrop);
-    overflow: auto;
   }
 
   /* What made the paste ask (the line count, production, the control
      characters, the guarded lines) and the buttons always show: only the
      text, and the members' list, give way when the card is short (#255). */
-  .card {
+  .question-card {
     width: min(36rem, 100%);
     max-height: 100%;
     min-height: 0;
     display: flex;
     flex-direction: column;
     gap: var(--space-2-5);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
   }
 
-  .card.production {
+  .question-card.production {
     border: 2px solid var(--env-production);
   }
 
-  .card > :global(*) {
+  .question-card > :global(*) {
     flex: none;
   }
 
-  .card > pre[data-paste-text] {
+  .question-card > pre[data-paste-text] {
     flex: 0 1 auto;
   }
 
-  .card > .members {
+  .question-card > .members {
     flex: 0 1 auto;
     min-height: 2.5rem;
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    overflow-wrap: anywhere;
   }
 
   p {
@@ -312,11 +290,5 @@
     font-size: var(--text-xs);
     white-space: pre;
     tab-size: 8;
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 </style>

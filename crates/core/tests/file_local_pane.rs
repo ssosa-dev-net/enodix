@@ -320,3 +320,15 @@ fn a_folder_beyond_the_cap_lists_the_first_entries_and_counts_the_rest() {
     assert_eq!(listing.cut, extra);
     assert_eq!(listing.entries[0].name, "f000000.txt");
 }
+
+/// `C:` alone is the drive's root, not the folder this program was in there.
+#[cfg(windows)]
+#[test]
+fn a_drive_typed_without_a_backslash_is_its_root() {
+    let local = TempDir::new().unwrap();
+    assert_eq!(list_local(local.path(), "C:").unwrap().folder, "C:\\");
+    assert_eq!(
+        list_local(local.path(), "C:Windows").unwrap().folder,
+        "C:\\Windows"
+    );
+}

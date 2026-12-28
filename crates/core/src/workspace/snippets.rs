@@ -47,7 +47,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
-use super::{plain, scalar_text};
+use super::{entries, plain, scalar_text};
 use crate::steps::{Answer, Capture, Condition, Step, Steps, Wait, DEFAULT_WAIT_TIMEOUT_SECS};
 use crate::template::{MissingVariables, Template, Variables};
 
@@ -440,33 +440,8 @@ pub(super) fn write(
             definition.insert(TEXT.into(), snippet.text.as_str().into());
         }
     }
-    // An entry of that name that is not the one replaced (one defined badly,
-    // so not loaded) is never written over.
-    let taken = document.keys().any(|key| {
-        same_key(key, &snippet.name) && previous.is_none_or(|previous| !same_key(key, previous))
-    });
-    if taken {
-        return Err(snippet.name.clone());
-    }
-    let name = Value::from(snippet.name.as_str());
     let definition = Value::Mapping(definition);
-    let Some(previous) =
-        previous.filter(|previous| document.keys().any(|key| same_key(key, previous)))
-    else {
-        document.insert(name, definition);
-        return Ok(());
-    };
-    *document = std::mem::take(document)
-        .into_iter()
-        .map(|(key, value)| {
-            if same_key(&key, previous) {
-                (name.clone(), definition.clone())
-            } else {
-                (key, value)
-            }
-        })
-        .collect();
-    Ok(())
+    entries::write(document, previous, &snippet.name, definition)
 }
 
 /// Writes `steps` into a snippet's `definition`, as [`parse`] reads them:
@@ -557,20 +532,7 @@ pub(super) fn find(document: &Mapping, name: &str) -> Result<Option<Snippet>, ()
         .0
         .into_iter()
         .find(|snippet| same(&snippet.name, name));
-    match snippet {
-        None if document.keys().any(|key| same_key(key, name)) => Err(()),
-        found => Ok(found),
-    }
-}
-
-/// Removes the entry called `name` (ignoring case); false if there is none.
-pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
-    let key = document.keys().find(|key| same_key(key, name)).cloned();
-    key.is_some_and(|key| document.shift_remove(&key).is_some())
-}
-
-fn same_key(key: &Value, name: &str) -> bool {
-    scalar_text(key).is_some_and(|key| same(&key, name))
+    entries::find(document, name, snippet)
 }
 
 /// Snippet names are the same ignoring case and surrounding blanks.

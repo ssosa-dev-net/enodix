@@ -501,6 +501,32 @@ fn across_drives_the_data_is_copied_and_the_environment_set_up_again() {
     assert!(!folders.settings.join(PYTHON).exists());
 }
 
+/// The old environment is a link (kept on another drive, say): the link
+/// goes, and what it points to stays.
+#[test]
+fn an_old_environment_that_is_a_link_goes_and_its_folder_stays() {
+    let folders = Folders::new();
+    let elsewhere = folders.local.parent().unwrap().join("D-drive");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("pyvenv.cfg"), "home = C:\\Python\n").unwrap();
+    link_folder(&folders.settings.join(PYTHON), &elsewhere);
+    let interpreter = environment_interpreter(&folders.local.join(PYTHON));
+    fs::create_dir_all(interpreter.parent().unwrap()).unwrap();
+    fs::write(&interpreter, "interpreter").unwrap();
+    PythonChoice {
+        interpreter,
+        setup: Setup::Managed,
+    }
+    .save(&folders.settings)
+    .unwrap();
+
+    let settled = folders.settle(false);
+
+    assert!(settled.notices.is_empty(), "{:?}", settled.notices);
+    assert!(fs::symlink_metadata(folders.settings.join(PYTHON)).is_err());
+    assert!(elsewhere.join("pyvenv.cfg").exists());
+}
+
 /// Reads the helper's lines until one starts with `prefix` (`None` if it
 /// ends first or `within` passes).
 fn line_from(child: &mut Child, prefix: &str, within: Duration) -> Option<String> {

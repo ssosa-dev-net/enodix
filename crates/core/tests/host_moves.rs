@@ -972,3 +972,36 @@ async fn a_first_log_goes_where_the_renamed_hosts_next_ones_go() {
     assert_eq!(text("r1.log"), "an earlier host's\n");
     assert!(text("r1_2.log").contains("line 1"));
 }
+
+/// Every file of a large folder is looked at once, not once for each host
+/// that moved.
+#[test]
+fn renaming_a_large_folder_whose_hosts_go_through_each_other_is_quick() {
+    let count = 4000;
+    let files: Vec<(String, String)> = (0..count)
+        .map(|n| {
+            let text = match n {
+                0 => "address: 10.0.0.1\n".to_string(),
+                _ => format!("address: 10.0.0.1\njump_host: Lab/h{:04}.yaml\n", n / 2),
+            };
+            (format!("Lab/h{n:04}.yaml"), text)
+        })
+        .collect();
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(file, text)| (file.as_str(), text.clone()))
+        .collect();
+    let (_temp, root, mut workspace) = workspace(&files);
+
+    let started = std::time::Instant::now();
+    let moved = workspace.rename_folder("Lab", "Hops").unwrap();
+    let took = started.elapsed();
+
+    assert_eq!(moved.hosts.len(), count);
+    assert_eq!(moved.rewritten.len(), count - 1);
+    assert_eq!(
+        read(&root, "Hops/h3999.yaml"),
+        "address: 10.0.0.1\njump_host: Hops/h1999.yaml\n"
+    );
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}

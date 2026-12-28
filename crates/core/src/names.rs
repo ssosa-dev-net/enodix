@@ -51,6 +51,16 @@ pub(crate) fn numbered(name: &str, copy: u32) -> String {
     }
 }
 
+/// Whether `name` is one plain file or folder name in the app's own
+/// stores: no separators, and no leading dot (so not `.` or `..`).
+pub(crate) fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+}
+
 /// Why a device's `name` cannot be one plain file name on every system,
 /// if it cannot (#351): the one rule for a name a device gives a file
 /// written here, whether by ZMODEM, the TFTP server (each part of its

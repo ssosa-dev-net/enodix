@@ -78,10 +78,7 @@ impl FileJobKey {
     /// What identifies it, for a yes to come back with.
     pub fn digest(&self) -> String {
         let text = serde_json::to_string(self).expect("a key serialises");
-        Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::logging::hex(Sha256::digest(text.as_bytes()))
     }
 }
 

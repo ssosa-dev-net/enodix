@@ -8,15 +8,16 @@ import HostEditor from "./HostEditor.svelte";
 import {
   edit,
   question as unsavedQuestion,
+  revert,
   revertAll,
   settleUnsaved,
   shown,
   unsaved,
 } from "./hostDrafts.svelte";
-import { inventory } from "./inventory.svelte";
+import { inventory, remove, renameTo } from "./inventory.svelte";
 import { lostComments } from "./lostComments.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
-import { workspaceView } from "../test/workspace";
+import { rootAt, workspaceView } from "../test/workspace";
 import { findHost, type Host, type Settings } from "./workspace";
 
 const ID = "r1.yaml";
@@ -233,4 +234,98 @@ test("a save that keeps the comments says once that nothing was saved", async ()
     "Nothing was saved: the change would remove a comment from r1.yaml.",
   );
   expect(unsaved(ID)).toBe(1);
+});
+
+/** Types into the form of a new field or link and presses Add. */
+async function add(name: string, value: string, of: "key" | "link-name") {
+  const field = document.querySelector<HTMLInputElement>(`[name=new-${of}]`)!;
+  field.value = name;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  const other = document.querySelector<HTMLInputElement>(
+    of === "key" ? "[name=new-value]" : "[name=new-link-url]",
+  )!;
+  other.value = value;
+  other.dispatchEvent(new Event("input", { bubbles: true }));
+  field.form!.requestSubmit();
+  await settle();
+}
+
+test("a custom field takes no name another one has", async () => {
+  await add("asn ", "1", "key");
+  expect(document.querySelector("[data-custom-taken]")?.textContent).toContain(
+    "There is a field named asn already.",
+  );
+  expect(unsaved(ID)).toBe(0);
+
+  const name = document.querySelector<HTMLInputElement>(
+    "[aria-label='Field name']",
+  )!;
+  name.value = "loopback";
+  name.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  expect(name.value).toBe("asn");
+  expect(unsaved(ID)).toBe(0);
+
+  await add("circuit ", "MAD-7", "key");
+  expect(document.querySelector("[data-custom-taken]")).toBeNull();
+  expect(customOf(shown(saved())).circuit).toBe("MAD-7");
+  expect(
+    document.querySelector<HTMLInputElement>("[name=new-key]")!.value,
+  ).toBe("");
+});
+
+test("a web link added twice is there once", async () => {
+  await add("NOC ", "https://a.example", "link-name");
+  await add("NOC ", "https://b.example", "link-name");
+  expect(shown(saved()).settings.web_links).toEqual([
+    { name: "NOC", url: "https://b.example" },
+  ]);
+});
+
+test("a new host of a renamed one's old id keeps its own edits", async () => {
+  const at = (name: string) =>
+    ({ ...R1, id: `${name}.yaml`, name }) as unknown as Host;
+  const two = () => {
+    const view = workspaceView("/ws", [at("r1"), at("r2")], ++revision);
+    view.tree.settings = {} as Settings;
+    return view;
+  };
+  await change(() => ({ site: "Madrid" }));
+  shell.answer("host_rename", () => {
+    const view = workspaceView("/ws", [at("r2")], ++revision);
+    view.tree.settings = {} as Settings;
+    return {
+      workspace: view,
+      result: "r2.yaml",
+      moved: [{ from: ID, to: "r2.yaml" }],
+      left: [],
+      notRewritten: [],
+    };
+  });
+  await renameTo(rootAt("/ws"), { kind: "host", id: ID }, "r2");
+  revert("r2.yaml");
+  inventory.workspace = two();
+  await settle();
+  await change(() => ({ site: "Paris" }));
+  shell.answer("host_save", () => ({ workspace: two(), result: null }));
+  const going = settleUnsaved([ID], "quitting");
+  unsavedQuestion.current!.answer("save");
+  await going;
+  expect(sent().map(({ id, site }) => ({ id, site }))).toEqual([
+    { id: ID, site: "Paris" },
+  ]);
+});
+
+test("the edits of a deleted host are not laid over a new one of its id", async () => {
+  await change(() => ({ site: "Madrid" }));
+  shell.answer("host_delete", () => ({
+    workspace: workspaceView("/ws", [], ++revision),
+    result: null,
+  }));
+  remove({ kind: "host", id: ID });
+  expect(await inventory.dialog!.onconfirm({})).toBeNull();
+  inventory.dialog = null;
+  await pull({});
+  expect(unsaved(ID)).toBe(0);
+  expect(shown(saved()).site).toBeNull();
 });

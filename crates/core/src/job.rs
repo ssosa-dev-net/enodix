@@ -94,7 +94,7 @@ mod settings;
 mod space;
 mod unattended;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -102,10 +102,12 @@ use serde::{Deserialize, Serialize};
 use crate::approvals::Approvals;
 use crate::configs::Retention;
 use crate::credentials::{HostLogin, ManagedSecret, ProfileError, Profiles, SecretFailure};
+use crate::enrich::NoDriver;
 use crate::files::{Algorithm, UploadCheck};
 
 use crate::guard::{CommandGuard, GuardHit};
 use crate::known_hosts::KnownHosts;
+use crate::logging::hex;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
 use crate::session::{
     login_needing_person, HostOrigin, HostWay, JumpHost, KeyNeeds, Passphrases, SerialTarget,
@@ -115,7 +117,7 @@ use crate::steps::StepsPlan;
 use crate::template::{Template, Variables};
 use crate::tunnel::Way;
 use crate::workspace::{
-    EffectiveSettings, Environment, ExpandError, Folder, HostId, Protocol, ResolvedHost, SavedJob,
+    EffectiveSettings, Environment, ExpandError, HostId, Protocol, ResolvedHost, SavedJob,
     ScriptError, Workspace,
 };
 
@@ -768,12 +770,7 @@ impl PlannedHost {
                 hash.update(text.as_bytes());
             }
         }
-        Some(
-            hash.finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        )
+        Some(hex(hash.finalize()))
     }
 
     /// What the run sends, in the order it sends it.
@@ -995,11 +992,7 @@ impl JobPlan {
             field(host.work.error_patterns.as_deref().unwrap_or("\0none"));
             field(host.work.pace.pager.as_deref().unwrap_or("\0none"));
         }
-        hash.finalize()
-            .into_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        hex(hash.finalize().into_bytes())
     }
 }
 
@@ -1450,6 +1443,35 @@ fn masking_of(work: &HostWork) -> crate::configs::MaskRules {
 }
 
 impl HostWork {
+    /// A host whose `keys` are checked, with nothing else planned yet.
+    fn new(keys: Vec<KeyPlace>) -> Self {
+        Self {
+            target: None,
+            profile: None,
+            enable_secret: None,
+            prompt: String::new(),
+            privilege_command: None,
+            privilege_prompt: None,
+            disable_paging: None,
+            lines: Vec::new(),
+            shown_lines: Vec::new(),
+            steps: None,
+            error_patterns: None,
+            pace: Pace::default(),
+            backup: None,
+            neighbours: None,
+            napalm_driver: None,
+            remote: None,
+            fetch: None,
+            definition: None,
+            upload_check: UploadCheck::Off,
+            listed: None,
+            keys,
+            platform: None,
+            console: None,
+        }
+    }
+
     /// The logins it holds dropped, wiped: see [`JobPlan::forget_logins`].
     fn forget_logins(&mut self) {
         use zeroize::Zeroize;
@@ -1631,6 +1653,10 @@ pub enum SkipReason {
     /// driver.
     #[error("its platform {platform} has no NAPALM driver, so its facts cannot be fetched")]
     NoNapalmDriver { platform: String },
+    /// Filling in from devices, and the NAPALM driver of its platform does
+    /// not check the device's host key.
+    #[error("NAPALM's {driver} driver for its platform {platform} does not check the device's host key, so filling in from devices gives it no login")]
+    UncheckedNapalmDriver { platform: String, driver: String },
     /// A script step (filling in from devices too), and it is reached
     /// through a jump host that has no usable profile, so the script's
     /// tunnel (see [`crate::tunnel`]) cannot log in to it.
@@ -2294,8 +2320,10 @@ fn covers(workspace: &Workspace, whole: &JobTarget, part: &JobTarget) -> bool {
     let JobTarget::Hosts { ids } = part else {
         return false;
     };
-    target_hosts(workspace, whole)
-        .is_ok_and(|hosts| !ids.is_empty() && ids.iter().all(|id| hosts.contains(id)))
+    target_hosts(workspace, whole).is_ok_and(|hosts| {
+        let hosts: HashSet<HostId> = hosts.into_iter().collect();
+        !ids.is_empty() && ids.iter().all(|id| hosts.contains(id))
+    })
 }
 
 /// The hosts `target` names, each once, in order.
@@ -2308,9 +2336,7 @@ pub(crate) fn target_hosts(
             let folder = workspace
                 .folder(path)
                 .ok_or_else(|| PlanError::NoSuchFolder(path.clone()))?;
-            let mut ids = Vec::new();
-            collect_hosts(folder, &mut ids);
-            Ok(ids)
+            Ok(folder.host_ids())
         }
         JobTarget::Filter { name } => {
             let filter = workspace
@@ -2322,8 +2348,7 @@ pub(crate) fn target_hosts(
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
-            let mut ids = Vec::new();
-            collect_hosts(workspace.tree(), &mut ids);
+            let mut ids = workspace.tree().host_ids();
             ids.retain(|id| shown.contains(id));
             Ok(ids)
         }
@@ -2335,14 +2360,6 @@ pub(crate) fn target_hosts(
                 .cloned()
                 .collect())
         }
-    }
-}
-
-/// The folder's hosts, then each subfolder's, in tree order.
-fn collect_hosts(folder: &Folder, ids: &mut Vec<HostId>) {
-    ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
-    for child in &folder.folders {
-        collect_hosts(child, ids);
     }
 }
 
@@ -2406,10 +2423,6 @@ fn runnable(
         .login_with(id, protocol)
         .map_err(SkipReason::from)?
     {
-        HostLogin::Profile { profile, .. } => profile,
-        HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
-        HostLogin::Withheld { why, .. } => return Err(ProfileError::from(why).into()),
-        HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
         HostLogin::Telnet | HostLogin::Serial if console_way.is_some() => {
             let named = host
                 .settings
@@ -2428,9 +2441,7 @@ fn runnable(
                 }
             }
         }
-        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
-            return Err(SkipReason::NoProfile)
-        }
+        login => profile_of(login)?,
     };
     let enable_secret = EnableSecret::of(profiles, &profile).map_err(SkipReason::from)?;
     // A serial console has no jump hosts, whatever its folder says.
@@ -2454,37 +2465,40 @@ fn runnable(
         let keys = KeyPlace::of(&target);
         (Some(target), None, keys)
     };
-    let work = HostWork {
-        keys,
-        target,
-        profile: Some(profile),
-        enable_secret,
-        prompt: definition.prompt.clone(),
-        privilege_command: given(&definition.privilege_command),
-        privilege_prompt: given(&definition.privilege_prompt),
-        disable_paging: given(&definition.disable_paging),
-        lines: Vec::new(),
-        shown_lines: Vec::new(),
-        steps: None,
-        error_patterns: match step {
-            JobStep::Snippet {
-                carry_on: false, ..
-            } => given(&definition.error_patterns),
-            _ => None,
-        },
-        pace: Pace::of(definition),
-        backup,
-        neighbours,
-        napalm_driver: None,
-        remote: None,
-        fetch: None,
-        definition: None,
-        upload_check: UploadCheck::Off,
-        listed: None,
-        platform: Some(PlatformInUse::from(listed)),
-        console,
+    let mut work = HostWork::new(keys);
+    work.target = target;
+    work.profile = Some(profile);
+    work.enable_secret = enable_secret;
+    work.prompt = definition.prompt.clone();
+    work.privilege_command = given(&definition.privilege_command);
+    work.privilege_prompt = given(&definition.privilege_prompt);
+    work.disable_paging = given(&definition.disable_paging);
+    work.error_patterns = match step {
+        JobStep::Snippet {
+            carry_on: false, ..
+        } => given(&definition.error_patterns),
+        _ => None,
     };
+    work.pace = Pace::of(definition);
+    work.backup = backup;
+    work.neighbours = neighbours;
+    work.platform = Some(PlatformInUse::from(listed));
+    work.console = console;
     Ok((work, definition.name.clone()))
+}
+
+/// The credential profile `login` logs in with, or why a job cannot use it:
+/// nobody is there to type a login.
+fn profile_of(login: HostLogin) -> Result<String, SkipReason> {
+    match login {
+        HostLogin::Profile { profile, .. } => Ok(profile),
+        HostLogin::NotSetUp { profile } => Err(SkipReason::ProfileNotSetUp { profile }),
+        HostLogin::Withheld { why, .. } => Err(ProfileError::from(why).into()),
+        HostLogin::Moved(changes) => Err(SkipReason::address_changed(&changes)),
+        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
+            Err(SkipReason::NoProfile)
+        }
+    }
 }
 
 /// The telnet or serial session a job opens to the host `id` (#134):
@@ -2559,35 +2573,12 @@ fn script_runnable(
         }
     }
     let keys = tunnelled(workspace, profiles, host, routes)?;
-    let work = HostWork {
-        keys,
-        target: None,
-        profile: host
-            .settings
-            .credential_profile
-            .as_ref()
-            .map(|p| p.value.clone()),
-        enable_secret: None,
-        prompt: String::new(),
-        privilege_command: None,
-        privilege_prompt: None,
-        disable_paging: None,
-        lines: Vec::new(),
-        shown_lines: Vec::new(),
-        steps: None,
-        error_patterns: None,
-        pace: Pace::default(),
-        backup: None,
-        neighbours: None,
-        napalm_driver: None,
-        remote: None,
-        fetch: None,
-        definition: None,
-        upload_check: UploadCheck::Off,
-        listed: None,
-        platform: None,
-        console: None,
-    };
+    let mut work = HostWork::new(keys);
+    work.profile = host
+        .settings
+        .credential_profile
+        .as_ref()
+        .map(|p| p.value.clone());
     let platform = host
         .settings
         .platform
@@ -2599,8 +2590,9 @@ fn script_runnable(
 
 /// How `host` takes part in filling in from devices (its NAPALM driver)
 /// and the name of its definition, or why it cannot: it is not reached
-/// over SSH, its definition has no NAPALM driver, it has no stored
-/// profile, or it is behind jump hosts that cannot be tunnelled.
+/// over SSH, its definition has no NAPALM driver that checks its host key,
+/// it has no stored profile, or it is behind jump hosts that cannot be
+/// tunnelled.
 fn enrich_runnable(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
@@ -2615,22 +2607,20 @@ fn enrich_runnable(
     let definition = workspace
         .host_platform(id)
         .ok_or_else(|| no_platform_reason(workspace, host))?;
-    let driver =
-        crate::enrich::napalm_driver(definition).ok_or_else(|| SkipReason::NoNapalmDriver {
-            platform: definition.name.clone(),
-        })?;
-    let profile = match profiles
-        .login_with(id, Protocol::Ssh)
-        .map_err(SkipReason::from)?
-    {
-        HostLogin::Profile { profile, .. } => profile,
-        HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
-        HostLogin::Withheld { why, .. } => return Err(ProfileError::from(why).into()),
-        HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
-        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
-            return Err(SkipReason::NoProfile)
+    let driver = crate::enrich::napalm_driver(definition).map_err(|why| {
+        let platform = definition.name.clone();
+        match why {
+            NoDriver::None => SkipReason::NoNapalmDriver { platform },
+            NoDriver::ChecksNoKey(driver) => SkipReason::UncheckedNapalmDriver {
+                platform,
+                driver: driver.to_string(),
+            },
         }
-    };
+    })?;
+    let login = profiles
+        .login_with(id, Protocol::Ssh)
+        .map_err(SkipReason::from)?;
+    let profile = profile_of(login)?;
     let mut keys = tunnelled(workspace, profiles, host, routes)?;
     if keys.is_empty() {
         // Reached directly, the script checks the device's key against the
@@ -2638,31 +2628,9 @@ fn enrich_runnable(
         // does: pre-flight says so first.
         keys = KeyPlace::of(&host.ssh_target_with(String::new(), SshAuth::Prompt));
     }
-    let work = HostWork {
-        keys,
-        target: None,
-        profile: Some(profile),
-        enable_secret: None,
-        prompt: String::new(),
-        privilege_command: None,
-        privilege_prompt: None,
-        disable_paging: None,
-        lines: Vec::new(),
-        shown_lines: Vec::new(),
-        steps: None,
-        error_patterns: None,
-        pace: Pace::default(),
-        backup: None,
-        neighbours: None,
-        napalm_driver: Some(driver),
-        remote: None,
-        fetch: None,
-        definition: None,
-        upload_check: UploadCheck::Off,
-        listed: None,
-        platform: None,
-        console: None,
-    };
+    let mut work = HostWork::new(keys);
+    work.profile = Some(profile);
+    work.napalm_driver = Some(driver);
     Ok((work, definition.name.clone()))
 }
 
@@ -2704,18 +2672,10 @@ fn file_login(
     if protocol != Protocol::Ssh {
         return Err(SkipReason::NotSsh { protocol });
     }
-    let profile = match profiles
+    let login = profiles
         .login_with(id, Protocol::Ssh)
-        .map_err(SkipReason::from)?
-    {
-        HostLogin::Profile { profile, .. } => profile,
-        HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
-        HostLogin::Withheld { why, .. } => return Err(ProfileError::from(why).into()),
-        HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
-        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
-            return Err(SkipReason::NoProfile)
-        }
-    };
+        .map_err(SkipReason::from)?;
+    let profile = profile_of(login)?;
     let jump_hosts = profiles.jump_hosts(id).map_err(SkipReason::from)?;
     way_in(profiles, host, routes, &jump_hosts)?;
     Ok(profile)
@@ -2749,35 +2709,15 @@ fn fetch_runnable(
     let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
     let target = profiles.profile_target(id).map_err(SkipReason::from)?;
     no_person_needed(&target.auth, routes.passphrases)?;
-    let work = HostWork {
-        keys: KeyPlace::of(&target),
-        target: Some(target),
-        profile: Some(profile),
-        enable_secret: None,
-        prompt: String::new(),
-        privilege_command: None,
-        privilege_prompt: None,
-        disable_paging: None,
-        lines: Vec::new(),
-        shown_lines: Vec::new(),
-        steps: None,
-        error_patterns: None,
-        pace: Pace::default(),
-        backup: None,
-        neighbours: None,
-        napalm_driver: None,
-        remote: None,
-        fetch: Some(fetch::FetchWork {
-            remote,
-            folder: folder.to_path_buf(),
-            dir: String::new(),
-        }),
-        upload_check: UploadCheck::Off,
-        listed: None,
-        definition,
-        platform: None,
-        console: None,
-    };
+    let mut work = HostWork::new(KeyPlace::of(&target));
+    work.target = Some(target);
+    work.profile = Some(profile);
+    work.fetch = Some(fetch::FetchWork {
+        remote,
+        folder: folder.to_path_buf(),
+        dir: String::new(),
+    });
+    work.definition = definition;
     Ok((work, platform.unwrap_or_default()))
 }
 
@@ -2833,31 +2773,14 @@ fn file_runnable(
     };
     let target = profiles.profile_target(id).map_err(SkipReason::from)?;
     no_person_needed(&target.auth, routes.passphrases)?;
-    let work = HostWork {
-        keys: KeyPlace::of(&target),
-        target: Some(target),
-        profile: Some(profile),
-        enable_secret: None,
-        prompt: String::new(),
-        privilege_command: None,
-        privilege_prompt: None,
-        disable_paging: None,
-        lines: Vec::new(),
-        shown_lines: Vec::new(),
-        steps: None,
-        error_patterns: None,
-        pace: Pace::default(),
-        backup: None,
-        neighbours: None,
-        napalm_driver: None,
-        remote: Some(crate::files::join_path(&folder, name)),
-        fetch: None,
-        upload_check: UploadCheck::of(definition.as_ref(), host.settings.verify_uploads.value),
-        listed: listed.cloned(),
-        definition,
-        platform: from_definition,
-        console: None,
-    };
+    let mut work = HostWork::new(KeyPlace::of(&target));
+    work.target = Some(target);
+    work.profile = Some(profile);
+    work.remote = Some(crate::files::join_path(&folder, name));
+    work.upload_check = UploadCheck::of(definition.as_ref(), host.settings.verify_uploads.value);
+    work.listed = listed.cloned();
+    work.definition = definition;
+    work.platform = from_definition;
     Ok((work, platform.unwrap_or_default()))
 }
 

@@ -34,6 +34,7 @@ import {
   openedLinks,
   paletteChoose,
   paneTool,
+  pressIn,
   pressKey,
   readClipboard,
   saveHostEdits,
@@ -371,14 +372,8 @@ export async function terminalKeys({
 }) {
   const exists = (selector) =>
     evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
-  const press = async (key, code, windowsVirtualKeyCode) => {
-    const event = { key, code, windowsVirtualKeyCode };
-    await devtools.send("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      ...event,
-    });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-  };
+  const press = (key, code, windowsVirtualKeyCode) =>
+    pressIn(devtools, key, code, windowsVirtualKeyCode);
   const keys = {
     F1: () => press("F1", "F1", 112),
     F5: () => press("F5", "F5", 116),
@@ -1650,19 +1645,7 @@ export async function pasteSafety({
   const clickOn = (selector) => mouseClick(evaluate, selector);
   const CTRL = 2;
   const SHIFT = 8;
-  const pasteKeys = async () => {
-    const event = {
-      key: "V",
-      code: "KeyV",
-      windowsVirtualKeyCode: 86,
-      modifiers: CTRL | SHIFT,
-    };
-    await devtools.send("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      ...event,
-    });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-  };
+  const pasteKeys = () => pressIn(devtools, "V", "KeyV", 86, CTRL | SHIFT);
   const preferencesFile = join(appData, "preferences.yaml");
   // `later 0 <text>` prints the text, before or after the next prompt.
   const ran = async (marker) =>
@@ -2141,14 +2124,8 @@ export async function terminalComforts({
   const json = (value) => JSON.stringify(value);
   const CTRL = 2;
   const SHIFT = 8;
-  const press = async (key, code, windowsVirtualKeyCode, modifiers = 0) => {
-    const event = { key, code, windowsVirtualKeyCode, modifiers };
-    await devtools.send("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      ...event,
-    });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-  };
+  const press = (key, code, windowsVirtualKeyCode, modifiers = 0) =>
+    pressIn(devtools, key, code, windowsVirtualKeyCode, modifiers);
   // This session's terminal, also while the Preferences pane is active.
   const sessionTab = await evaluate(
     `document.querySelector("${SHOWN_SESSION}").dataset.tab`,

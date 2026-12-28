@@ -190,8 +190,8 @@ SSH_PORT_LIBRARIES = ("netmiko", "scrapli", "napalm")
 #: The connection plugins the package fills in a login for.
 LOGIN_LIBRARIES = SSH_PORT_LIBRARIES
 #: NAPALM drivers that go through Netmiko, to which ``optional_args``
-#: reach (``netmiko_helpers.netmiko_args``): the only ones that check the
-#: key against the app's. Every other driver (``junos`` through PyEZ, which
+#: reach (``netmiko_helpers.netmiko_args``): the only ones this plugin sets
+#: the check of the key against the app's up for. Every other driver (``junos`` through PyEZ, which
 #: accepts any key; ``iosxr_netconf``; ``eos`` and ``nxos`` over HTTPS...)
 #: gets no login unless named.
 NAPALM_CHECKED_DRIVERS = ("ios", "nxos_ssh")
@@ -229,7 +229,8 @@ class EnodixInventory:
         self.workspace = workspace
         self.folder = folder
         self.filter = filter
-        self.hosts = hosts
+        # Read twice (the inventory, the tunnels), so a generator is kept.
+        self.hosts = hosts if hosts is None or isinstance(hosts, str) else list(hosts)
         self.credentials = credentials
         self.tunnels = credentials if tunnels is None else tunnels
         #: Whether enodix logs in to the hosts with legacy crypto on (#667).
@@ -874,10 +875,6 @@ def _connection_options(extras: Mapping[str, Mapping[str, Any]]) -> Dict[str, Co
     """Nornir connection options from each library's extras."""
     options: Dict[str, ConnectionOptions] = {}
     for library, values in extras.items():
-        if not values:
-            continue
-        if library == "napalm":
-            options[library] = ConnectionOptions(extras={"optional_args": dict(values)})
-        else:
-            options[library] = ConnectionOptions(extras=dict(values))
+        if values:
+            options[library] = _plugin_options(library, None, None, values)
     return options

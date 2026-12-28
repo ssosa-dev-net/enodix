@@ -300,11 +300,7 @@ impl SftpServer {
     /// (22 included) needs privileges: the error says so.
     pub async fn start(options: SftpOptions) -> Result<Self, SftpStartError> {
         let allowed = policy::in_force().temporary_servers()?;
-        let root = std::fs::canonicalize(&options.folder)
-            .map_err(|error| SftpStartError::Folder(error.to_string()))?;
-        if !root.is_dir() {
-            return Err(SftpStartError::Folder("it is not a folder".into()));
-        }
+        let root = super::served_folder(&options.folder).map_err(SftpStartError::Folder)?;
         let keys = tokio::task::spawn_blocking(host_keys)
             .await
             .map_err(|error| SftpStartError::Keys(error.to_string()))?
@@ -325,12 +321,7 @@ impl SftpServer {
                 address: options.address,
                 reason: error.to_string(),
             })?;
-        let looking = root.clone();
-        let partials_left = tokio::task::spawn_blocking(move || {
-            names::find_partials(&looking, super::MAX_PARTIALS_LISTED)
-        })
-        .await
-        .unwrap_or_default();
+        let partials_left = super::partials_left(&root).await;
         let host_keys = keys
             .iter()
             .map(|key| SftpHostKey {
@@ -568,13 +559,7 @@ async fn serve(
     )
     .await;
     shared.life.ended(end);
-    shared
-        .close_all(match end {
-            ServerEnd::TimeUp => "the server's time limit was reached",
-            ServerEnd::NotAllowed => "the server is not allowed any more",
-            _ => "the server was stopped",
-        })
-        .await;
+    shared.close_all(super::stop_text(end)).await;
     let deadline = tokio::time::Instant::now() + STOP_WAIT;
     end_connections(&mut connections, deadline).await;
     // No new task can start now; `recv` ends once the running ones did.

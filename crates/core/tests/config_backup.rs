@@ -1702,6 +1702,21 @@ fn a_history_claim_cut_short_goes_on_and_writes_over_nothing() {
     );
 }
 
+/// A version that was kept is reported as kept, also when the note of the
+/// last unchanged backup beside it cannot be removed.
+#[test]
+fn a_version_is_kept_even_if_the_unchanged_note_cannot_be_removed() {
+    let temp = TempDir::new().unwrap();
+    let configs = ConfigStore::new(temp.path());
+    let host = HostId::new("r1.yaml");
+    configs.save("ws", &host, "hostname r1\n", None).unwrap();
+    // A folder in its place: no file to remove.
+    fs::create_dir(configs.host_folder("ws", &host).unwrap().join(".unchanged")).unwrap();
+    let saved = configs.save("ws", &host, "hostname r1\nend\n", None);
+    assert!(matches!(saved, Ok(SaveOutcome::Saved { .. })), "{saved:?}");
+    assert_eq!(configs.versions("ws", &host).unwrap().len(), 2);
+}
+
 // --- Version names do not depend on the local clock (#163) ----------------
 
 /// A store whose clock is `at()` (a value the test moves).

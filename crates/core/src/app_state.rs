@@ -11,11 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// The state file's name inside the data folder.
-const FILE_NAME: &str = "state.yaml";
-
-/// Where a state file that could not be read is kept, so that saving does
-/// not lose the list it held.
-const DAMAGED_FILE_NAME: &str = "state.yaml.damaged";
+pub(crate) const FILE_NAME: &str = "state.yaml";
 
 /// Why a workspace was not taken off the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -48,19 +44,22 @@ pub struct KnownWorkspace {
 }
 
 impl AppState {
-    /// Reads the state kept in `data_folder`. A missing or unreadable file
-    /// gives the default state; a damaged one is first moved aside (to
-    /// `state.yaml.damaged`), so that the next save does not destroy the
-    /// list of workspaces it may still show a person.
+    /// The state kept in `data_folder`, to look at: the default one if it
+    /// cannot be read. Whoever saves it again takes [`Self::try_load`].
     pub fn load(data_folder: &Path) -> Self {
-        let path = data_folder.join(FILE_NAME);
-        let mut state: Self = match fs::read_to_string(&path) {
-            Ok(text) => serde_norway::from_str(&text).unwrap_or_else(|_| {
-                let _ = fs::rename(&path, data_folder.join(DAMAGED_FILE_NAME));
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        };
+        Self::try_load(data_folder).unwrap_or_default()
+    }
+
+    /// Reads the state kept in `data_folder`. A missing file gives the
+    /// default state; so does a damaged one, first moved aside (to
+    /// `state.yaml.damaged-` and a suffix of its own), so that the next save
+    /// does not destroy the list of workspaces it may still show a person. A
+    /// file that cannot be read is an error.
+    pub fn try_load(data_folder: &Path) -> io::Result<Self> {
+        let mut state: Self = crate::settings_file::read(data_folder, FILE_NAME, |text| {
+            serde_norway::from_str(text).ok()
+        })?
+        .unwrap_or_default();
         // Files written before the list existed hold only the last one.
         if let Some(last) = state.last_workspace.clone() {
             if !state
@@ -71,7 +70,7 @@ impl AppState {
                 state.workspaces.insert(0, last);
             }
         }
-        state
+        Ok(state)
     }
 
     /// Writes the state to `data_folder`, creating the folder if needed.

@@ -283,29 +283,13 @@
       otherNames: definition.otherNames.join(", "),
       prompt: definition.prompt,
       values: {
-        disablePaging: definition.disablePaging ?? "",
-        privilegeCommand: definition.privilegeCommand ?? "",
-        privilegePrompt: definition.privilegePrompt ?? "",
-        showConfig: definition.showConfig ?? "",
-        ignoredLines: definition.ignoredLines ?? "",
-        errorPatterns: definition.errorPatterns ?? "",
-        pagerPattern: definition.pagerPattern ?? "",
-        quietTimeout: definition.quietTimeout ?? "",
-        commandTimeout: definition.commandTimeout ?? "",
-        checksumCommand: definition.checksumCommand ?? "",
-        checksumAlgorithm: definition.checksumAlgorithm ?? "",
-        fileFolder: definition.fileFolder ?? "",
+        ...(Object.fromEntries(
+          FIELDS.map(({ key }) => [key, definition[key] ?? ""]),
+        ) as Form["values"]),
         guardedCommands: (definition.guardedCommands ?? "")
           .split(/\r?\n/)
           .filter((line) => line.trim() !== "")
           .join(", "),
-        usernamePrompt: definition.usernamePrompt ?? "",
-        passwordPrompt: definition.passwordPrompt ?? "",
-        logoutCommand: definition.logoutCommand ?? "",
-        freeSpaceCommand: definition.freeSpaceCommand ?? "",
-        secretPatterns: definition.secretPatterns ?? "",
-        configEnd: definition.configEnd ?? "",
-        configMinLines: definition.configMinLines ?? "",
       },
     };
   }
@@ -319,26 +303,9 @@
         .map((name) => name.trim())
         .filter((name) => name !== ""),
       prompt: form.prompt,
-      disablePaging: value(form.values.disablePaging),
-      privilegeCommand: value(form.values.privilegeCommand),
-      privilegePrompt: value(form.values.privilegePrompt),
-      showConfig: value(form.values.showConfig),
-      ignoredLines: value(form.values.ignoredLines),
-      errorPatterns: value(form.values.errorPatterns),
-      pagerPattern: value(form.values.pagerPattern),
-      quietTimeout: value(form.values.quietTimeout),
-      commandTimeout: value(form.values.commandTimeout),
-      checksumCommand: value(form.values.checksumCommand),
-      checksumAlgorithm: value(form.values.checksumAlgorithm),
-      fileFolder: value(form.values.fileFolder),
-      guardedCommands: value(form.values.guardedCommands),
-      usernamePrompt: value(form.values.usernamePrompt),
-      passwordPrompt: value(form.values.passwordPrompt),
-      logoutCommand: value(form.values.logoutCommand),
-      freeSpaceCommand: value(form.values.freeSpaceCommand),
-      secretPatterns: value(form.values.secretPatterns),
-      configEnd: value(form.values.configEnd),
-      configMinLines: value(form.values.configMinLines),
+      ...(Object.fromEntries(
+        FIELDS.map(({ key }) => [key, value(form.values[key])]),
+      ) as Record<Field, string | null>),
     };
   }
 

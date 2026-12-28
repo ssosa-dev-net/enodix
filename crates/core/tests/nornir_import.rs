@@ -1820,6 +1820,73 @@ fn a_letter_range_needs_two_letters_of_one_case_and_fqcn_transports_are_read() {
     );
 }
 
+#[test]
+fn a_range_may_have_a_step() {
+    let inventory = NornirInventory::parse_ansible(
+        "n[1:7:3]\nz[01:09:4].lab\nl[a:e:2]\nzero[1:3:0]\nword[1:3:x]\nfour[1:3:1:1]\n",
+    )
+    .unwrap();
+    let (_temp, _root, ws) = workspace();
+    let preview = NornirImport {
+        inventory,
+        target: "Empty".into(),
+        group_folders: None,
+    }
+    .preview(&ws)
+    .unwrap();
+    let names: Vec<&str> = preview.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "n1",
+            "n4",
+            "n7",
+            "z01.lab",
+            "z05.lab",
+            "z09.lab",
+            "la",
+            "lc",
+            "le",
+            "zero[1:3:0]",
+            "word[1:3:x]",
+            "four[1:3:1:1]"
+        ]
+    );
+}
+
+#[test]
+fn two_entries_that_are_one_host_of_the_workspace_fail_the_second() {
+    let (_temp, root, _) = workspace();
+    std::fs::write(
+        root.join("Empty/sw1.yaml"),
+        "name: core\naddress: 10.0.0.1\n",
+    )
+    .unwrap();
+    let ws = Workspace::open(&root).unwrap();
+    let preview = NornirImport {
+        inventory: NornirInventory::parse_ansible(
+            "sw1 ansible_host=10.0.0.8\ncore ansible_host=10.0.0.9\n",
+        )
+        .unwrap(),
+        target: "Empty".into(),
+        group_folders: None,
+    }
+    .preview(&ws)
+    .unwrap();
+    assert!(matches!(
+        preview.hosts[0].outcome,
+        PreviewOutcome::Exists { .. }
+    ));
+    let PreviewOutcome::Fail { reason } = &preview.hosts[1].outcome else {
+        panic!("{:?}", preview.hosts[1].outcome);
+    };
+    assert_eq!(
+        reason,
+        "sw1 is the same host, Empty/sw1.yaml: keep one of them"
+    );
+    assert!(preview.hosts[1].host.is_none());
+}
+
 // --- Values without quotes ---------------------------------------------------
 
 #[test]

@@ -53,6 +53,7 @@ import {
   showSideView,
   still,
   tabsIn,
+  typeKeys,
   until,
   userData,
   windowOpen,
@@ -801,23 +802,7 @@ export async function filesTab({
       (each) => each.name === "files-r1",
     ).id;
     // Types into the window's page, as the keyboard does.
-    const typeInWindow = async (text) => {
-      for (const char of text) {
-        const key =
-          char === "\r"
-            ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-            : { key: char };
-        await there.devtools.send("Input.dispatchKeyEvent", {
-          type: "keyDown",
-          text: char,
-          ...key,
-        });
-        await there.devtools.send("Input.dispatchKeyEvent", {
-          type: "keyUp",
-          ...key,
-        });
-      }
-    };
+    const typeInWindow = (text) => typeKeys(there.devtools, text);
     // The terminal is shown and given the keys back before typing in it.
     const windowTerminal = async (command, expect) => {
       await mouseClick(there.evaluate, `[role=tab][data-tab="${terminalTab}"]`);

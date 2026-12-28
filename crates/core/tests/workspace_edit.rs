@@ -500,6 +500,54 @@ fn a_link_in_a_folder_asks_first_and_what_it_leads_to_stays() {
     assert!(root.join("Core/core-r1.yaml").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_save_through_a_link_changes_the_file_it_leads_to_and_keeps_the_link() {
+    let (temp, root, _) = edit_workspace();
+    fs::create_dir(root.join(".shared")).unwrap();
+    fs::rename(root.join("Core/core-r1.yaml"), root.join(".shared/r1.txt")).unwrap();
+    std::os::unix::fs::symlink("../.shared/r1.txt", root.join("Core/core-r1.yaml")).unwrap();
+    let outside = temp.path().join("outside.yaml");
+    fs::write(&outside, "address: 10.9.9.9\n").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("Core/out.yaml")).unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+
+    let mut core = host(&workspace, "Core/core-r1.yaml");
+    core.address = "10.7.7.7".into();
+    workspace.write_host(&core).unwrap();
+    assert!(fs::symlink_metadata(root.join("Core/core-r1.yaml"))
+        .unwrap()
+        .is_symlink());
+    let text = fs::read_to_string(root.join(".shared/r1.txt")).unwrap();
+    assert!(text.contains("10.7.7.7"), "{text}");
+    assert_eq!(host(&workspace, "Core/core-r1.yaml").address, "10.7.7.7");
+
+    let mut out = host(&workspace, "Core/out.yaml");
+    out.address = "10.7.7.8".into();
+    let error = workspace.write_host(&out).unwrap_err().to_string();
+    assert!(
+        error.contains("a link to a file outside the workspace"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "address: 10.9.9.9\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_keeps_the_permissions_of_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_temp, root, mut workspace) = edit_workspace();
+    let path = root.join("Core/core-r1.yaml");
+    for mode in [0o600, 0o664] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let mut core = host(&workspace, "Core/core-r1.yaml");
+        core.address = format!("10.7.7.{}", mode % 200);
+        workspace.write_host(&core).unwrap();
+        let now = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(now, mode);
+    }
+}
+
 #[test]
 fn edited_fields_are_saved_in_a_fixed_key_order_keeping_everything_else() {
     let (_temp, root, mut workspace) = edit_workspace();

@@ -15,7 +15,13 @@ import { inventory } from "./inventory.svelte";
 import { unsavedForms } from "./leftBehind.svelte";
 import { policy, type PolicyView } from "./policy.svelte";
 import { python, type PythonView } from "./python.svelte";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import {
+  fakeShell,
+  pending,
+  settle,
+  type FakeShell,
+  type Pending,
+} from "../test/shell";
 import { rootAt, workspaceView } from "../test/workspace";
 
 const MINE: PlatformInUse = {
@@ -1292,4 +1298,61 @@ test("a script does not start where the policy forbids script jobs, and filling 
 
   python.view = null;
   policy.view = null;
+});
+
+/** A pre-flight whose planning again waits for `answers`. */
+async function replanning() {
+  const answers: Pending<ShownPlan>[] = [];
+  shell.answer("job_plan", () => {
+    answers.push(pending<ShownPlan>());
+    return answers[answers.length - 1].promise;
+  });
+  const subject = addDraft({
+    workspace: rootAt("/ws"),
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: planned(1, SNIPPET, true),
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+  const time = async (name: string, value: string) => {
+    const field = document.querySelector<HTMLInputElement>(`[name="${name}"]`)!;
+    field.value = value;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+  };
+  return { answers, time };
+}
+
+test("a time changed while the job is planned again is planned too", async () => {
+  const { answers, time } = await replanning();
+  await time("job-quiet-timeout", "300");
+  await time("job-command-timeout", "7200");
+  answers[0].resolve(planned(2, SNIPPET, true));
+  await settle();
+  expect(shell.called("job_plan")[1]?.args).toMatchObject({
+    settings: { quietTimeout: 300, commandTimeout: 7200 },
+  });
+  expect(start().disabled).toBe(true);
+  answers[1].resolve(planned(3, SNIPPET, true));
+  await settle();
+  expect(start().disabled).toBe(false);
+});
+
+test("a plan is not started with a time it was not made with", async () => {
+  const { answers, time } = await replanning();
+  await time("job-quiet-timeout", "300");
+  answers[0].reject("the workspace cannot be read");
+  await settle();
+  expect(start().disabled).toBe(true);
+  document.querySelector<HTMLButtonElement>("[data-job=replan]")!.click();
+  await settle();
+  answers[1].resolve(planned(2, SNIPPET, true));
+  await settle();
+  expect(start().disabled).toBe(false);
 });

@@ -135,6 +135,7 @@
   import PasteConfirm from "./PasteConfirm.svelte";
   import StepsConfirm from "./StepsConfirm.svelte";
   import ModemTransfer from "./ModemTransfer.svelte";
+  import SessionBar from "./SessionBar.svelte";
   import TransferQuestionCard from "./TransferQuestionCard.svelte";
   import {
     answerTransfer,
@@ -752,34 +753,25 @@
     const id = session?.id;
     if (id === undefined) return;
     let gone = false;
-    let unlisten: (() => void) | null = null;
-    let answersUnlisten: (() => void) | null = null;
-    void followLoginAnswers(id, (answered) => (loginAnswered = answered)).then(
-      (stop) => {
-        if (gone) stop();
-        else answersUnlisten = stop;
-      },
-    );
-    void followTransfers(id, (status) => (transfer = status)).then((stop) => {
+    const stops: (() => void)[] = [];
+    const keep = (stop: () => void) => {
       if (gone) stop();
-      else unlisten = stop;
-    });
-    let offersUnlisten: (() => void) | null = null;
+      else stops.push(stop);
+    };
+    void followLoginAnswers(id, (answered) => (loginAnswered = answered)).then(
+      keep,
+    );
+    void followTransfers(id, (status) => (transfer = status)).then(keep);
     void followZmodemOffers(id, (direction) => {
       // Closed by itself (the program is over): the bar goes.
       if (direction === null) zmodemOffer = null;
       // Not while a transfer or its form is up: the device repeats itself.
       else if (transferAsk === null && !transferRunning)
         zmodemOffer = direction;
-    }).then((stop) => {
-      if (gone) stop();
-      else offersUnlisten = stop;
-    });
+    }).then(keep);
     return () => {
       gone = true;
-      unlisten?.();
-      answersUnlisten?.();
-      offersUnlisten?.();
+      for (const stop of stops) stop();
     };
   });
 
@@ -3555,18 +3547,18 @@
       </form>
     {/if}
     {#if nextKeyArmed}
-      <div class="steps-run" role="status" data-next-key-hint>
+      <SessionBar large role="status" data-next-key-hint="">
         <span class="reason">The next key is sent as it is</span>
         <span class="hint"
           >Click, change tab or press the same key again to cancel</span
         >
-      </div>
+      </SessionBar>
     {/if}
     {#if pasteRun}
-      <div
-        class="steps-run paste-run"
+      <SessionBar
+        large
         role="status"
-        data-paste-run
+        data-paste-run=""
         data-paste-sent={pasteRun.sent}
         data-paste-total={pasteRun.lines}
         data-paste-waiting={pasteRun.waiting}
@@ -3580,28 +3572,25 @@
         >
         <span class="hint">Typing stops it</span>
         <button data-paste-stop onclick={stopPaste}>Stop</button>
-      </div>
+      </SessionBar>
     {:else if pasteEnded}
-      <div
-        class="steps-run paste-run failed"
+      <SessionBar
+        ondismiss={() => {
+          pasteEnded = null;
+          xterm?.focus();
+        }}
+        dismissMark="data-paste-dismiss"
+        tone="failed"
+        large
         role="status"
         data-paste-ended={pasteEnded.kind}
       >
         <span class="reason">{pasteEnded.message}</span>
-        <button
-          data-paste-dismiss
-          onclick={() => {
-            pasteEnded = null;
-            xterm?.focus();
-          }}
-        >
-          Dismiss
-        </button>
-      </div>
+      </SessionBar>
     {/if}
     {#if stepsRun}
-      <div
-        class="steps-run"
+      <SessionBar
+        large
         role="status"
         data-steps-run={stepsRun.snippet}
         data-steps-step={stepsRun.index + 1}
@@ -3617,30 +3606,26 @@
         >
         <span class="hint">Typing stops it</span>
         <button data-steps-stop onclick={stopRun}>Stop</button>
-      </div>
+      </SessionBar>
     {:else if stepsEnded}
-      <div
-        class="steps-run"
-        class:failed={stepsEnded.kind !== "finished"}
+      <SessionBar
+        ondismiss={() => {
+          stepsEnded = null;
+          xterm?.focus();
+        }}
+        dismissMark="data-steps-dismiss"
+        large
+        tone={stepsEnded.kind !== "finished" ? "failed" : "run"}
         role="status"
         data-steps-ended={stepsEnded.kind}
       >
         <span class="reason"
           ><strong>{stepsEnded.snippet}</strong>: {stepsEnded.message}</span
         >
-        <button
-          data-steps-dismiss
-          onclick={() => {
-            stepsEnded = null;
-            xterm?.focus();
-          }}
-        >
-          Dismiss
-        </button>
-      </div>
+      </SessionBar>
     {/if}
     {#if zmodemOffer && !transferRunning && status.state === "connected"}
-      <div class="transfer offer" role="alert" data-zmodem-offer={zmodemOffer}>
+      <SessionBar role="alert" data-zmodem-offer={zmodemOffer}>
         <span class="reason"
           >{zmodemOffer === "receive"
             ? "The device started sz to send files with ZMODEM. Receive them?"
@@ -3650,7 +3635,7 @@
           >{zmodemOffer === "receive" ? "Receive…" : "Send…"}</button
         >
         <button data-zmodem-refuse onclick={refuseOffer}>Refuse</button>
-      </div>
+      </SessionBar>
     {/if}
     {#if transfer?.question && transferRunning}
       {#key transfer.question.id}
@@ -3662,10 +3647,11 @@
       {/key}
     {/if}
     {#if transfer}
-      <div
-        class="transfer"
-        class:failed={transfer.state.kind === "failed" ||
-          transfer.state.kind === "cancelled"}
+      <SessionBar
+        tone={transfer.state.kind === "failed" ||
+        transfer.state.kind === "cancelled"
+          ? "failed"
+          : "run"}
         role="status"
         data-transfer={transfer.state.kind}
         data-transfer-direction={transfer.direction}
@@ -3692,21 +3678,21 @@
             }}>Dismiss</button
           >
         {/if}
-      </div>
+      </SessionBar>
     {/if}
     {#if logFailure}
-      <div class="log-failed" role="alert" data-log-failed>
+      <SessionBar
+        ondismiss={() => {
+          logFailure = null;
+          xterm?.focus();
+        }}
+        dismissMark="data-log-failed-dismiss"
+        tone="warning"
+        role="alert"
+        data-log-failed=""
+      >
         <span class="reason">{logFailure}.</span>
-        <button
-          data-log-failed-dismiss
-          onclick={() => {
-            logFailure = null;
-            xterm?.focus();
-          }}
-        >
-          Dismiss
-        </button>
-      </div>
+      </SessionBar>
     {/if}
     {#if backup?.kind === "asking"}
       <LoginBackupCheck
@@ -3718,69 +3704,69 @@
       />
     {/if}
     {#if moveEnded}
-      <div class="backup-failed" role="status" data-move-ended>
+      <SessionBar
+        ondismiss={() => {
+          moveEnded = null;
+          xterm?.focus();
+        }}
+        dismissMark="data-move-ended-dismiss"
+        tone="quiet"
+        role="status"
+        data-move-ended=""
+      >
         <span class="reason">{moveEnded}</span>
-        <button
-          data-move-ended-dismiss
-          onclick={() => {
-            moveEnded = null;
-            xterm?.focus();
-          }}
-        >
-          Dismiss
-        </button>
-      </div>
+      </SessionBar>
     {/if}
     {#if backupNotKept}
-      <div class="backup-failed" role="status" data-login-backup-not-kept>
+      <SessionBar
+        ondismiss={() => {
+          backupNotKept = null;
+          xterm?.focus();
+        }}
+        dismissMark="data-login-backup-not-kept-dismiss"
+        tone="quiet"
+        role="status"
+        data-login-backup-not-kept=""
+      >
         <span class="reason"
           >The backup on login runs this once, but {backupNotKept}.</span
         >
-        <button
-          data-login-backup-not-kept-dismiss
-          onclick={() => {
-            backupNotKept = null;
-            xterm?.focus();
-          }}
-        >
-          Dismiss
-        </button>
-      </div>
+      </SessionBar>
     {/if}
     {#if gitStoreFailed}
-      <div class="backup-failed" role="status" data-login-backup-git-failed>
+      <SessionBar
+        ondismiss={() => {
+          gitStoreFailed = null;
+          xterm?.focus();
+        }}
+        dismissMark="data-login-backup-git-dismiss"
+        tone="quiet"
+        role="status"
+        data-login-backup-git-failed=""
+      >
         <span class="reason"
           >The git store was not updated: {gitStoreFailed}</span
         >
-        <button
-          data-login-backup-git-dismiss
-          onclick={() => {
-            gitStoreFailed = null;
-            xterm?.focus();
-          }}
-        >
-          Dismiss
-        </button>
-      </div>
+      </SessionBar>
     {/if}
     {#if backup?.kind === "failed" && !backupNoticeDismissed}
-      <div class="backup-failed" role="status" data-login-backup-failed>
+      <SessionBar
+        ondismiss={() => {
+          backupNoticeDismissed = true;
+          xterm?.focus();
+        }}
+        dismissMark="data-login-backup-dismiss"
+        tone="quiet"
+        role="status"
+        data-login-backup-failed=""
+      >
         <span class="reason">The backup on login failed: {backup.reason}.</span>
-        <button
-          data-login-backup-dismiss
-          onclick={() => {
-            backupNoticeDismissed = true;
-            xterm?.focus();
-          }}
-        >
-          Dismiss
-        </button>
-      </div>
+      </SessionBar>
     {/if}
     {#if closedCard}
       <!-- The card over the terminal says it and offers a way on. -->
     {:else if status.state === "closed" && session}
-      <div class="ended" role="alert" data-session-ended>
+      <SessionBar tone="ended" role="alert" data-session-ended="">
         <span class="reason">{status.reason}.</span>
         {#if status.advice}
           <!-- What to change (#116); Enter then uses it (#130). -->
@@ -3808,10 +3794,10 @@
         <button data-session-new-connection onclick={ondismiss}
           >New connection</button
         >
-      </div>
+      </SessionBar>
     {:else if status.state === "closed"}
       <!-- It never opened, so there is nothing to reconnect. -->
-      <div class="ended" role="alert" data-session-failed>
+      <SessionBar tone="ended" role="alert" data-session-failed="">
         <span class="reason">{status.reason}.</span>
         {#if status.advice}
           <span data-session-advice>{status.advice}</span>
@@ -3819,7 +3805,7 @@
         <button data-session-new-connection onclick={ondismiss}
           >New connection</button
         >
-      </div>
+      </SessionBar>
     {/if}
     {#if ticketQuestion}
       <LogTicketQuestion
@@ -3965,7 +3951,7 @@
       <!-- Below the device's login banner, if it sent one (#134). -->
       <div class="overlay" class:below-banner={bannerShown}>
         <form
-          class="card"
+          class="question-card"
           role="alert"
           data-password-fallback
           onsubmit={(event) => {
@@ -4021,16 +4007,6 @@
     background: var(--env-production-bg);
   }
 
-  .overlay {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    padding: var(--space-6);
-    background: var(--backdrop);
-    overflow: auto;
-  }
-
   /* The login banner stays readable above the card, and the terminal
      behind scrolls (#134). */
   .overlay.below-banner {
@@ -4043,37 +4019,24 @@
     pointer-events: auto;
   }
 
-  .card {
+  .question-card {
     width: min(22rem, 100%);
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
   }
 
-  .card h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
+  .question-card h2 {
+    overflow-wrap: normal;
   }
 
-  .card p {
-    margin: 0;
-    font-size: var(--text-sm);
+  .question-card p {
     overflow-wrap: anywhere;
   }
 
-  .card p::first-letter {
+  .question-card p::first-letter {
     text-transform: uppercase;
   }
 
   .actions {
-    display: flex;
     flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 
   /* One quiet line, whatever markers it shows: they never wrap it. */
@@ -4253,23 +4216,6 @@
     color: var(--muted);
   }
 
-  .backup-failed {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-0-5) var(--space-2);
-    padding: var(--space-1) var(--space-2);
-    background: var(--surface);
-    border-top: 1px solid var(--border);
-    color: var(--muted);
-    font-size: var(--text-xs);
-  }
-
-  .backup-failed .reason {
-    flex: 1 1 14rem;
-    overflow-wrap: anywhere;
-  }
-
   .status {
     /* Takes the room left; cut short before anything else is. */
     flex: 1 1 0;
@@ -4360,119 +4306,9 @@
     pointer-events: none;
   }
 
-  .ended {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-0-5) var(--space-2);
-    padding: var(--space-1-5) var(--space-2);
-    background: var(--surface);
-    border-top: 1px solid var(--danger-fill);
-    font-size: var(--text-sm);
-  }
-
-  .steps-run {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-0-5) var(--space-2);
-    padding: var(--space-1) var(--space-2);
-    background: var(--surface);
-    border-top: 1px solid var(--accent);
-    font-size: var(--text-sm);
-  }
-
-  .steps-run.failed {
-    border-top-color: var(--warning);
-  }
-
-  .transfer {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-0-5) var(--space-2);
-    padding: var(--space-1) var(--space-2);
-    background: var(--surface);
-    border-top: 1px solid var(--accent);
-    font-size: var(--text-sm);
-  }
-
-  .transfer.failed {
-    border-top-color: var(--warning);
-  }
-
-  .transfer .reason {
-    flex: 1 1 14rem;
-    overflow-wrap: anywhere;
-  }
-
-  .transfer .hint {
-    color: var(--muted);
-    font-size: var(--text-xs);
-  }
-
-  .transfer progress {
+  progress {
     flex: 0 1 8rem;
     accent-color: var(--accent);
-  }
-
-  .transfer button {
-    min-height: var(--control-height-small);
-    padding: 0 var(--space-2);
-    font-size: var(--text-xs);
-  }
-
-  .steps-run .reason {
-    flex: 1 1 14rem;
-    overflow-wrap: anywhere;
-  }
-
-  .steps-run .answered,
-  .steps-run .hint {
-    color: var(--muted);
-  }
-
-  .steps-run .hint {
-    font-size: var(--text-xs);
-  }
-
-  .log-failed {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-0-5) var(--space-2);
-    padding: var(--space-1-5) var(--space-2);
-    background: var(--surface);
-    border-top: 1px solid var(--warning);
-    color: var(--warning);
-    font-size: var(--text-sm);
-  }
-
-  .log-failed .reason {
-    flex: 1 1 14rem;
-    overflow-wrap: anywhere;
-  }
-
-  .ended .reason {
-    flex: 1 1 14rem;
-  }
-
-  .ended button {
-    min-height: var(--control-height-small);
-    padding: 0 var(--space-2);
-    font-size: var(--text-xs);
-  }
-
-  .log-failed button,
-  .backup-failed button {
-    min-height: var(--control-height-small);
-    padding: 0 var(--space-2);
-    font-size: var(--text-xs);
-  }
-
-  .log-failed .reason::first-letter,
-  .ended .reason::first-letter {
-    text-transform: uppercase;
   }
 
   .search {

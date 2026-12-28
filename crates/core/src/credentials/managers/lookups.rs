@@ -242,13 +242,13 @@ impl Shared {
     }
 
     fn end_scope(&self, scope: u64) {
-        let mut state = self.state();
-        state.held.retain(|((of, _), _), _| *of != scope);
-        state.failed.retain(|((of, _), _), _| *of != scope);
-        drop(state);
+        // The runs first: one that ends meanwhile would hold its secret.
         self.cancel(&FailureReason::Stopped, |flight| {
             flight.waiting.iter().all(|of| *of == scope)
         });
+        let mut state = self.state();
+        state.held.retain(|((of, _), _), _| *of != scope);
+        state.failed.retain(|((of, _), _), _| *of != scope);
     }
 
     /// Runs the lookup `id` once its manager's turn comes, on this thread.
@@ -619,11 +619,9 @@ impl SecretLookups {
     /// Drops every secret held, a running job's too, and stops every lookup
     /// ([`FailureReason::VaultLocked`]): the vault was locked.
     pub fn forget(&self) {
-        {
-            let mut state = self.shared.state();
-            state.held.clear();
-        }
+        // The runs first: one that ends meanwhile would hold its secret.
         self.shared.cancel(&FailureReason::VaultLocked, |_| true);
+        self.shared.state().held.clear();
     }
 
     /// Drops the secrets held for sessions, not a running job's: the

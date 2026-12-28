@@ -455,6 +455,24 @@ export interface Host {
   settings: Settings;
 }
 
+/** The settings that can be written to many hosts, as the core reads them. */
+export const SETTING_LABELS: [ImportSetting, string][] = [
+  ["protocol", "Protocol"],
+  ["port", "Port"],
+  ["credential_profile", "Credential profile"],
+  ["jump_host", "Jump host"],
+  ["environment", "Environment"],
+  ["legacy_crypto", "Legacy crypto"],
+  ["terminal_type", "Terminal type"],
+  ["logging", "Logging"],
+  ["serial_port", "Serial port"],
+  ["baud_rate", "Baud rate"],
+  ["data_bits", "Data bits"],
+  ["parity", "Parity"],
+  ["stop_bits", "Stop bits"],
+  ["flow_control", "Flow control"],
+];
+
 /** The optional built-in text fields of a host, in display order. */
 export const HOST_TEXT_FIELDS = [
   ["vendor", "Vendor"],
@@ -2210,6 +2228,11 @@ export function parentPath(path: string): string {
 /** Every host of the tree, depth first. */
 export function allHosts(tree: Folder): Host[] {
   return [...tree.hosts, ...tree.folders.flatMap(allHosts)];
+}
+
+/** Every host's name, by id. */
+export function hostNames(tree: Folder): Map<string, string> {
+  return new Map(allHosts(tree).map(({ id, name }) => [id, name]));
 }
 
 /** Every folder of the tree, root first, depth first. */

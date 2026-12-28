@@ -34,9 +34,11 @@ import {
   reachable,
   readClipboard,
   screenOf,
+  sendKey,
   sendWaitingLogins,
   sessionAction,
   showSideView,
+  typeKeys,
   until,
   windowCommand,
   workspace,
@@ -84,19 +86,8 @@ export async function sidePanels({
       { button: "left", clickCount: 1 },
     );
   };
-  const shortcut = async (letter) => {
-    const press = {
-      key: letter,
-      code: `Key${letter}`,
-      windowsVirtualKeyCode: letter.charCodeAt(0),
-      modifiers: 2 | 8,
-    };
-    await devtools.send("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      ...press,
-    });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...press });
-  };
+  const shortcut = (letter) =>
+    pressIn(devtools, letter, `Key${letter}`, letter.charCodeAt(0), 2 | 8);
   const railClick = (view) => mouseClick(evaluate, `[data-rail=${view}]`);
   const openView = () =>
     evaluate(
@@ -552,10 +543,7 @@ export async function keptLayouts({
     evaluate(`!!document.querySelector(${json(selector)})`);
   const clickOn = (selector) => mouseClick(evaluate, selector);
   const devtools = evaluate.devtools;
-  const key = async (spec) => {
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...spec });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...spec });
-  };
+  const key = (spec) => sendKey(devtools, spec);
   const ctrlK = {
     key: "k",
     code: "KeyK",
@@ -813,32 +801,13 @@ export async function tabsAndPanes({
   const clickOn = (selector) => mouseClick(evaluate, selector);
   const exists = (selector) =>
     evaluate(`!!document.querySelector(${json(selector)})`);
-  const press = async (key, code, windowsVirtualKeyCode, modifiers) => {
-    const event = { key, code, windowsVirtualKeyCode, modifiers };
-    await devtools.send("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      ...event,
-    });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-  };
+  const press = (key, code, windowsVirtualKeyCode, modifiers) =>
+    pressIn(devtools, key, code, windowsVirtualKeyCode, modifiers);
   const CTRL = 2;
   const SHIFT = 8;
   const nextTab = () => press("Tab", "Tab", 9, CTRL);
   const previousTab = () => press("Tab", "Tab", 9, CTRL | SHIFT);
-  const type = async (keys) => {
-    for (const char of keys) {
-      const key =
-        char === "\r"
-          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-          : { key: char };
-      await devtools.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        text: char,
-        ...key,
-      });
-      await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    }
-  };
+  const type = (keys) => typeKeys(devtools, keys);
   // Every tab, pane by pane: [{ pane, tabs: [{ id, name, state, selected }] }].
   const layout = () =>
     evaluate(`[...document.querySelectorAll(".pane")].map((pane) => ({
@@ -1588,54 +1557,11 @@ export async function multiSend({
     evaluate(`!!document.querySelector(${json(selector)})`);
   const CTRL = 2;
   const SHIFT = 8;
-  const pasteKeys = async () => {
-    const event = {
-      key: "V",
-      code: "KeyV",
-      windowsVirtualKeyCode: 86,
-      modifiers: CTRL | SHIFT,
-    };
-    await devtools.send("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      ...event,
-    });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-  };
-  const press = async (key, code, windowsVirtualKeyCode, modifiers) => {
-    const event = { key, code, windowsVirtualKeyCode, modifiers };
-    await devtools.send("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      ...event,
-    });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-  };
-  const toggleShortcut = async () => {
-    const event = {
-      key: "M",
-      code: "KeyM",
-      windowsVirtualKeyCode: 77,
-      modifiers: CTRL | SHIFT,
-    };
-    await devtools.send("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      ...event,
-    });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-  };
-  const type = async (keys) => {
-    for (const char of keys) {
-      const key =
-        char === "\r"
-          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-          : { key: char };
-      await devtools.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        text: char,
-        ...key,
-      });
-      await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    }
-  };
+  const pasteKeys = () => pressIn(devtools, "V", "KeyV", 86, CTRL | SHIFT);
+  const press = (key, code, windowsVirtualKeyCode, modifiers) =>
+    pressIn(devtools, key, code, windowsVirtualKeyCode, modifiers);
+  const toggleShortcut = () => pressIn(devtools, "M", "KeyM", 77, CTRL | SHIFT);
+  const type = (keys) => typeKeys(devtools, keys);
   // Each tab's id, state and multi-send marker, in order.
   const tabs = () =>
     evaluate(`[...document.querySelectorAll("[role=tab]")].map((tab) => ({

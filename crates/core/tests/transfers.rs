@@ -2198,6 +2198,61 @@ async fn a_cancelled_download_goes_on_from_its_part_file() {
     assert!(!part.exists());
 }
 
+/// A part that cannot be opened when its download goes on (another program
+/// holds it) is still there, and can be gone on from later.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_part_that_cannot_be_opened_is_still_offered() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    let (server, remote) = sftp_server().await;
+    // The file starts as a program, so that the part can be one that runs:
+    // nobody can write to it then, root neither.
+    let shell = fs::read("/bin/sh").unwrap();
+    let mut bytes = shell.clone();
+    bytes.extend(content(8 * MIB));
+    fs::write(remote.path().join("image.bin"), &bytes).unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local.path().join("image.bin");
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) = transfers.add(
+        HOST,
+        Transfer::download("/image.bin", &target).keep_part(true),
+    );
+    moving(&mut watch).await;
+    transfers.cancel(id);
+    let Outcome::Cancelled { partial } = outcome(watch).await else {
+        panic!("not cancelled")
+    };
+    let part = PathBuf::from(kept(&partial));
+    server.sftp_quirks().release();
+    fs::write(&part, &shell).unwrap();
+    fs::set_permissions(&part, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut running = std::process::Command::new(&part)
+        .arg0("sh")
+        .args(["-c", "read line"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let (again, watch) = transfers.resume(id).unwrap();
+    let ended = outcome(watch).await;
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let Outcome::Failed { error, partial } = ended else {
+        panic!("not failed")
+    };
+    assert!(matches!(error, TransferError::Local { .. }), "{error:?}");
+    assert_eq!(PathBuf::from(kept(&partial)), part);
+
+    let (_, watch) = transfers.resume(again).unwrap();
+    done(outcome(watch).await);
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+}
+
 #[tokio::test]
 async fn a_download_cut_by_the_link_goes_on_after_the_host_is_linked_again() {
     let (server, remote) = sftp_server().await;

@@ -15,7 +15,7 @@ use enodix_core::schedule::{scheduling_for, SchedulingPlace};
 use enodix_core::update::InstallKind;
 
 use crate::credentials::{local_folder, PRODUCT, TEST_RUN_OPTION};
-use crate::{print, unknown_option, Failure, NAME};
+use crate::{confirmed, print, Failure, NAME};
 
 /// Where a test run (`--test-run`) keeps the task files it stands for the
 /// system's scheduler with, in the data folder.
@@ -24,15 +24,7 @@ pub const TEST_TASKS_FOLDER: &str = "test-scheduled-tasks";
 /// `unregister-schedules [--yes]`; a test run never reaches the system's
 /// scheduler: it removes the files in [`TEST_TASKS_FOLDER`] instead.
 pub fn unregister(args: &[String], test_run: bool) -> Result<(), Failure> {
-    let confirmed = match args {
-        [] => false,
-        [yes] if yes == "--yes" => true,
-        [yes, extra, ..] if yes == "--yes" => {
-            return Err(Failure::Usage(format!("unexpected argument {extra:?}")))
-        }
-        [option, ..] if option.starts_with('-') => return Err(unknown_option(option)),
-        [extra, ..] => return Err(Failure::Usage(format!("unexpected argument {extra:?}"))),
-    };
+    let confirmed = confirmed(args)?;
     if ScriptTargets::from_environment().is_some() {
         return Err(Failure::Error(
             "this runs for a script job, and removes no scheduled task".into(),

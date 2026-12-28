@@ -405,6 +405,33 @@ fn a_workspace_opened_while_the_tabs_are_kept_is_offered_its_own() {
     assert_eq!(offered(&app), json!(["first", "second"]));
 }
 
+/// The last workspace takes its time as the app starts, and the user opens
+/// another meanwhile: that one stays.
+#[test]
+fn a_workspace_reopened_late_does_not_replace_the_one_opened_meanwhile() {
+    let (app, _, temp) = opened();
+    let other = temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("core-sw1.yaml"), "address: 192.0.2.9\n").unwrap();
+    let state = app.data_folder().join("state.yaml");
+    let kept = fs::read(&state).unwrap();
+    fs::remove_file(&state).unwrap();
+    file_that_does_not_answer(&state);
+
+    let main = app.main_thread();
+    let reopening = main.send("workspace_restore", json!({}));
+    let mut disk = once_read(&state);
+    fs::remove_file(&state).unwrap();
+    fs::write(&state, &kept).unwrap();
+    let shown = app.open_workspace(&other);
+    disk.write_all(&kept).unwrap();
+    drop(disk);
+
+    let late = answer_of("workspace_restore", &reopening).expect("it answers");
+    assert_eq!(late, Value::Null);
+    assert_eq!(app.workspace_answers()["root"], shown["root"]);
+}
+
 #[test]
 fn kept_layouts_are_read_beside_the_window() {
     let (app, _, _temp) = opened();

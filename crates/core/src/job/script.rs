@@ -278,16 +278,10 @@ impl Runner {
         self.state(state.clone());
         let report = JobReport {
             hosts: vec![HostResult {
-                id: self.id.clone(),
-                name: self.name.clone(),
-                state,
                 output: std::mem::take(&mut self.output.text),
-                backup: None,
                 exit_status,
                 facts,
-                bytes: None,
-                fetched: None,
-                login_warnings: Vec::new(),
+                ..HostResult::ended(self.id.clone(), self.name.clone(), state)
             }],
             file: None,
             logins: Vec::new(),
@@ -511,12 +505,7 @@ fn read_pipe(mut stream: impl Read + Send + 'static, sender: std_mpsc::SyncSende
 /// the job's hosts). Windows' temporary folder is the user's own already.
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)?.write_all(bytes)
+    crate::private::new_file(fs::OpenOptions::new().write(true).create_new(true))
+        .open(path)?
+        .write_all(bytes)
 }

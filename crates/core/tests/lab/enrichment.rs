@@ -86,7 +86,7 @@ pub async fn check(lab: &Lab) -> Result<Checked, Outcome> {
         .filter(|device| device.only.is_none())
         .filter_map(|device| {
             let definition = built_in.platform(device.definition.as_deref()?)?;
-            Some((device, napalm_driver(definition)?))
+            Some((device, napalm_driver(definition).ok()?))
         })
         .collect();
     let mut checked = Checked::default();
@@ -98,7 +98,7 @@ pub async fn check(lab: &Lab) -> Result<Checked, Outcome> {
             ));
         } else if !supported.iter().any(|(d, _)| d.name == device.name) {
             checked.notes.push(format!(
-                "{}: no NAPALM driver for its platform, not checked",
+                "{}: no NAPALM driver that checks the host key for its platform, not checked",
                 device.name
             ));
         }

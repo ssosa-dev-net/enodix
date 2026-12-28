@@ -7,14 +7,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use enodix_core::files::{BrowserId, FolderStarted, HandOut, HandOutError, HandedOut, Piece};
+use enodix_core::files::{BrowserId, HandOut, HandOutError, HandedOut, Piece};
 use tauri::ipc::Channel;
 use tauri::Manager;
 use tokio::sync::{watch, OnceCell};
 use tokio::time::Instant;
 
 use super::{DragNews, Dragged};
-use crate::files::{forward, FileTabs, TransferUpdate};
+use crate::files::{forward, forward_folder, FileTabs, TransferUpdate};
 use crate::AppHandle;
 
 /// How long a program may keep the drop unanswered as it waits for the files,
@@ -224,16 +224,10 @@ impl Handing {
             Ok(HandedOut::Files(added)) => DragNews::Files {
                 added: forward(added, self.on_update.clone()),
             },
-            Ok(HandedOut::Folder(started, watches)) => {
-                let added = started.added.iter().cloned().zip(watches).collect();
-                DragNews::Folder {
-                    name: self.folder.clone().unwrap_or_default(),
-                    started: FolderStarted {
-                        added: forward(added, self.on_update.clone()),
-                        ..started
-                    },
-                }
-            }
+            Ok(HandedOut::Folder(started, watches)) => DragNews::Folder {
+                name: self.folder.clone().unwrap_or_default(),
+                started: forward_folder(started, watches, self.on_update.clone()),
+            },
         };
         let _ = self.on_news.send(news);
     }

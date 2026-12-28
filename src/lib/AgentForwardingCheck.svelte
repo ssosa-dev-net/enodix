@@ -51,7 +51,7 @@
 
 <div class="overlay">
   <div
-    class="card"
+    class="question-card"
     bind:this={card}
     data-card-held={hold.held || undefined}
     {@attach hold.guard}
@@ -100,40 +100,8 @@
 </div>
 
 <style>
-  .overlay {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    padding: var(--space-6);
-    background: var(--backdrop);
-    overflow: auto;
-  }
-
-  .card {
-    width: min(30rem, 100%);
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
-  }
-
-  .card:focus {
+  .question-card:focus {
     outline: none;
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    overflow-wrap: anywhere;
-  }
-
-  p {
-    margin: 0;
-    font-size: var(--text-sm);
   }
 
   .hint {
@@ -146,10 +114,7 @@
   }
 
   .actions {
-    display: flex;
     flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 
   button.warning {

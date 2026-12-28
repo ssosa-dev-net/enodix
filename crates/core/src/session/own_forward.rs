@@ -443,7 +443,7 @@ impl OwnForwards {
             Store::Memory(memory) => *memory = kept,
             Store::File(file) => {
                 let text = serde_json::to_string_pretty(&kept).map_err(io::Error::other)?;
-                super::agent_approval::write_atomically(file, &text)?;
+                crate::known_hosts::write_atomically(file, &text)?;
             }
         }
         Ok(result)
@@ -540,10 +540,7 @@ pub(super) fn route_of(workspace: &Workspace, host: &ResolvedHost) -> String {
         proxy_login: text(&first.settings.proxy_login),
     };
     let json = serde_json::to_string(&route).unwrap_or_default();
-    Sha256::digest(json.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::logging::hex(Sha256::digest(json.as_bytes()))
 }
 
 /// What [`route_of`] digests.

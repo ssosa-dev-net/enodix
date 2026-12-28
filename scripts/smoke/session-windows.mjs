@@ -12,9 +12,7 @@ import {
   checkOwnFrame,
   closePreferences,
   closeWithButton,
-  connectTarget,
   connectWindow,
-  evaluateIn,
   fail,
   foldedToolEntries,
   mouseClick,
@@ -22,7 +20,6 @@ import {
   narrowFrame,
   openPreferences,
   openRoot,
-  pageTargets,
   paletteChoose,
   paneTool,
   pressIn,
@@ -37,6 +34,7 @@ import {
   systemSshOnPath,
   systemSshRuns,
   tabsIn,
+  typeKeys,
   until,
   windowCommand,
   windowOpen,
@@ -359,21 +357,7 @@ export async function reconnectInSessionWindow({ evaluate, step }) {
     await there(
       `document.querySelector(${JSON.stringify(`${SHOWN_SESSION} .terminal textarea`)}).focus()`,
     );
-    for (const char of "drop\r") {
-      const key =
-        char === "\r"
-          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-          : { key: char };
-      await window.devtools.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        text: char,
-        ...key,
-      });
-      await window.devtools.send("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        ...key,
-      });
-    }
+    await typeKeys(window.devtools, "drop\r");
     await until("the countdown in the session window", () =>
       there(
         `!!document.querySelector(${JSON.stringify(`${SHOWN_SESSION} [data-auto-reconnect]`)})`,
@@ -407,6 +391,23 @@ export async function reconnectInSessionWindow({ evaluate, step }) {
 /** How long the app's connections are watched after a page crashed (#447). */
 const CRASH_WATCHED_MS = 15_000;
 
+/** The tab of lab-r9 back in the main window, connected: none of `known`,
+ * the ids of the tabs there before. */
+function backInMain(evaluate, known) {
+  return until("lab-r9 in the main window, connected", async () =>
+    (await tabsIn(evaluate)).find(
+      (each) =>
+        !known.has(each.id) &&
+        each.name === "lab-r9" &&
+        each.state === "connected",
+    ),
+  ).catch(async (error) =>
+    fail(
+      `${error.message}: the main window shows ${JSON.stringify(await tabsIn(evaluate))}`,
+    ),
+  );
+}
+
 /**
  * A session window whose page crashes while the window stays open (#89):
  * after closingSessionWindows (lab-r9 connected in the main window).
@@ -418,20 +419,6 @@ const CRASH_WATCHED_MS = 15_000;
  */
 export async function crashedSessionWindow({ evaluate, devtools, step }) {
   const CTRL = 2;
-  const typeIn = async (client, text) => {
-    for (const char of text) {
-      const key =
-        char === "\r"
-          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-          : { key: char };
-      await client.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        text: char,
-        ...key,
-      });
-      await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    }
-  };
   const focusShown = (target) =>
     target(
       `document.querySelector(${JSON.stringify(`${SHOWN_SESSION} .terminal textarea`)}).focus()`,
@@ -454,7 +441,7 @@ export async function crashedSessionWindow({ evaluate, devtools, step }) {
     const known = new Set((await tabsIn(evaluate)).map((each) => each.id));
     const window = await moveToNewWindow(evaluate, "lab-r9");
     await focusShown(window.evaluate);
-    await typeIn(window.devtools, typed);
+    await typeKeys(window.devtools, typed);
     await until(`${shows} in the session window`, async () =>
       shows.test(await screenOf(window.evaluate, SHOWN_SESSION)),
     );
@@ -464,20 +451,7 @@ export async function crashedSessionWindow({ evaluate, devtools, step }) {
       async () => !(await windowOpen(window.label)),
     );
     window.devtools.close();
-    const arrived = await until(
-      "lab-r9 in the main window, connected",
-      async () =>
-        (await tabsIn(evaluate)).find(
-          (each) =>
-            !known.has(each.id) &&
-            each.name === "lab-r9" &&
-            each.state === "connected",
-        ),
-    ).catch(async (error) =>
-      fail(
-        `${error.message}: the main window shows ${JSON.stringify(await tabsIn(evaluate))}`,
-      ),
-    );
+    const arrived = await backInMain(evaluate, known);
     const slot = `.slot[data-tab="${arrived.id}"]`;
     await mouseClick(evaluate, `[data-tab-bar] [data-tab="${arrived.id}"]`);
     await until("lab-r9 shown", () =>
@@ -508,7 +482,7 @@ export async function crashedSessionWindow({ evaluate, devtools, step }) {
   if (lines.some((line) => line.includes("before-crash")))
     fail("the crashed window's output reached the main window");
   await focusShown(evaluate);
-  await typeIn(devtools, "later 0 after-crash\r");
+  await typeKeys(devtools, "later 0 after-crash\r");
   await until("typing after the crash", async () =>
     /(^|\n|\$ )after-crash\s*(\n|$)/.test(await screenOf(evaluate, slot)),
   );
@@ -559,20 +533,6 @@ const HUNG_AFTER_MS = 12_000;
  */
 export async function hungSessionWindow({ evaluate, devtools, step }) {
   const json = (value) => JSON.stringify(value);
-  const typeIn = async (client, text) => {
-    for (const char of text) {
-      const key =
-        char === "\r"
-          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-          : { key: char };
-      await client.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        text: char,
-        ...key,
-      });
-      await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    }
-  };
   const focusShown = (target) =>
     target(
       `document.querySelector(${json(`${SHOWN_SESSION} .terminal textarea`)}).focus()`,
@@ -596,7 +556,7 @@ export async function hungSessionWindow({ evaluate, devtools, step }) {
   const window = await moveToNewWindow(evaluate, "lab-r9");
   const id = Number(window.label.replace("session-", ""));
   await focusShown(window.evaluate);
-  await typeIn(window.devtools, "later 0 before-hang\r");
+  await typeKeys(window.devtools, "later 0 before-hang\r");
   await until("before-hang in the session window", async () =>
     /(^|\n|\$ )before-hang\s*(\n|$)/.test(
       await screenOf(window.evaluate, SHOWN_SESSION),
@@ -639,7 +599,7 @@ export async function hungSessionWindow({ evaluate, devtools, step }) {
     async () => !(await notice()),
   );
   await focusShown(window.evaluate);
-  await typeIn(window.devtools, "later 0 recovered\r");
+  await typeKeys(window.devtools, "later 0 recovered\r");
   await until("typing in the recovered window", async () =>
     /(^|\n|\$ )recovered\s*(\n|$)/.test(
       await screenOf(window.evaluate, SHOWN_SESSION),
@@ -662,20 +622,7 @@ export async function hungSessionWindow({ evaluate, devtools, step }) {
     async () => (await listed()).length === 0,
   );
   window.devtools.close();
-  const arrived = await until(
-    "lab-r9 in the main window, connected",
-    async () =>
-      (await tabsIn(evaluate)).find(
-        (each) =>
-          !known.has(each.id) &&
-          each.name === "lab-r9" &&
-          each.state === "connected",
-      ),
-  ).catch(async (error) =>
-    fail(
-      `${error.message}: the main window shows ${json(await tabsIn(evaluate))}`,
-    ),
-  );
+  const arrived = await backInMain(evaluate, known);
   const slot = `.slot[data-tab="${arrived.id}"]`;
   await mouseClick(evaluate, `[data-tab-bar] [data-tab="${arrived.id}"]`);
   await until("lab-r9 shown", () =>
@@ -699,7 +646,7 @@ export async function hungSessionWindow({ evaluate, devtools, step }) {
   )
     fail("the hung window's session is still counted in a session window");
   await focusShown(evaluate);
-  await typeIn(devtools, "later 0 after-hang\r");
+  await typeKeys(devtools, "later 0 after-hang\r");
   await until("typing after the hang", async () =>
     /(^|\n|\$ )after-hang\s*(\n|$)/.test(await screenOf(evaluate, slot)),
   );
@@ -767,20 +714,6 @@ export async function tabsDraggedBetweenWindows({ evaluate, devtools, step }) {
     await mouse("mouseMoved", to, held);
     return () => mouse("mouseReleased", to, { button: "left", clickCount: 1 });
   };
-  const typeIn = async (client, text) => {
-    for (const char of text) {
-      const key =
-        char === "\r"
-          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-          : { key: char };
-      await client.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        text: char,
-        ...key,
-      });
-      await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    }
-  };
   /** The whole buffer: what went along with the tab. */
   const text = (page, tab) =>
     page(`(() => {
@@ -795,7 +728,7 @@ export async function tabsDraggedBetweenWindows({ evaluate, devtools, step }) {
     await window.evaluate(
       `document.querySelector('.slot[data-tab="${tab}"] .terminal textarea').focus()`,
     );
-    await typeIn(window.devtools, `later 0 ${word}\r`);
+    await typeKeys(window.devtools, `later 0 ${word}\r`);
     await until(`${word} answered`, async () =>
       said(word).test(await text(window.evaluate, tab)),
     );
@@ -1192,40 +1125,7 @@ export async function safetyInSessionWindows({
       name: tab.querySelector("[data-tab-name]")?.textContent ?? "",
     }))`);
   const press = (client, key, code, windowsVirtualKeyCode, modifiers = 0) =>
-    (async () => {
-      const event = { key, code, windowsVirtualKeyCode, modifiers };
-      await client.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        ...event,
-      });
-      await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-    })();
-  const typeIn = async (client, text) => {
-    for (const char of text) {
-      const key =
-        char === "\r"
-          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-          : { key: char };
-      await client.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        text: char,
-        ...key,
-      });
-      await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    }
-  };
-  const sessionLabels = async () => {
-    const labels = [];
-    for (const target of await pageTargets()) {
-      const client = await connectTarget(target);
-      const label = await evaluateIn(client)(
-        "window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label ?? null",
-      ).catch(() => null);
-      client.close();
-      if (label?.startsWith("session-")) labels.push(label);
-    }
-    return labels;
-  };
+    pressIn(client, key, code, windowsVirtualKeyCode, modifiers);
   const shown = SHOWN_SESSION;
 
   const prod = (await tabs()).find((tab) => tab.name === "prod-r1");
@@ -1235,10 +1135,10 @@ export async function safetyInSessionWindows({
   await until("prod-r1 shown", () =>
     exists(`.slot[data-tab="${prod.id}"][data-active]`),
   );
-  const before = new Set(await sessionLabels());
+  const before = new Set(await sessionWindowLabels());
   await sessionAction(evaluate, "open-in-window", shown);
   const label = await until("the new session window", async () =>
-    (await sessionLabels()).find((each) => !before.has(each)),
+    (await sessionWindowLabels()).find((each) => !before.has(each)),
   );
   const window = await connectWindow(label);
   const there = window.evaluate;
@@ -1432,7 +1332,7 @@ export async function safetyInSessionWindows({
     // A reconnect there asks about the host key there (it was forgotten).
     writeFileSync(knownHosts, "");
     await focusThere();
-    await typeIn(window.devtools, "drop\r");
+    await typeKeys(window.devtools, "drop\r");
     await until("the session closed there", () =>
       there(`!!document.querySelector("${shown} [data-session-ended]")`),
     );
@@ -1528,28 +1428,9 @@ function sessionWindowTools({ evaluate, devtools }) {
   const CTRL = 2;
   const SHIFT = 8;
   const keysOn = (client) => ({
-    async press(key, code, windowsVirtualKeyCode, modifiers = 0) {
-      const event = { key, code, windowsVirtualKeyCode, modifiers };
-      await client.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        ...event,
-      });
-      await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-    },
-    async type(text) {
-      for (const char of text) {
-        const key =
-          char === "\r"
-            ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-            : { key: char };
-        await client.send("Input.dispatchKeyEvent", {
-          type: "keyDown",
-          text: char,
-          ...key,
-        });
-        await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-      }
-    },
+    press: (key, code, windowsVirtualKeyCode, modifiers = 0) =>
+      pressIn(client, key, code, windowsVirtualKeyCode, modifiers),
+    type: (text) => typeKeys(client, text),
   });
   const main = keysOn(devtools);
   const moveShortcut = (keys) => keys.press("N", "KeyN", 78, CTRL | SHIFT);

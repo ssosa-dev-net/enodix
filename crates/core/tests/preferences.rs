@@ -123,6 +123,51 @@ fn an_unreadable_file_gives_the_defaults() {
 }
 
 #[test]
+fn saving_over_a_damaged_file_keeps_every_copy_aside() {
+    let data = TempDir::new().unwrap();
+    let file = data.path().join("preferences.yaml");
+    let damaged: [&[u8]; 2] = [b"font_size: 15\ntheme: [", b"font_family: Fira\xff\n"];
+    for text in damaged {
+        fs::write(&file, text).unwrap();
+        assert_eq!(Preferences::load(data.path()), Preferences::default());
+        Preferences::default().save(data.path()).unwrap();
+    }
+
+    let mut kept: Vec<Vec<u8>> = fs::read_dir(data.path())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("preferences.yaml.damaged-")
+        })
+        .map(|entry| fs::read(entry.path()).unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, [damaged[1], damaged[0]]);
+}
+
+/// A file that is there but cannot be read (here a link to itself) is not
+/// taken for no file.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_now_is_not_replaced() {
+    let data = TempDir::new().unwrap();
+    let file = data.path().join("preferences.yaml");
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+
+    assert_eq!(Preferences::load(data.path()), Preferences::default());
+    let error = Preferences::try_load(data.path()).unwrap_err();
+    assert!(error.to_string().contains("preferences.yaml"), "{error}");
+    let error = Preferences::default().save(data.path()).unwrap_err();
+
+    assert!(error.to_string().contains("preferences.yaml"), "{error}");
+    assert!(fs::symlink_metadata(&file).unwrap().is_symlink());
+    assert_eq!(fs::read_dir(data.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn out_of_range_values_are_brought_into_range() {
     let preferences = Preferences {
         font_family: "   ".into(),

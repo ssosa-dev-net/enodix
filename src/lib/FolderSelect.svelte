@@ -1,7 +1,7 @@
 <script lang="ts">
   // The folder a job runs on, chosen beside the button that starts it (the
   // Jobs and the Backups views); "" is the whole workspace.
-  import type { Folder } from "./workspace";
+  import { allFolders, type Folder } from "./workspace";
 
   interface Props {
     tree: Folder;
@@ -12,11 +12,7 @@
 
   let { tree, value = $bindable(), name, label }: Props = $props();
 
-  /** Every folder below `folder`, itself first. */
-  function folders(folder: Folder): Folder[] {
-    return [folder, ...folder.folders.flatMap(folders)];
-  }
-  const all = $derived(folders(tree));
+  const all = $derived(allFolders(tree));
 
   // The folder is gone: back to the whole workspace, as the list shows.
   $effect(() => {

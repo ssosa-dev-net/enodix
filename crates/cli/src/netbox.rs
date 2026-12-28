@@ -18,20 +18,21 @@
 //! Stdout is one JSON document (`format` 1); a summary and every problem go
 //! to stderr.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use enodix_core::app_state::resolved_path;
 use enodix_core::credentials::{LoginPlaces, Secrets};
 use enodix_core::import::netbox::{
     visible, Flavor, NetBoxApply, NetBoxFilters, NetBoxPreview, NetBoxQuery, NetBoxSync,
 };
 use enodix_core::import::{ImportReport, PreviewOutcome};
 use enodix_core::job::script::ScriptTargets;
-use enodix_core::workspace::Workspace;
 use serde::Serialize;
 
-use crate::credentials::open_store;
-use crate::{option_and_value, option_value, print, unknown_option, Failure, END_OF_OPTIONS, NAME};
+use crate::credentials::{open_store, open_workspace};
+use crate::{
+    option_and_value, option_value, print_pretty, set_once, unknown_option, Failure,
+    END_OF_OPTIONS, NAME,
+};
 
 /// The version of the JSON document's format.
 const FORMAT: u32 = 1;
@@ -63,8 +64,7 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             "netbox cannot run from a script job: it writes hosts into the workspace".into(),
         ));
     }
-    let mut workspace = Workspace::open(resolved_path(Path::new(options.workspace)))
-        .map_err(|error| Failure::Error(error.to_string()))?;
+    let mut workspace = open_workspace(options.workspace)?;
     if workspace.folder(options.folder).is_none() {
         return Err(Failure::Error(format!(
             "the folder {:?} is not in this workspace",
@@ -212,10 +212,7 @@ struct NotFollowed<'a> {
 }
 
 fn show(value: &impl Serialize) -> Result<(), Failure> {
-    let mut json = serde_json::to_string_pretty(value)
-        .map_err(|error| Failure::Error(format!("cannot write the answer: {error}")))?;
-    json.push('\n');
-    print(&json)
+    print_pretty(value, "answer")
 }
 
 /// What makes an apply follow the `count` renames that `apply` (`None`: a
@@ -422,13 +419,6 @@ fn parse(args: &[String]) -> Result<Options<'_>, Failure> {
             expect_digest: expect_digest.map(str::to_string),
         },
     })
-}
-
-fn set_once<'a>(slot: &mut Option<&'a str>, option: &str, value: &'a str) -> Result<(), Failure> {
-    if slot.replace(value).is_some() {
-        return Err(Failure::Usage(format!("{option} given twice")));
-    }
-    Ok(())
 }
 
 fn need<'a>(value: Option<&'a str>, what: &str) -> Result<&'a str, Failure> {

@@ -87,8 +87,18 @@ export interface DialogRequest {
   onconfirm: (values: Record<string, string>) => Promise<string | null>;
 }
 
+/** The open workspace: always replaced whole, never changed in place, so a
+ * change inside it is not followed. Following it costs with thousands of
+ * hosts. */
+let openWorkspace = $state.raw<WorkspaceView | null>(null);
+
 export const inventory = $state({
-  workspace: null as WorkspaceView | null,
+  get workspace() {
+    return openWorkspace;
+  },
+  set workspace(workspace) {
+    openWorkspace = workspace;
+  },
   /** Why the workspace could not be opened, if it could not. */
   openError: null as string | null,
   /** Why the last edit failed, if it did: in the Hosts and Snippets views,
@@ -172,6 +182,22 @@ const hostsMovedListeners = new Set<HostsMovedListener>();
 export function onHostsMoved(listener: HostsMovedListener): () => void {
   hostsMovedListeners.add(listener);
   return () => hostsMovedListeners.delete(listener);
+}
+
+type HostsDeletedListener = (
+  gone: (id: string) => boolean,
+  root: WorkspaceRoot,
+) => void;
+const hostsDeletedListeners = new Set<HostsDeletedListener>();
+
+/**
+ * Calls `listener` after every delete made here, with whether a host id was
+ * among what went, and the workspace's root: a new host that takes the id is
+ * another one. Returns the unsubscribe function.
+ */
+export function onHostsDeleted(listener: HostsDeletedListener): () => void {
+  hostsDeletedListeners.add(listener);
+  return () => hostsDeletedListeners.delete(listener);
 }
 
 /**
@@ -699,9 +725,10 @@ export function clickHost(
 function keepSelectedIn(tree: Folder) {
   const several = inventory.several;
   if (several.length === 0) return;
-  const left = several.filter((id) => api.findHost(tree, id));
+  const there = new Set(api.allHosts(tree).map((host) => host.id));
+  const left = several.filter((id) => there.has(id));
   if (left.length !== several.length) selectHosts(left);
-  if (anchor !== null && !api.findHost(tree, anchor)) anchor = null;
+  if (anchor !== null && !there.has(anchor)) anchor = null;
 }
 
 export function selectedHost(): Host | null {
@@ -1389,18 +1416,20 @@ function relocated(from: string, relocation: api.Relocated<string>) {
   const root = relocation.workspace.root;
   const shown = inventory.workspace?.root === root;
   if (shown) moved(from, to);
-  if (relocation.moved.length > 0) {
-    for (const listener of hostsMovedListeners)
-      listener(relocation.moved, root);
-  }
-  if (!shown) return;
+  tellMoved(relocation);
+  if (shown) reportMove(relocation, to);
+}
+
+function tellMoved({ moved, workspace }: api.Relocated<unknown>) {
+  if (moved.length === 0) return;
+  for (const listener of hostsMovedListeners) listener(moved, workspace.root);
+}
+
+function reportMove(relocation: api.Relocated<unknown>, item: string) {
+  const { left, notRewritten } = relocation;
   inventory.moveReport =
-    relocation.left.length > 0 || relocation.notRewritten.length > 0
-      ? {
-          item: to,
-          left: relocation.left,
-          notRewritten: relocation.notRewritten,
-        }
+    left.length > 0 || notRewritten.length > 0
+      ? { item, left, notRewritten }
       : null;
 }
 
@@ -1454,17 +1483,20 @@ export function canMoveInto(item: Item, folder: string) {
   );
 }
 
+/** The folders of `tree` to choose from, the root first. */
+const folderOptions = (tree: Folder) =>
+  api.allFolders(tree).map(({ path }) => ({
+    value: path,
+    label: path === "" ? `${tree.name} (top)` : path,
+  }));
+
 export function move(item: Item) {
   const workspace = workspaceHere();
   const tree = inventory.workspace?.tree;
   if (!tree) return;
-  const options = api
-    .allFolders(tree)
-    .filter((folder) => canMoveInto(item, folder.path))
-    .map((folder) => ({
-      value: folder.path,
-      label: folder.path === "" ? `${tree.name} (top)` : folder.path,
-    }));
+  const options = folderOptions(tree).filter(({ value }) =>
+    canMoveInto(item, value),
+  );
   if (options.length === 0) {
     inventory.editError = `There is no other folder to move ${itemName(item)} to.`;
     return;
@@ -1480,14 +1512,15 @@ export function move(item: Item) {
   };
 }
 
-function afterDelete(path: string) {
+function afterDelete(workspace: WorkspaceRoot, path: string) {
+  const gone = (at: string) => at === path || at.startsWith(`${path}/`);
   const selected = inventory.selected;
-  if (
-    selected &&
-    (itemPath(selected) === path || itemPath(selected).startsWith(`${path}/`))
-  ) {
-    inventory.selected = null;
-  }
+  if (selected && gone(itemPath(selected))) inventory.selected = null;
+  tellDeleted(gone, workspace);
+}
+
+function tellDeleted(gone: (id: string) => boolean, workspace: WorkspaceRoot) {
+  for (const listener of hostsDeletedListeners) listener(gone, workspace);
 }
 
 /** Where what is deleted goes, said in each question before a delete. */
@@ -1523,7 +1556,7 @@ export function remove(item: Item) {
       onconfirm: () =>
         inDialogQueued(async () => {
           apply(await api.deleteHost(workspace, await shown));
-          afterDelete(item.id);
+          afterDelete(workspace, item.id);
         }),
     };
     return;
@@ -1540,7 +1573,7 @@ export function remove(item: Item) {
     const answer = await api.deleteFolder(workspace, await shown, confirmed);
     if (answer.kind === "deleted") {
       apply({ workspace: answer.workspace, result: null });
-      afterDelete(item.path);
+      afterDelete(workspace, item.path);
       return null;
     }
     // The window, being closed, stays open for what is said or asked now.
@@ -1593,11 +1626,16 @@ function thenAsk(asked: DialogRequest | null, request: DialogRequest) {
   setTimeout(() => (inventory.dialog = request), 0);
 }
 
-/** The host's name for lists, or its id when the tree has no such host. */
-function hostLabel(id: string): string {
+/** The hosts' names for lists; for one the tree does not have, its id. */
+function hostLabels(ids: string[]): string[] {
   const tree = inventory.workspace?.tree;
-  const host = tree ? api.findHost(tree, id) : null;
-  return host && host.name !== id ? `${host.name} (${id})` : id;
+  const names = new Map(
+    tree ? api.allHosts(tree).map(({ id, name }) => [id, name]) : [],
+  );
+  return ids.map((id) => {
+    const name = names.get(id) ?? id;
+    return name !== id ? `${name} (${id})` : id;
+  });
 }
 
 function countOf(count: number): string {
@@ -1679,7 +1717,7 @@ export async function connectHosts(
       const shown = inventory.workspace?.root ?? null;
       if (shown !== workspace) {
         inventory.editError = belongsElsewhere(
-          `${hostLabel(id)}, not connected yet,`,
+          `${hostLabels([id])[0]}, not connected yet,`,
           workspace,
           shown,
         );
@@ -1697,7 +1735,7 @@ export async function connectHosts(
     }
     if (needLogin.length > 0) {
       said.push(
-        `Not opened, because their credentials must be asked: ${needLogin.map(hostLabel).join(", ")}. Connect to each on its own.`,
+        `Not opened, because their credentials must be asked: ${hostLabels(needLogin).join(", ")}. Connect to each on its own.`,
       );
     }
     if (said.length > 0) inventory.editError = said.join(" ");
@@ -1714,7 +1752,7 @@ export async function connectHosts(
         plan.production.length === 1
           ? "1 of the hosts is production:"
           : `${plan.production.length} of the hosts are production:`,
-      list: plan.production.map(hostLabel),
+      list: hostLabels(plan.production),
       fields: [],
       confirm: `Connect to ${countOf(plan.hosts.length)}`,
       danger: true,
@@ -1747,24 +1785,6 @@ export async function connectHosts(
   };
 }
 
-/** The settings that can be written to many hosts, as the core reads them. */
-const SETTING_LABELS: [api.ImportSetting, string][] = [
-  ["protocol", "Protocol"],
-  ["port", "Port"],
-  ["credential_profile", "Credential profile"],
-  ["jump_host", "Jump host"],
-  ["environment", "Environment"],
-  ["legacy_crypto", "Legacy crypto"],
-  ["terminal_type", "Terminal type"],
-  ["logging", "Logging"],
-  ["serial_port", "Serial port"],
-  ["baud_rate", "Baud rate"],
-  ["data_bits", "Data bits"],
-  ["parity", "Parity"],
-  ["stop_bits", "Stop bits"],
-  ["flow_control", "Flow control"],
-];
-
 /**
  * Writes one setting to each of the hosts `ids`: asks which and what
  * value, then lists the files that will change and asks to confirm.
@@ -1777,8 +1797,8 @@ export function editSettingOf(ids: string[]) {
       {
         name: "setting",
         label: "Setting",
-        value: SETTING_LABELS[0][0],
-        options: SETTING_LABELS.map(([value, label]) => ({ value, label })),
+        value: api.SETTING_LABELS[0][0],
+        options: api.SETTING_LABELS.map(([value, label]) => ({ value, label })),
       },
       {
         name: "value",
@@ -1804,7 +1824,7 @@ export function editSettingOf(ids: string[]) {
           );
         }
         const label =
-          SETTING_LABELS.find(([key]) => key === edit.setting)?.[1] ??
+          api.SETTING_LABELS.find(([key]) => key === edit.setting)?.[1] ??
           edit.setting;
         const files = plan.willChange.length === 1 ? "file" : "files";
         const untouched = plan.unchanged.length;
@@ -1840,10 +1860,7 @@ export function moveHostsOf(ids: string[]) {
   const workspace = workspaceHere();
   const tree = inventory.workspace?.tree;
   if (!tree) return;
-  const options = api.allFolders(tree).map((folder) => ({
-    value: folder.path,
-    label: folder.path === "" ? `${tree.name} (top)` : folder.path,
-  }));
+  const options = folderOptions(tree);
   inventory.dialog = {
     title: `Move ${countOf(ids.length)}`,
     fields: [
@@ -1852,7 +1869,7 @@ export function moveHostsOf(ids: string[]) {
     confirm: "Move",
     onconfirm: ({ folder }) =>
       inDialogQueued(async () => {
-        const selected = inventory.several;
+        const selected = selectedHostIds();
         const relocation = await api.moveHosts(workspace, ids, folder);
         apply(relocation);
         const root = relocation.workspace.root;
@@ -1863,22 +1880,16 @@ export function moveHostsOf(ids: string[]) {
           const to = new Map(
             relocation.moved.map((host) => [host.from, host.to]),
           );
-          selectHosts(selected.map((id) => to.get(id) ?? id));
-          for (const host of relocation.moved) moved(host.from, host.to);
+          // Unless the user selected something else meanwhile.
+          const others =
+            inventory.selected?.kind === "folder" ||
+            selectedHostIds().some((id) => !selected.includes(id));
+          if (!others) selectHosts(selected.map((id) => to.get(id) ?? id));
+          for (const id of to.values()) reveal(id);
         }
-        if (relocation.moved.length > 0) {
-          for (const listener of hostsMovedListeners)
-            listener(relocation.moved, root);
-        }
+        tellMoved(relocation);
         if (!shown) return;
-        inventory.moveReport =
-          relocation.left.length > 0 || relocation.notRewritten.length > 0
-            ? {
-                item: folder,
-                left: relocation.left,
-                notRewritten: relocation.notRewritten,
-              }
-            : null;
+        reportMove(relocation, folder);
         reportFailures("The move failed", relocation.result);
       }),
   };
@@ -1898,7 +1909,7 @@ export function removeHostsOf(ids: string[]) {
   inventory.dialog = {
     title: `Delete ${count}`,
     message: `Delete ${count}? Each goes to the recycle bin where that is possible; otherwise it cannot be brought back. Their files:`,
-    list: ids.map(hostLabel),
+    list: hostLabels(ids),
     fields: [],
     confirm: `Delete ${count}`,
     danger: true,
@@ -1907,6 +1918,8 @@ export function removeHostsOf(ids: string[]) {
         const hosts = (await shown) ?? [];
         const answer = apply(await api.deleteHosts(workspace, hosts));
         clearSelection();
+        const deleted = new Set(answer.deleted);
+        tellDeleted((id) => deleted.has(id), workspace);
         reportFailures("The files could not be deleted", answer.failed);
       }),
   };

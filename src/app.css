@@ -359,6 +359,89 @@ input[type="radio"]:focus-visible {
   max-width: 75ch;
 }
 
+/* A question the window or a pane asks: its card over a dimmed ground.
+   `window-backdrop` is the ground over the whole window, `overlay` the one
+   over a session's pane (`keys.ts` looks for that name too), and
+   `question-card` the box, with its title, its text and its buttons. All in
+   `:where`, so that whatever a component says of its own wins. */
+:where(.window-backdrop, .overlay) {
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--space-6);
+  background: var(--backdrop);
+}
+
+:where(.window-backdrop) {
+  position: fixed;
+}
+
+:where(.overlay) {
+  position: absolute;
+  overflow: auto;
+}
+
+:where(.question-card) {
+  width: min(30rem, 100%);
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  background: var(--dialog);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+}
+
+:where(.window-backdrop > .question-card) {
+  width: min(26rem, 100%);
+}
+
+:where(.question-card > h2) {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+:where(.question-card > p) {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+:where(.question-card > .actions) {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* A notice in the window's corner. The bottom ones are placed by
+   BottomNotices.svelte. In `:where` as above. */
+:where(.corner-notice) {
+  display: grid;
+  gap: var(--space-1-5);
+  padding: var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warning);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow);
+  font-size: var(--text-sm);
+}
+
+:where(.corner-notice > p) {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+:where(.corner-notice .title) {
+  font-weight: var(--weight-semibold);
+}
+
+:where(.corner-notice .actions) {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-1-5);
+}
+
 kbd {
   font-family: var(--font-ui);
   font-size: var(--text-xs);

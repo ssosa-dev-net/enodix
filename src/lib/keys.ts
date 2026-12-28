@@ -265,3 +265,14 @@ export function giveKeys(target: { focus(): void } | null | undefined) {
   focus(target);
   return true;
 }
+
+/** A question's `onkeydown`: Escape answers it with `run`, and goes no
+ * further (to the terminal under it, or to a dialog around it). */
+export function onEscape(run: () => void) {
+  return (event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    run();
+  };
+}

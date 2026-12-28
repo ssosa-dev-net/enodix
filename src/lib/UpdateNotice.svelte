@@ -32,7 +32,7 @@
 
 {#if offer}
   <aside
-    class="notice"
+    class="corner-notice"
     aria-live="polite"
     data-update={offer.action}
     data-update-version={offer.version}
@@ -97,26 +97,8 @@
 {/if}
 
 <style>
-  .notice {
-    /* In the bottom notices (BottomNotices.svelte), which place it. */
-    display: grid;
-    gap: var(--space-1-5);
-    padding: var(--space-3) var(--space-3);
-    background: var(--surface);
-    border: 1px solid var(--border);
+  .corner-notice {
     border-left: 3px solid var(--accent);
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow);
-    font-size: var(--text-sm);
-  }
-
-  p {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .title {
-    font-weight: var(--weight-semibold);
   }
 
   .detail,
@@ -139,9 +121,6 @@
   }
 
   .actions {
-    display: flex;
-    justify-content: flex-end;
     flex-wrap: wrap;
-    gap: var(--space-1-5);
   }
 </style>

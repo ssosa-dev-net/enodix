@@ -108,6 +108,17 @@
   const sending = draft.kind === "file";
   /** Whether it fetches a file from each host (fixed too). */
   const fetching = draft.kind === "fetch";
+  /** What the job does, before the hosts it does it to. */
+  const RUNS_ON =
+    enriching || finding
+      ? "Ask"
+      : scripting
+        ? "Run the script for"
+        : sending
+          ? "Send to"
+          : fetching
+            ? "Fetch from"
+            : "Run on";
   /** Whether it moves a file (sends or fetches): one file per host. */
   const filing = sending || fetching;
   const initialStep = initial?.step.kind === "snippet" ? initial.step : null;
@@ -260,7 +271,10 @@
   });
   let error = $state<string | null>(null);
   let busy = $state(false);
-  /** A jump host was logged in to while something else was under way. */
+  /** The times the plan was made with. */
+  let plannedTimes = $state(untrack(() => [quiet, longest]));
+  /** A jump host was logged in to, or a time changed, while something else
+   * was under way. */
   let planOnceMore = false;
 
   /** The running (or finished) job, kept beyond this tab. */
@@ -401,16 +415,26 @@
   }
 
   /** Plans with the answers so far; asks for missing variables first. */
-  function preflight() {
+  async function preflight() {
     space.stop();
-    return attempt(async () => {
+    if (busy) {
+      planOnceMore = true;
+      return;
+    }
+    await attempt(async () => {
+      const times = [quiet, longest];
       const planned = await planJob(
         workspace,
         target,
         jobStep(),
         settings,
         initial?.savedJob,
-      );
+      ).catch((reason) => {
+        // The plan shown is not what was asked for now.
+        refused = true;
+        throw reason;
+      });
+      plannedTimes = times;
       // The plan shown before is forgotten by the shell.
       showPlan(subject, planned.id);
       // A number the user changed is kept when planning again.
@@ -433,11 +457,7 @@
 
   /** "Log in now" to a jump host of the plan (#125): then the hosts behind
    * it count. Given up once the pre-flight is left. */
-  const jumpLogin = new JumpLogin(() => {
-    // Made without it, maybe, by a planning under way: once more after it.
-    if (busy) planOnceMore = true;
-    else void preflight();
-  });
+  const jumpLogin = new JumpLogin(() => void preflight());
   onDestroy(() => jumpLogin.giveUp());
   $effect(() => {
     if (step !== "preflight") untrack(() => jumpLogin.giveUp());
@@ -528,7 +548,6 @@
     if (approved) await preflight();
   }
 
-  /** Where a host's definition comes from, after its name. */
   /** What pre-flight says of a snippet host's error rule. */
   function errorRuleText(rule: ErrorRule | undefined): string {
     if (!rule) return "";
@@ -603,6 +622,8 @@
       plan.unapprovedPlatforms.length === 0 &&
       parallelValid &&
       timesValid &&
+      plannedTimes[0] === quiet &&
+      plannedTimes[1] === longest &&
       scriptOff === null &&
       !notAllowed &&
       (plan.production.length === 0 || productionConfirmed) &&
@@ -611,12 +632,13 @@
 
   /** The production hosts that will run, by name (their id if names clash). */
   function productionNames(plan: JobPlan): string[] {
+    const names = new Map(plan.hosts.map(({ id, name }) => [id, name]));
+    const times = new Map<string, number>();
+    for (const { name } of plan.hosts)
+      times.set(name, (times.get(name) ?? 0) + 1);
     return plan.production.map((id) => {
-      const host = plan.hosts.find((entry) => entry.id === id);
-      const name = host?.name ?? id;
-      const clash =
-        plan.hosts.filter((entry) => entry.name === name).length > 1;
-      return clash ? `${name} (${id})` : name;
+      const name = names.get(id) ?? id;
+      return (times.get(name) ?? 0) > 1 ? `${name} (${id})` : name;
     });
   }
 
@@ -661,6 +683,52 @@
       (step === "preflight" && !plan),
   );
 </script>
+
+{#snippet cancelRunning()}
+  {#if !finished && live !== null}
+    {@const id = live.id}
+    <button
+      type="button"
+      data-job="cancel"
+      onclick={() => cancelJob(id).catch((e) => (error = String(e)))}
+      >Cancel job</button
+    >
+  {/if}
+{/snippet}
+
+{#snippet openRun(run: string)}
+  <button
+    type="button"
+    data-job="view"
+    title="The kept run, with search, compare, save and run again"
+    onclick={() => {
+      openView("run", run);
+      close(true);
+    }}>Open run</button
+  >
+  <button
+    type="button"
+    data-job="detach"
+    title="Show the run in a window of its own; this tab closes"
+    onclick={() =>
+      detachRun(workspace, run).then(
+        () => close(true),
+        (reason) => (error = String(reason)),
+      )}>Open in window</button
+  >
+{/snippet}
+
+{#snippet closeTab(primary: boolean)}
+  <button
+    type="button"
+    class:primary
+    data-job="close"
+    title={finished
+      ? "Close this tab; the run is kept in Jobs"
+      : "Close this tab; the job goes on running (see Jobs)"}
+    onclick={() => close()}>Close tab</button
+  >
+{/snippet}
 
 {#snippet dismiss()}
   <button
@@ -1347,15 +1415,7 @@
           bind:checked={productionConfirmed}
         />
         <span>
-          {enriching || finding
-            ? "Ask"
-            : scripting
-              ? "Run the script for"
-              : sending
-                ? "Send to"
-                : fetching
-                  ? "Fetch from"
-                  : "Run on"}
+          {RUNS_ON}
           {plan.production.length === 1
             ? "the production host"
             : `${plan.production.length} production hosts`}:
@@ -1507,15 +1567,7 @@
         data-job="start"
         disabled={busy || !ready || (space.done && short === plan.hosts.length)}
         onclick={() => (space.done ? start() : begin())}
-        >{enriching || finding
-          ? "Ask"
-          : scripting
-            ? "Run the script for"
-            : sending
-              ? "Send to"
-              : fetching
-                ? "Fetch from"
-                : "Run on"}
+        >{RUNS_ON}
         {#if untrustedKeys > 0 && !space.done}
           {plan.hosts.length - untrustedKeys} of
         {/if}
@@ -1567,15 +1619,7 @@
       </details>
     </div>
     <div class="actions">
-      {#if !finished && live !== null}
-        {@const id = live.id}
-        <button
-          type="button"
-          data-job="cancel"
-          onclick={() => cancelJob(id).catch((e) => (error = String(e)))}
-          >Cancel job</button
-        >
-      {/if}
+      {@render cancelRunning()}
       {#if live !== null && enriching && finished}
         {@const run = live.run}
         <button
@@ -1591,35 +1635,9 @@
       {/if}
       {#if live !== null}
         {@const run = live.run}
-        <button
-          type="button"
-          data-job="view"
-          title="The kept run, with search, compare, save and run again"
-          onclick={() => {
-            openView("run", run);
-            close(true);
-          }}>Open run</button
-        >
-        <button
-          type="button"
-          data-job="detach"
-          title="Show the run in a window of its own; this tab closes"
-          onclick={() =>
-            detachRun(workspace, run).then(
-              () => close(true),
-              (reason) => (error = String(reason)),
-            )}>Open in window</button
-        >
+        {@render openRun(run)}
       {/if}
-      <button
-        type="button"
-        class:primary={finished && !enriching}
-        data-job="close"
-        title={finished
-          ? "Close this tab; the run is kept in Jobs"
-          : "Close this tab; the job goes on running (see Jobs)"}
-        onclick={() => close()}>Close tab</button
-      >
+      {@render closeTab(finished && !enriching)}
     </div>
   {:else if step === "running" && plan}
     <p class="note" data-job-progress data-finished={finished ? "" : undefined}>
@@ -1737,15 +1755,7 @@
       <BackupChecks hosts={plan.hosts.map(({ id }) => id)} />
     {/if}
     <div class="actions">
-      {#if !finished && live !== null}
-        {@const id = live.id}
-        <button
-          type="button"
-          data-job="cancel"
-          onclick={() => cancelJob(id).catch((e) => (error = String(e)))}
-          >Cancel job</button
-        >
-      {/if}
+      {@render cancelRunning()}
       {#if finding && finished}
         <button
           type="button"
@@ -1771,35 +1781,9 @@
             }}>Show as table</button
           >
         {/if}
-        <button
-          type="button"
-          data-job="view"
-          title="The kept run, with search, compare, save and run again"
-          onclick={() => {
-            openView("run", run);
-            close(true);
-          }}>Open run</button
-        >
-        <button
-          type="button"
-          data-job="detach"
-          title="Show the run in a window of its own; this tab closes"
-          onclick={() =>
-            detachRun(workspace, run).then(
-              () => close(true),
-              (reason) => (error = String(reason)),
-            )}>Open in window</button
-        >
+        {@render openRun(run)}
       {/if}
-      <button
-        type="button"
-        class:primary={finished && !finding}
-        data-job="close"
-        title={finished
-          ? "Close this tab; the run is kept in Jobs"
-          : "Close this tab; the job goes on running (see Jobs)"}
-        onclick={() => close()}>Close tab</button
-      >
+      {@render closeTab(finished && !finding)}
     </div>
   {/if}
 

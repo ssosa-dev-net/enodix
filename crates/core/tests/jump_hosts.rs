@@ -508,6 +508,43 @@ fn a_jump_host_named_by_its_host_name_is_reported_with_its_id() {
 }
 
 #[test]
+fn a_jump_host_s_name_is_known_as_the_workspace_is_now() {
+    let (temp, mut workspace) = workspace(&[
+        ("Site/bastion.yaml", host(22, "")),
+        ("Site/router.yaml", host(22, "jump_host: bastion\n")),
+    ]);
+    let named = |workspace: &Workspace| {
+        let router = workspace
+            .resolve_host(&HostId::new("Site/router.yaml"))
+            .unwrap();
+        match workspace.jump_chain(&router).unwrap_err() {
+            JumpChainError::Missing { named, .. } => named,
+            other => panic!("unexpected error {other:?}"),
+        }
+    };
+    let bastion = HostId::new("Site/bastion.yaml");
+    assert_eq!(named(&workspace), Some(bastion.clone()));
+
+    // Renamed away and back, ignoring case.
+    let gate = workspace.rename_host(&bastion, "gate").unwrap().to;
+    assert_eq!(named(&workspace), None);
+    let back = workspace.rename_host(&gate, "Bastion").unwrap().to;
+    assert_eq!(named(&workspace), Some(back.clone()));
+
+    // Two hosts of the name: neither is meant.
+    let second = workspace.create_host("", "bastion", "192.0.2.1").unwrap();
+    assert_eq!(named(&workspace), None);
+    let second = workspace.host(&second).unwrap().clone();
+    workspace.delete_host(&second).unwrap();
+    assert_eq!(named(&workspace), Some(back.clone()));
+
+    // Changed by another program.
+    fs::remove_file(temp.path().join("jumps").join(back.as_str())).unwrap();
+    workspace.refresh().unwrap();
+    assert_eq!(named(&workspace), None);
+}
+
+#[test]
 fn a_jump_host_missing_from_the_workspace_is_reported() {
     let (_temp, workspace) = workspace(&[
         ("Site/_folder.yaml", "jump_host: Site/gone.yaml\n".into()),

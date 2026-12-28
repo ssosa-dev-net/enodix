@@ -190,6 +190,25 @@ pub(super) fn forward(
         .collect()
 }
 
+/// [`forward`] for one transfer.
+fn forward_one(added: (Added, TransferWatch), on_update: Channel<TransferUpdate>) -> Added {
+    forward(vec![added], on_update).remove(0)
+}
+
+/// [`forward`] for the transfers of a started folder, `watches` in their
+/// order.
+pub(super) fn forward_folder(
+    started: FolderStarted,
+    watches: Vec<TransferWatch>,
+    on_update: Channel<TransferUpdate>,
+) -> FolderStarted {
+    let added = started.added.iter().cloned().zip(watches).collect();
+    FolderStarted {
+        added: forward(added, on_update),
+        ..started
+    }
+}
+
 /// Uploads the local files `paths` into `folder` on the device.
 #[tauri::command]
 pub(super) async fn files_upload(
@@ -290,11 +309,7 @@ pub(super) async fn files_start_folder(
         .start_folder(plan, anyway)
         .await
         .map_err(|error| error.to_string())?;
-    let added = started.added.iter().cloned().zip(watches).collect();
-    Ok(FolderStarted {
-        added: forward(added, on_update),
-        ..started
-    })
+    Ok(forward_folder(started, watches, on_update))
 }
 
 /// Stops a started folder whole: what has not begun never starts (#165).
@@ -347,11 +362,7 @@ pub(super) async fn files_start_sync(
         .start_sync(plan, anyway, delete, clocks)
         .await
         .map_err(|error| error.to_string())?;
-    let added = started.added.iter().cloned().zip(watches).collect();
-    Ok(FolderStarted {
-        added: forward(added, on_update),
-        ..started
-    })
+    Ok(forward_folder(started, watches, on_update))
 }
 
 /// Sends the local file `local` to the device path `remote`.
@@ -367,7 +378,7 @@ pub(super) async fn files_send(
         .browsers
         .send(id, local, &remote)
         .map_err(|error| error.to_string())?;
-    Ok(forward(vec![added], on_update).remove(0))
+    Ok(forward_one(added, on_update))
 }
 
 /// Sends the local file `local` to the device path `remote`, overwriting a
@@ -384,7 +395,7 @@ pub(super) async fn files_send_in_place(
         .browsers
         .send_in_place(id, local, &remote)
         .map_err(|error| error.to_string())?;
-    Ok(forward(vec![added], on_update).remove(0))
+    Ok(forward_one(added, on_update))
 }
 
 /// Sends the local file `local` to the device path `remote` whatever the
@@ -401,7 +412,7 @@ pub(super) async fn files_send_anyway(
         .browsers
         .send_anyway(id, local, &remote)
         .map_err(|error| error.to_string())?;
-    Ok(forward(vec![added], on_update).remove(0))
+    Ok(forward_one(added, on_update))
 }
 
 /// The free and total space of the folder, where the device says; `None`
@@ -484,7 +495,7 @@ pub(super) async fn files_fetch<R: Runtime>(
     })
     .await?
     .map_err(|error| error.to_string())?;
-    Ok(forward(vec![added], on_update).remove(0))
+    Ok(forward_one(added, on_update))
 }
 
 /// Which of `names` are already in `folder` on the device (none over SCP).
@@ -569,7 +580,7 @@ pub(super) async fn files_resume(
         .browsers
         .resume(transfer)
         .map_err(|error| error.to_string())?;
-    Ok(forward(vec![added], on_update).remove(0))
+    Ok(forward_one(added, on_update))
 }
 
 /// As `files_resume`, whatever the device says about its free space (#167).
@@ -583,7 +594,7 @@ pub(super) async fn files_resume_anyway(
         .browsers
         .resume_anyway(transfer)
         .map_err(|error| error.to_string())?;
-    Ok(forward(vec![added], on_update).remove(0))
+    Ok(forward_one(added, on_update))
 }
 
 #[tauri::command]

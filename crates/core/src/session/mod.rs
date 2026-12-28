@@ -320,27 +320,24 @@ impl SessionTarget {
         }
     }
 
-    /// The login of the proxy its first hop goes through, if it has one.
-    fn proxy_login(&mut self) -> Option<&mut ProxyLogin> {
-        let proxy = match self {
+    fn proxy_mut(&mut self) -> Option<&mut Proxy> {
+        match self {
             Self::Ssh(target) => target.proxy.as_mut(),
             Self::Telnet(target) | Self::Raw(target) => target.proxy.as_mut(),
             Self::SystemSsh(target) => target.proxy_mut(),
             Self::Serial(_) | Self::Local(_) => None,
-        };
-        proxy.and_then(Proxy::login_mut)
+        }
+    }
+
+    /// The login of the proxy its first hop goes through, if it has one.
+    fn proxy_login(&mut self) -> Option<&mut ProxyLogin> {
+        self.proxy_mut().and_then(Proxy::login_mut)
     }
 
     /// The proxy command its first hop goes through, if it goes through
     /// one (#127).
     fn proxy_command_mut(&mut self) -> Option<&mut ProxyCommand> {
-        let proxy = match self {
-            Self::Ssh(target) => target.proxy.as_mut(),
-            Self::Telnet(target) | Self::Raw(target) => target.proxy.as_mut(),
-            Self::SystemSsh(target) => target.proxy_mut(),
-            Self::Serial(_) | Self::Local(_) => None,
-        };
-        proxy.and_then(Proxy::command_mut)
+        self.proxy_mut().and_then(Proxy::command_mut)
     }
 
     fn anti_idle_text_mut(&mut self) -> Option<&mut AntiIdleText> {
@@ -963,19 +960,16 @@ pub enum SessionEvent {
 #[serde(transparent)]
 pub struct QuestionId(pub u64);
 
-/// Where the askers take their questions' ids from: one counter for the
-/// whole process, so no id is given twice, whichever connection asks (a
-/// counter per connection gave a reconnect's first question the id of the
-/// question before it).
-#[derive(Clone, Copy, Default)]
-struct QuestionIds;
-
 /// The last [`QuestionId`] given; 0 is never given.
 static LAST_QUESTION: AtomicU64 = AtomicU64::new(0);
 
-impl QuestionIds {
-    fn next(self) -> QuestionId {
-        QuestionId(LAST_QUESTION.fetch_add(1, Ordering::Relaxed) + 1)
+impl QuestionId {
+    /// The id for the next question: one counter for the whole process, so
+    /// no id is given twice, whichever connection asks (a counter per
+    /// connection gave a reconnect's first question the id of the question
+    /// before it).
+    fn next() -> Self {
+        Self(LAST_QUESTION.fetch_add(1, Ordering::Relaxed) + 1)
     }
 }
 
@@ -1098,6 +1092,26 @@ pub struct HostKeyQuestion {
 }
 
 impl HostKeyQuestion {
+    /// A question about `key`, shown for `host` at `port`, with nothing more
+    /// to say about it.
+    fn about(host: &str, port: u16, key: HostKey) -> Self {
+        Self {
+            id: QuestionId::default(),
+            host: host.to_owned(),
+            port,
+            key,
+            stored: Vec::new(),
+            certificate: None,
+            moved: None,
+            unvouched: false,
+            cannot_remember: None,
+            ca_file: None,
+            tls: None,
+            proxy_command: None,
+            anti_idle: None,
+        }
+    }
+
     /// Whether the server's key differs from the one trusted until now.
     pub fn changed(&self) -> bool {
         !self.stored.is_empty()
@@ -1165,6 +1179,25 @@ pub struct LoginPrompt {
     /// security key's PIN (#124), which never leave.
     #[serde(rename = "sentTo")]
     pub sent_to: Option<AskingDevice>,
+}
+
+impl LoginPrompt {
+    /// One that asks `questions`, with nothing more to say about them.
+    fn asking(
+        name: impl Into<String>,
+        instructions: impl Into<String>,
+        questions: Vec<LoginQuestion>,
+    ) -> Self {
+        Self {
+            id: QuestionId::default(),
+            name: name.into(),
+            instructions: instructions.into(),
+            questions,
+            passphrase: None,
+            device: None,
+            sent_to: None,
+        }
+    }
 }
 
 /// The server that wrote a login question (#345), named by the app: never
@@ -2583,8 +2616,9 @@ impl SessionManager {
     /// nothing of it shows in `of`. It is a session of its own (written
     /// to, acknowledged and closed by its id; never logged), which connects
     /// once the device has started the shell, or closes with
-    /// [`OpenError::ChannelRefused`] if the device refuses one; it ends
-    /// when the connection does. Closing it leaves `of` open.
+    /// [`OpenError::ChannelRefused`] if the device refuses one or does not
+    /// answer within the connect timeout; it ends when the connection does.
+    /// Closing it leaves `of` open.
     ///
     /// Must be called from within a Tokio runtime.
     pub fn open_channel(
@@ -3192,13 +3226,7 @@ impl SessionManager {
                 if agent_wanted && agent_forbidden.is_none() =>
             {
                 Some(agent_approval::Gate {
-                    key: AgentForwardingKey {
-                        workspace: origin.workspace_identity(),
-                        folder: crate::app_state::resolved_path(origin.workspace()),
-                        host: origin.host().to_string(),
-                        address: ssh.host.clone(),
-                        port: ssh.port,
-                    },
+                    key: AgentForwardingKey::of(origin, ssh),
                     question: AgentForwardingQuestion {
                         id: QuestionId::default(),
                         name: origin.name().to_owned(),
@@ -3219,13 +3247,7 @@ impl SessionManager {
         let x11_leave = match (&entry.target, &entry.origin, x11_wanted) {
             (SessionTarget::Ssh(ssh), Some(origin), Some(kind)) => {
                 x11::Leave::Asked(Box::new(x11::Gate {
-                    key: AgentForwardingKey {
-                        workspace: origin.workspace_identity(),
-                        folder: crate::app_state::resolved_path(origin.workspace()),
-                        host: origin.host().to_string(),
-                        address: ssh.host.clone(),
-                        port: ssh.port,
-                    },
+                    key: AgentForwardingKey::of(origin, ssh),
                     question: X11Question {
                         id: QuestionId::default(),
                         name: origin.name().to_owned(),
@@ -4687,11 +4709,7 @@ impl Link {
     /// `answer` as input in the device's encoding, counted against no
     /// queue; wiped when dropped, as the writers wipe what they wrote.
     fn login_input(&self, answer: &login_answer::Answer) -> zeroize::Zeroizing<Vec<u8>> {
-        zeroize::Zeroizing::new(if self.encoding == Encoding::Utf8 {
-            answer.text.clone()
-        } else {
-            self.encoding.encode(&answer.text)
-        })
+        zeroize::Zeroizing::new(self.encoding.encode(&answer.text))
     }
 
     /// The anti-idle string to send the device now, as input in the
@@ -4707,12 +4725,7 @@ impl Link {
         {
             return None;
         }
-        let bytes = if self.encoding == Encoding::Utf8 {
-            bytes.to_vec()
-        } else {
-            self.encoding.encode(bytes)
-        };
-        Some(Input::free(bytes))
+        Some(Input::free(self.encoding.encode(bytes)))
     }
 
     /// Resolves once the log is there that the policy requires (#176), at once
@@ -4929,30 +4942,17 @@ impl Link {
             gate: self.lock_gate.clone(),
             ..UserWait::default()
         };
-        let ids = QuestionIds;
+        let attended = self.attended && !self.jumps.unattended();
+        let jumps = self.jumps.clone();
         let prompter = Prompter {
-            events: events.clone(),
-            answers,
-            jump_host: None,
-            host: String::new(),
-            user: user.clone(),
-            banners: None,
-            notices: None,
-            ids,
-            password_refused: Arc::default(),
-            trying: None,
-            pass: None,
-            again: None,
             automatic: self.automatic,
-            jumps: self.jumps.clone(),
-            attended: self.attended && !self.jumps.unattended(),
             warned: self.warned.clone(),
+            ..Prompter::new(events.clone(), answers, user.clone(), jumps, attended)
         };
         let asker = HostKeyAsker {
             events: events.clone(),
             decisions,
             user,
-            ids,
             moves: self.moves.clone(),
             jumps: self.jumps.clone(),
         };
@@ -5154,7 +5154,7 @@ impl Link {
         &mut self,
         mut question: AgentForwardingQuestion,
     ) -> Option<AgentForwardingDecision> {
-        question.id = QuestionIds.next();
+        question.id = QuestionId::next();
         let id = question.id;
         self.ask_before_connecting(
             SessionEvent::AgentForwarding(question),
@@ -5168,7 +5168,7 @@ impl Link {
 
     /// The same for X11 forwarding (#687).
     async fn ask_x11_forwarding(&mut self, mut question: X11Question) -> Option<X11Decision> {
-        question.id = QuestionIds.next();
+        question.id = QuestionId::next();
         let id = question.id;
         self.ask_before_connecting(
             SessionEvent::X11Forwarding(question),
@@ -5310,7 +5310,7 @@ impl remote_approval::AskForward for Link {
         &mut self,
         mut question: RemoteForwardQuestion,
     ) -> Option<RemoteForwardDecision> {
-        question.id = QuestionIds.next();
+        question.id = QuestionId::next();
         let asked = question.clone();
         self.ask_before_connecting(
             SessionEvent::RemoteForward(question),
@@ -5340,30 +5340,11 @@ pub(crate) async fn open_jump_chain_unattended(
     let (_, answers) = mpsc::unbounded_channel();
     let (_, decisions) = mpsc::unbounded_channel();
     let user = UserWait::default();
-    let ids = QuestionIds;
-    let prompter = Prompter {
-        events: events.clone(),
-        answers,
-        jump_host: None,
-        host: String::new(),
-        user: user.clone(),
-        banners: None,
-        notices: None,
-        ids,
-        password_refused: Arc::default(),
-        trying: None,
-        pass: None,
-        again: None,
-        automatic: false,
-        jumps: jumps.clone(),
-        attended: false,
-        warned: Arc::default(),
-    };
+    let prompter = Prompter::new(events.clone(), answers, user.clone(), jumps.clone(), false);
     let asker = HostKeyAsker {
         events,
         decisions,
         user,
-        ids,
         moves: Arc::from([]),
         jumps,
     };
@@ -5432,8 +5413,6 @@ struct Prompter {
     /// `None` writes it in the pane, as session output; a file connection,
     /// which has no pane, passes it on as an opening event.
     notices: Option<mpsc::UnboundedSender<String>>,
-    /// Gives each prompt its id; shared with the session's host-key asker.
-    ids: QuestionIds,
     /// Set once the device (no jump host) refused the login's own password,
     /// or may have, while its login goes on (`ssh::OwnPassword::NotAgain`).
     password_refused: Arc<AtomicBool>,
@@ -5458,6 +5437,36 @@ struct Prompter {
     /// The logins the user was warned about ([`ssh::warn_of_sha1_logins`]):
     /// not again when the device is connected to once more.
     warned: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl Prompter {
+    /// One for a login that has yet to start, to a host not known yet: no
+    /// automatic reconnect, and nowhere to show banners and notices.
+    fn new(
+        events: mpsc::UnboundedSender<SessionEvent>,
+        answers: mpsc::UnboundedReceiver<Reply<Vec<String>>>,
+        user: UserWait,
+        jumps: JumpAccess,
+        attended: bool,
+    ) -> Self {
+        Self {
+            events,
+            answers,
+            jump_host: None,
+            host: String::new(),
+            user,
+            banners: None,
+            notices: None,
+            password_refused: Arc::default(),
+            trying: None,
+            pass: None,
+            again: None,
+            automatic: false,
+            jumps,
+            attended,
+            warned: Arc::default(),
+        }
+    }
 }
 
 /// Whether the session being opened waits for the user (to answer login
@@ -5638,7 +5647,7 @@ impl Prompter {
     }
 
     async fn send(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {
-        let id = self.ids.next();
+        let id = QuestionId::next();
         prompt.id = id;
         // Answers sent before this prompt was asked were for an earlier one;
         // one arriving later that names another question is dropped too.
@@ -5689,8 +5698,6 @@ struct HostKeyAsker {
     decisions: mpsc::UnboundedReceiver<Reply<HostKeyDecision>>,
     /// Says when the session waits for the user's decision.
     user: UserWait,
-    /// Gives each question its id; shared with the session's prompter.
-    ids: QuestionIds,
     /// [`Link::moves`]: said in the question about the host that moved.
     moves: Arc<[crate::credentials::AddressChange]>,
     /// [`Prompter::jumps`].
@@ -5700,7 +5707,7 @@ struct HostKeyAsker {
 impl HostKeyAsker {
     /// The decision on `question`; `None` if nobody is listening any more.
     async fn ask(&mut self, mut question: HostKeyQuestion) -> Option<HostKeyDecision> {
-        let id = self.ids.next();
+        let id = QuestionId::next();
         question.id = id;
         if question.moved.is_none() {
             question.moved = self

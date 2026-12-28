@@ -9,7 +9,7 @@ import type { AgentRequest, ProfilesView } from "./credentials";
 import { inventory } from "./inventory.svelte";
 import { profiles } from "./profiles.svelte";
 import type { WorkspaceView } from "./workspace";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 
 const listed = (hasPassphrase: boolean): ProfilesView => ({
   profiles: [
@@ -204,4 +204,54 @@ test("what scripts did on open sessions never hides a login or a stolen token", 
       .querySelector('[data-agent-requests="sessions"] li')
       ?.textContent?.replace(/\s+/g, " "),
   ).toContain("job scripts/drive.py, let in, it read there");
+});
+
+/** The view with one secret, `token`. */
+async function withSecret() {
+  const view = { ...listed(false), secrets: ["token"] };
+  shell.answer("profiles_list", () => view);
+  shown = mount(CredentialsView, { target });
+  await settle();
+  return view;
+}
+const press = async (selector: string) => {
+  target.querySelector<HTMLElement>(selector)!.click();
+  await settle();
+};
+
+test("a secret saved after its form was left does not close the next form", async () => {
+  const view = await withSecret();
+  const save = pending<ProfilesView>();
+  shell.answer("secret_save", () => save.promise);
+  const type = (name: string, value: string) => {
+    const input = target.querySelector<HTMLInputElement>(`[name=${name}]`)!;
+    input.value = value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  await press("[aria-label='New secret']");
+  type("secret-name", "one");
+  type("secret-value", "x");
+  target.querySelector<HTMLFormElement>("[data-secret-form]")!.requestSubmit();
+  await settle();
+  await press("[data-secret-action=cancel]");
+  await press("[aria-label='New secret']");
+  type("secret-name", "two");
+  save.resolve(view);
+  await settle();
+  expect(
+    target.querySelector<HTMLInputElement>("[name=secret-name]")?.value,
+  ).toBe("two");
+});
+
+test("a proxy mark that is not saved goes back", async () => {
+  await withSecret();
+  shell.answer("secret_proxy_login", () => {
+    throw "the keychain is locked";
+  });
+  await press("[data-secret-proxy-toggle]");
+  expect(target.textContent).toContain("the keychain is locked");
+  expect(
+    target.querySelector<HTMLInputElement>("[data-secret-proxy-toggle]")!
+      .checked,
+  ).toBe(false);
 });

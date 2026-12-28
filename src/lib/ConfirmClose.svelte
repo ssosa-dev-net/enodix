@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { onEscape } from "./keys";
   import { transfersText } from "./fileTransfers.svelte";
   import { focusUncovered } from "./overWindow";
   import type { Environment } from "./workspace";
@@ -48,13 +49,7 @@
     ),
   );
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
+  const onkeydown = onEscape(() => oncancel());
 </script>
 
 <div

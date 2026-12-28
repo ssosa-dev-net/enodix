@@ -16,7 +16,6 @@
 //! once. A file that cannot be read counts as no approval: the session asks
 //! rather than forwarding.
 
-use std::fs;
 use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -49,6 +48,19 @@ pub struct AgentForwardingKey {
     /// The address and port the session connects to.
     pub address: String,
     pub port: u16,
+}
+
+impl AgentForwardingKey {
+    /// The one for the host of `origin`, connected to as `target` says.
+    pub(super) fn of(origin: &super::HostOrigin, target: &super::SshTarget) -> Self {
+        Self {
+            workspace: origin.workspace_identity(),
+            folder: crate::app_state::resolved_path(origin.workspace()),
+            host: origin.host().to_string(),
+            address: target.host.clone(),
+            port: target.port,
+        }
+    }
 }
 
 /// The question a session asks before forwarding the agent to a host whose
@@ -209,19 +221,6 @@ fn holds<K: PartialEq + serde::de::DeserializeOwned>(
 ) -> io::Result<bool> {
     let kept = document.entries::<K>(KEPT_KEYS)?;
     Ok(kept.iter().any(|kept| kept.key == *key))
-}
-
-/// Writes `text` beside `file`, then puts it in place, so that a crash
-/// never leaves half a file. Creates the folder if needed.
-pub(super) fn write_atomically(file: &Path, text: &str) -> io::Result<()> {
-    if let Some(folder) = file.parent() {
-        crate::private::make_folders(folder)?;
-    }
-    let mut temporary = file.as_os_str().to_owned();
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    crate::private::write(&temporary, text)?;
-    fs::rename(&temporary, file)
 }
 
 /// What a tab answered, kept for its reconnects: the answer holds while the

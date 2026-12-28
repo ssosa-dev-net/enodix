@@ -10,6 +10,8 @@
 //! and config history) follows with [`crate::history::carry`], given the
 //! moves of [`Moved::hosts`].
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_norway::Mapping;
 
@@ -19,6 +21,7 @@ use super::settings::JUMP_HOST;
 use super::{
     join, read_mapping, scalar_text, Folder, HostId, Problem, Workspace, FOLDER_SETTINGS_FILE,
 };
+use crate::names;
 
 /// A host whose id changed: it was renamed or moved, or a folder above it
 /// was.
@@ -96,15 +99,22 @@ impl FolderMove<'_> {
     }
 }
 
-/// The new id of the host `reference` names, if it is one of `moves`.
+/// The old id of each of `moves`, as names are compared, with its new one.
+fn new_ids(moves: &[HostMove]) -> HashMap<String, String> {
+    let mut ids = HashMap::with_capacity(moves.len());
+    for moved in moves {
+        ids.entry(names::folded(moved.from.as_str()))
+            .or_insert_with(|| moved.to.as_str().to_string());
+    }
+    ids
+}
+
+/// The new id of the host `reference` names, if it is one that moved.
 /// References match host ids ignoring case, Unicode form and surrounding
 /// blanks, as the jump hosts do.
-fn moved_host(moves: &[HostMove], reference: &str) -> Option<String> {
-    let reference = crate::names::folded(&reference.trim().replace('\\', "/"));
-    moves
-        .iter()
-        .find(|moved| crate::names::folded(moved.from.as_str()) == reference)
-        .map(|moved| moved.to.as_str().to_string())
+fn moved_host(new_ids: &HashMap<String, String>, reference: &str) -> Option<String> {
+    let reference = names::folded(&reference.trim().replace('\\', "/"));
+    new_ids.get(&reference).cloned()
 }
 
 impl Workspace {
@@ -119,8 +129,8 @@ impl Workspace {
         if moved.hosts.is_empty() && folder.is_none() {
             return;
         }
-        let moves = moved.hosts.clone();
-        let jump = |value: &str| moved_host(&moves, value);
+        let new_ids = new_ids(&moved.hosts);
+        let jump = |value: &str| moved_host(&new_ids, value);
         let mut files = Vec::new();
         collect_jump_files(&self.tree, &jump, &mut files);
         for file in files {

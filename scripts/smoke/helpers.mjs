@@ -2266,20 +2266,7 @@ export function pageTools(app, devtools) {
   const status = () => text(`${SHOWN_SESSION} [role=status]`);
   // Clicks the button on screen with this label (other tabs have theirs).
   const click = (label) => clickButton(evaluate, label);
-  const type = async (keys) => {
-    for (const char of keys) {
-      const key =
-        char === "\r"
-          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-          : { key: char };
-      await devtools.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        text: char,
-        ...key,
-      });
-      await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    }
-  };
+  const type = (keys) => typeKeys(devtools, keys);
   // Fills fields of the first form matching `form` that has every one of
   // them, then submits it. Not just the first form: a tab kept open from
   // an earlier step (the host or snippet editor) has a form of its own.
@@ -2641,9 +2628,30 @@ export async function pressIn(
   windowsVirtualKeyCode,
   modifiers,
 ) {
-  const event = { key, code, windowsVirtualKeyCode, modifiers };
+  await sendKey(client, { key, code, windowsVirtualKeyCode, modifiers });
+}
+
+/** Presses and lets go of the key `event` tells of (its `key`, `code`…),
+ * through `client`. */
+export async function sendKey(client, event) {
   await client.send("Input.dispatchKeyEvent", { type: "keyDown", ...event });
   await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+}
+
+/** Types `text` through `client`, a key at a time; `\r` is Enter. */
+export async function typeKeys(client, text) {
+  for (const char of text) {
+    const key =
+      char === "\r"
+        ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
+        : { key: char };
+    await client.send("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      text: char,
+      ...key,
+    });
+    await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+  }
 }
 
 /**

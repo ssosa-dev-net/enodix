@@ -397,10 +397,7 @@ impl JobPlan {
         for host in hosts {
             host_fields(host, host.timeouts.as_ref(), &mut field);
         }
-        hash.finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::logging::hex(hash.finalize())
     }
 }
 
@@ -607,10 +604,7 @@ impl PlannedHost {
             hash.update((text.len() as u64).to_le_bytes());
             hash.update(text.as_bytes());
         });
-        hash.finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::logging::hex(hash.finalize())
     }
 }
 

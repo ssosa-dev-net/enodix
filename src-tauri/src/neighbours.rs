@@ -15,7 +15,7 @@ use enodix_core::session::SessionManager;
 use enodix_core::workspace::{HostId, HostMove, MadeFor, Workspace};
 use tauri::{Manager, State};
 
-use crate::{follow_job, workspace_id, AppHandle, Edited, Runs, Shell, UserPreferences};
+use crate::{follow_job, off_app, workspace_id, AppHandle, Edited, Runs, Shell, UserPreferences};
 
 /// How often the clock looks whether a refresh is due.
 const REFRESH_CHECK: Duration = Duration::from_secs(5 * 60);
@@ -38,7 +38,7 @@ pub(crate) async fn neighbours_list(
     app: AppHandle,
     workspace: MadeFor,
 ) -> Result<NeighbourList, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    off_app(app, move |app| {
         let shell = app.state::<Shell>();
         let id = workspace_id(&shell, &workspace)?;
         let searched = app
@@ -50,20 +50,18 @@ pub(crate) async fn neighbours_list(
         let workspace = workspace.among(guard.as_ref())?;
         Ok(NeighbourList::of(workspace, &searched))
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 /// Forgets the neighbours of the workspace's hosts.
 #[tauri::command]
 pub(crate) async fn neighbours_clear(app: AppHandle, workspace: MadeFor) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    off_app(app, move |app| {
         let id = workspace_id(&app.state::<Shell>(), &workspace)?;
         let neighbours = app.state::<Neighbours>();
         neighbours.0.clear(&id).map_err(|error| error.to_string())
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 /// What adding `devices` to `folder` would write; writes nothing.

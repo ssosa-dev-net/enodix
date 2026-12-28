@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::results::{Operator, RunStore, StoredRun};
 use crate::job::{HostState, JobStep, JobTarget};
-use crate::logging::{ActionKind, ActionRecord, Entry};
+use crate::logging::{hex, ActionKind, ActionRecord, Entry};
 
 /// The folder below the jobs folder that holds the day files.
 pub const ACTIVITY_FOLDER: &str = ".activity";
@@ -166,17 +166,11 @@ impl ActivityLog {
     ) -> Result<(), ActivityError> {
         self.keep_recorded(
             ActionKind::Steps,
-            ActivityEntry {
-                at: now(),
-                kind: ActivityKind::Steps,
-                operator: Some(Operator::here(&self.app_version)),
-                what: steps_text(snippet, steps),
-                hosts: vec![session.to_string()],
-                outcome: None,
-                digest: None,
-                workspace: None,
-                run: None,
-            },
+            self.entry(
+                ActivityKind::Steps,
+                steps_text(snippet, steps),
+                vec![session.to_string()],
+            ),
         )
     }
 
@@ -199,18 +193,15 @@ impl ActivityLog {
         self.keep_recorded(
             ActionKind::Paste,
             ActivityEntry {
-                at: now(),
-                kind: ActivityKind::Paste,
-                operator: Some(Operator::here(&self.app_version)),
-                what: match sessions.len() {
-                    0 | 1 => paste_text(lines),
-                    n => format!("{} to {n} sessions", paste_text(lines)),
-                },
-                hosts: sessions.to_vec(),
-                outcome: None,
                 digest,
-                workspace: None,
-                run: None,
+                ..self.entry(
+                    ActivityKind::Paste,
+                    match sessions.len() {
+                        0 | 1 => paste_text(lines),
+                        n => format!("{} to {n} sessions", paste_text(lines)),
+                    },
+                    sessions.to_vec(),
+                )
             },
         )
     }
@@ -220,17 +211,11 @@ impl ActivityLog {
     pub fn script_granted(&self, job: &str, sessions: &[String]) -> Result<(), ActivityError> {
         self.keep_recorded(
             ActionKind::ScriptAllowed,
-            ActivityEntry {
-                at: now(),
-                kind: ActivityKind::Script,
-                operator: Some(Operator::here(&self.app_version)),
-                what: format!("script {job} may drive {}", sessions_text(sessions.len())),
-                hosts: sessions.to_vec(),
-                outcome: None,
-                digest: None,
-                workspace: None,
-                run: None,
-            },
+            self.entry(
+                ActivityKind::Script,
+                format!("script {job} may drive {}", sessions_text(sessions.len())),
+                sessions.to_vec(),
+            ),
         )
     }
 
@@ -247,21 +232,18 @@ impl ActivityLog {
         self.keep_recorded(
             ActionKind::ScriptSent,
             ActivityEntry {
-                at: now(),
-                kind: ActivityKind::Script,
-                operator: Some(Operator::here(&self.app_version)),
-                what: format!(
-                    "script {job} sent {}",
-                    match lines.len() {
-                        1 => "1 line".to_string(),
-                        n => format!("{n} lines"),
-                    }
-                ),
-                hosts: vec![session.to_string()],
-                outcome: None,
                 digest,
-                workspace: None,
-                run: None,
+                ..self.entry(
+                    ActivityKind::Script,
+                    format!(
+                        "script {job} sent {}",
+                        match lines.len() {
+                            1 => "1 line".to_string(),
+                            n => format!("{n} lines"),
+                        }
+                    ),
+                    vec![session.to_string()],
+                )
             },
         )
     }
@@ -275,15 +257,12 @@ impl ActivityLog {
         reason: &str,
     ) -> Result<(), ActivityError> {
         self.keep(&ActivityEntry {
-            at: now(),
-            kind: ActivityKind::Log,
-            operator: Some(Operator::here(&self.app_version)),
-            what: format!("session log not closed: {reason}"),
-            hosts: vec![session.to_string()],
             outcome: Some(file.display().to_string()),
-            digest: None,
-            workspace: None,
-            run: None,
+            ..self.entry(
+                ActivityKind::Log,
+                format!("session log not closed: {reason}"),
+                vec![session.to_string()],
+            )
         })
     }
 
@@ -291,15 +270,12 @@ impl ActivityLog {
     /// `folder`, for `reason` (#154): the logs themselves may be whole.
     pub fn logs_not_recorded(&self, folder: &Path, reason: &str) -> Result<(), ActivityError> {
         self.keep(&ActivityEntry {
-            at: now(),
-            kind: ActivityKind::Log,
-            operator: Some(Operator::here(&self.app_version)),
-            what: format!("record of the session logs not written, tried again: {reason}"),
-            hosts: Vec::new(),
             outcome: Some(folder.display().to_string()),
-            digest: None,
-            workspace: None,
-            run: None,
+            ..self.entry(
+                ActivityKind::Log,
+                format!("record of the session logs not written, tried again: {reason}"),
+                Vec::new(),
+            )
         })
     }
 
@@ -307,16 +283,29 @@ impl ActivityLog {
     /// `target`, a folder or a syslog server (#154).
     pub fn logs_not_copied(&self, target: &str, what: &str) -> Result<(), ActivityError> {
         self.keep(&ActivityEntry {
-            at: now(),
-            kind: ActivityKind::Log,
-            operator: Some(Operator::here(&self.app_version)),
-            what: format!("copy of the session logs: {what}"),
-            hosts: Vec::new(),
             outcome: Some(target.to_owned()),
+            ..self.entry(
+                ActivityKind::Log,
+                format!("copy of the session logs: {what}"),
+                Vec::new(),
+            )
+        })
+    }
+
+    /// Something of the kind `kind` that this user did now, in the app:
+    /// `what`, on `hosts`. No outcome and no digest.
+    fn entry(&self, kind: ActivityKind, what: String, hosts: Vec<String>) -> ActivityEntry {
+        ActivityEntry {
+            at: now(),
+            kind,
+            operator: Some(Operator::here(&self.app_version)),
+            what,
+            hosts,
+            outcome: None,
             digest: None,
             workspace: None,
             run: None,
-        })
+        }
     }
 
     /// Everything done on `day` (`YYYY-MM-DD`, local time), newest first:
@@ -324,10 +313,12 @@ impl ActivityLog {
     /// steps and pastes kept for it.
     pub fn day(&self, day: &str) -> Result<Vec<ActivityEntry>, ActivityError> {
         let file = self.day_file(day)?;
-        let mut entries: Vec<ActivityEntry> = match fs::read_to_string(&file) {
-            Ok(text) => text
-                .lines()
-                .filter_map(|line| serde_json::from_str(line).ok())
+        let mut entries: Vec<ActivityEntry> = match fs::read(&file) {
+            // Bytes: a line cut in the middle of a character is no entry,
+            // and hides no other.
+            Ok(bytes) => bytes
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice(line).ok())
                 .collect(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(ActivityError::Io { path: file, error }),
@@ -404,13 +395,7 @@ impl ActivityLog {
             mac.update(&(line.len() as u64).to_le_bytes());
             mac.update(line.as_bytes());
         }
-        Some(
-            mac.finalize()
-                .into_bytes()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        )
+        Some(hex(mac.finalize().into_bytes()))
     }
 
     /// The install's random key, made on first use. A key that exists is
@@ -433,19 +418,12 @@ impl ActivityLog {
         // A name of its own: another process may be making a key too.
         let mut unique = [0u8; 8];
         getrandom::fill(&mut unique).ok()?;
-        let temporary = self.folder.join(format!(
-            ".key.{}.{}",
-            std::process::id(),
-            unique
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        ));
+        let temporary = self
+            .folder
+            .join(format!(".key.{}.{}", std::process::id(), hex(unique)));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options
+        crate::private::new_file(&mut options)
             .open(&temporary)
             .and_then(|mut open| {
                 open.write_all(&key)?;
@@ -465,11 +443,7 @@ impl ActivityLog {
     /// The folder of the day files; for the user alone on unix (on Windows
     /// the data folder's own permissions apply).
     fn make_folder(&self) -> io::Result<()> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&self.folder)
+        crate::private::make_folders(&self.folder)
     }
 }
 

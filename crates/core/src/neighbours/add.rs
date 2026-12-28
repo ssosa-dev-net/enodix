@@ -209,11 +209,7 @@ pub fn plan_add(
         folder: folder.into(),
         credential_profile,
         hosts,
-        digest: hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
+        digest: crate::logging::hex(hash.finalize()),
     })
 }
 

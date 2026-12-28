@@ -447,14 +447,18 @@
   async function start(folder: string | null) {
     startIn = folder;
     if (kept) return open(null, folder);
+    // The tab closed meanwhile connects to nothing.
+    const mine = generation;
     phase = { kind: "starting" };
     // A raw TCP port speaks neither SFTP nor SCP (#133): say so at once,
     // rather than ask for a login that cannot be used.
     try {
-      if (
-        (await resolveSettings(workspace, { kind: "host", id: host })).protocol
-          .value === "raw"
-      ) {
+      const { protocol } = await resolveSettings(workspace, {
+        kind: "host",
+        id: host,
+      });
+      if (mine !== generation) return;
+      if (protocol.value === "raw") {
         phase = { kind: "failed", reason: RAW_FILES_REASON };
         return;
       }
@@ -465,9 +469,11 @@
     try {
       asked = await loginToType(workspace, host);
     } catch (reason) {
-      phase = { kind: "failed", reason: String(reason) };
+      if (mine === generation)
+        phase = { kind: "failed", reason: String(reason) };
       return;
     }
+    if (mine !== generation) return;
     if (asked) phase = { kind: "credentials", why: asked.why };
     else void open(null, folder);
   }
@@ -1161,16 +1167,26 @@
     void cancelTransfer(row.added.id);
   }
 
+  /** Sends `row` again as `add` does; refused, its button comes back. */
+  function sendAgain(row: Row, add: () => Promise<Added>) {
+    row.retried = true;
+    void startTransfers(async () => {
+      try {
+        return [await add()];
+      } catch (reason) {
+        row.retried = false;
+        throw reason;
+      }
+    });
+  }
+
   /** Sends again a file the device could only take by overwriting it in
    * place, which the user now allows (#168). */
   function overwriteInPlace(row: Row) {
     const id = browser;
     if (id === null || row.state.kind !== "failed") return;
-    row.retried = true;
     const { local, remote } = row.added;
-    void startTransfers(async () => [
-      await sendFileInPlace(id, local, remote, track),
-    ]);
+    sendAgain(row, () => sendFileInPlace(id, local, remote, track));
   }
 
   /** Sends again an upload the device said it has no room for, which the
@@ -1178,17 +1194,14 @@
   function sendAnyway(row: Row) {
     const id = browser;
     if (id === null || row.state.kind !== "failed") return;
-    row.retried = true;
-    if (row.state.resumable) {
-      // The kept part already takes room: go on from it, not from scratch.
-      const was = row.added.id;
-      void startTransfers(async () => [await resumeTransferAnyway(was, track)]);
-      return;
-    }
-    const { local, remote } = row.added;
-    void startTransfers(async () => [
-      await sendFileAnyway(id, local, remote, track),
-    ]);
+    const { id: was, local, remote } = row.added;
+    // A kept part already takes room: go on from it, not from scratch.
+    const goesOn = row.state.resumable;
+    sendAgain(row, () =>
+      goesOn
+        ? resumeTransferAnyway(was, track)
+        : sendFileAnyway(id, local, remote, track),
+    );
   }
 
   /** Goes on from the part a failed or cancelled transfer kept, once it
@@ -1500,14 +1513,15 @@
 
   // ---- Showing transfers ----
 
-  function waitingBefore(row: Row): number {
-    let before = 0;
-    for (const other of transfers) {
-      if (other === row) break;
-      if (isActive(other.state)) before += 1;
-    }
-    return before;
-  }
+  /** For each transfer, how many before it have not ended. */
+  const activeBefore = $derived.by(() => {
+    let active = 0;
+    return transfers.map((row) => {
+      const before = active;
+      if (isActive(row.state)) active += 1;
+      return before;
+    });
+  });
 
   /** The core's words as a sentence. */
   const sentence = (text: string) =>
@@ -1534,6 +1548,42 @@
     (listing?.entries ?? []).filter((entry) => entry.kind === "file"),
   );
 </script>
+
+{#snippet folderFiles(
+  list: string,
+  item: string,
+  files: { path: string; reason: string }[],
+  count: number,
+)}
+  <ul {...{ [`data-files-folder-${list}`]: "" }}>
+    {#each files as each, at (at)}
+      <li {...{ [`data-files-folder-${item}`]: each.path }}>
+        {each.path}: {each.reason}
+      </li>
+    {/each}
+    {#if count > files.length}
+      <li data-files-folder-more>
+        and {count - files.length} more
+      </li>
+    {/if}
+  </ul>
+{/snippet}
+
+{#snippet resuming(row: Row, resumable: boolean)}
+  {#if resumable && !row.retried}
+    <button
+      type="button"
+      class="small"
+      data-transfer-action="resume"
+      title="Go on from the part already there"
+      onclick={() => void resume(row)}>Resume</button
+    >
+  {:else if row.added.resumeNote && !resumable}
+    <p class="outcome note" data-transfer-resume-note>
+      {row.added.resumeNote}
+    </p>
+  {/if}
+{/snippet}
 
 <div
   class="files"
@@ -1870,46 +1920,13 @@
         <p data-files-folder-held>{summary.deletesHeld}</p>
       {/if}
       {#if shownFailed.length > 0}
-        <ul data-files-folder-failed>
-          {#each shownFailed as each, at (at)}
-            <li data-files-folder-failure={each.path}>
-              {each.path}: {each.reason}
-            </li>
-          {/each}
-          {#if failedCount > shownFailed.length}
-            <li data-files-folder-more>
-              and {failedCount - shownFailed.length} more
-            </li>
-          {/if}
-        </ul>
+        {@render folderFiles("failed", "failure", shownFailed, failedCount)}
       {/if}
       {#if shownLeft.length > 0}
-        <ul data-files-folder-skipped>
-          {#each shownLeft as each, at (at)}
-            <li data-files-folder-skip={each.path}>
-              {each.path}: {each.reason}
-            </li>
-          {/each}
-          {#if leftCount > shownLeft.length}
-            <li data-files-folder-more>
-              and {leftCount - shownLeft.length} more
-            </li>
-          {/if}
-        </ul>
+        {@render folderFiles("skipped", "skip", shownLeft, leftCount)}
       {/if}
       {#if shownRenamed.length > 0}
-        <ul data-files-folder-renamed>
-          {#each shownRenamed as each, at (at)}
-            <li data-files-folder-rename={each.path}>
-              {each.path}: {each.reason}
-            </li>
-          {/each}
-          {#if renamedCount > shownRenamed.length}
-            <li data-files-folder-more>
-              and {renamedCount - shownRenamed.length} more
-            </li>
-          {/if}
-        </ul>
+        {@render folderFiles("renamed", "rename", shownRenamed, renamedCount)}
       {/if}
       {#if failed.length > FOLDER_SHOWN || left.length > FOLDER_SHOWN || renamed.length > FOLDER_SHOWN}
         <button
@@ -2254,7 +2271,7 @@
     <section class="transfers" aria-label="Transfers" data-files-transfers>
       <h3>Transfers</h3>
       <ol>
-        {#each transfers as row (row.added.id)}
+        {#each transfers as row, index (row.added.id)}
           {@const state = row.state}
           <li
             data-transfer={row.added.id}
@@ -2291,7 +2308,7 @@
               >
               <span class="what" data-transfer-progress>
                 {#if state.kind === "waiting"}
-                  {@const before = waitingBefore(row)}
+                  {@const before = activeBefore[index]}
                   Waiting{before > 0 ? ` (after ${before})` : ""}
                 {:else if state.kind === "connecting"}
                   Connecting…
@@ -2402,19 +2419,7 @@
                   {sentence(state.partial)}
                 </p>
               {/if}
-              {#if state.resumable && !row.retried}
-                <button
-                  type="button"
-                  class="small"
-                  data-transfer-action="resume"
-                  title="Go on from the part already there"
-                  onclick={() => void resume(row)}>Resume</button
-                >
-              {:else if row.added.resumeNote && !state.resumable}
-                <p class="outcome note" data-transfer-resume-note>
-                  {row.added.resumeNote}
-                </p>
-              {/if}
+              {@render resuming(row, state.resumable)}
               {#if state.notEnoughSpace}
                 <NotEnoughSpace
                   space={state.notEnoughSpace}
@@ -2445,19 +2450,7 @@
               <p class="outcome note" data-transfer-outcome>
                 <span data-transfer-partial>{sentence(state.partial)}</span>
               </p>
-              {#if state.resumable && !row.retried}
-                <button
-                  type="button"
-                  class="small"
-                  data-transfer-action="resume"
-                  title="Go on from the part already there"
-                  onclick={() => void resume(row)}>Resume</button
-                >
-              {:else if row.added.resumeNote && !state.resumable}
-                <p class="outcome note" data-transfer-resume-note>
-                  {row.added.resumeNote}
-                </p>
-              {/if}
+              {@render resuming(row, state.resumable)}
             {/if}
           </li>
         {/each}
@@ -2512,10 +2505,8 @@
       entry={permissioning.name}
       {name}
       {production}
-      onchanged={(changed: Permissions) => {
-        const was = permissioning?.name;
-        permissioning = null;
-        notice = `The permissions of ${was} are now ${changed.text} (${changed.octal}).`;
+      onchanged={(entry: string, changed: Permissions) => {
+        notice = `The permissions of ${entry} are now ${changed.text} (${changed.octal}).`;
         void refreshListing();
       }}
       onclose={() => (permissioning = null)}
@@ -3258,9 +3249,5 @@
     flex-wrap: wrap;
     justify-content: flex-end;
     gap: var(--space-2);
-  }
-
-  .card .actions {
-    flex-wrap: wrap;
   }
 </style>

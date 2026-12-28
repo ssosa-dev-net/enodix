@@ -60,7 +60,8 @@ use crate::workspace::Workspace;
 /// How long a plan's token lives after it was made or its last line went:
 /// a paste whose question is left open, or that is cut short, is forgotten
 /// after this; one whose lines keep going (slowly, a line delay over many
-/// lines) is not (#161).
+/// lines) is not (#161), and one that waits for a device's prompt is kept
+/// that much longer.
 pub const PASTE_TOKEN_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 /// The longest single write that counts as typing: far more than a key or
@@ -215,6 +216,20 @@ impl Grant {
         self.sessions
             .values()
             .all(|lines| lines.sent == lines.lines.len())
+    }
+
+    /// How long it is kept after it was made or its last line went:
+    /// [`PASTE_TOKEN_LIFETIME`], and once under way also as long as one of
+    /// its sessions may wait for the device's prompt before the next line.
+    fn lifetime(&self) -> Duration {
+        let under_way = self.sessions.values().any(|lines| lines.sent > 0);
+        let wait = self
+            .sessions
+            .values()
+            .map(|lines| lines.now.safety.wait_prompt_secs)
+            .max()
+            .filter(|_| under_way);
+        PASTE_TOKEN_LIFETIME + Duration::from_secs(wait.unwrap_or_default().into())
     }
 }
 
@@ -661,7 +676,7 @@ impl PasteGate {
     ) -> PasteToken {
         let token = PasteToken::new();
         let mut grants = self.lock();
-        grants.retain(|_, grant| grant.made.elapsed() < PASTE_TOKEN_LIFETIME);
+        grants.retain(|_, grant| grant.made.elapsed() < grant.lifetime());
         grants.insert(
             token.clone(),
             Grant {
@@ -828,6 +843,37 @@ mod tests {
         gate.plan(session, "other\n", now(), PasteRules::OFF);
         assert_eq!(
             gate.pasted(Some(&planned.token), session, b"three\r", None, now()),
+            Err(PasteRefused::Unknown)
+        );
+    }
+
+    #[test]
+    fn a_paste_waiting_for_a_prompt_outlives_the_longest_wait() {
+        let gate = PasteGate::new();
+        let session = SessionId(1);
+        let mut patient = now();
+        patient.safety.wait_prompt_secs = 3600;
+        let plan = || {
+            let planned = gate.plan(session, "one\ntwo\n", patient.clone(), PasteRules::OFF);
+            assert!(gate.approve(&planned.token));
+            planned.token
+        };
+        let (going, unused) = (plan(), plan());
+        gate.pasted(Some(&going), session, b"one\r", None, patient.clone())
+            .unwrap();
+
+        // The device answers just before the wait is over; meanwhile another
+        // paste was planned.
+        age(&gate, Duration::from_secs(3599));
+        plan();
+
+        assert_eq!(
+            gate.pasted(Some(&going), session, b"two\r", None, patient.clone()),
+            Ok(())
+        );
+        // One that never began is forgotten as ever.
+        assert_eq!(
+            gate.pasted(Some(&unused), session, b"one\r", None, patient.clone()),
             Err(PasteRefused::Unknown)
         );
     }

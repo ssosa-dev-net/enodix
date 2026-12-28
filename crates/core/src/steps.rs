@@ -1125,10 +1125,7 @@ impl StepsPlan {
             field("\0pager");
             field(&pager.source);
         }
-        hash.finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::logging::hex(hash.finalize())
     }
 
     /// The characters of the lines sent and the answers given that
@@ -2032,7 +2029,7 @@ impl Screen {
         all
     }
 
-    /// The text still to look in, and where it starts in [`Self::all`].
+    /// [`Self::all`], and where the text still to look in starts in it.
     fn window(&self) -> (String, usize) {
         let all = self.all();
         let mut start = self.from.min(all.len());
@@ -2046,7 +2043,7 @@ impl Screen {
                 start += blanks + echo.len();
             }
         }
-        (all[start..].to_string(), start)
+        (all, start)
     }
 
     /// Nothing up to `end` (in [`Self::all`]) is looked in again.
@@ -2176,6 +2173,14 @@ enum Waited {
 }
 
 impl<R: FnMut(RunEvent)> Runner<'_, R> {
+    /// The session ended during step `step`.
+    fn session_ended(&self, step: usize) -> RunEnd {
+        RunEnd::SessionEnded {
+            step,
+            line: self.line.clone(),
+        }
+    }
+
     async fn run(&mut self) -> RunEnd {
         let count = self.plan.steps.len();
         for (index, step) in self.plan.steps.iter().enumerate() {
@@ -2204,10 +2209,7 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             if let Some(line) = &line {
                 self.screen.sent(Some(line));
                 if !self.write(line) {
-                    return RunEnd::SessionEnded {
-                        step: index,
-                        line: self.line.clone(),
-                    };
+                    return self.session_ended(index);
                 }
                 self.line = Some(line.clone());
             }
@@ -2452,11 +2454,11 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
         }
         let mut pressed_enter = false;
         loop {
-            let (window, start) = self.screen.window();
-            let all = self.screen.all();
+            let (all, start) = self.screen.window();
+            let window = &all[start..];
             // Stops first: an error never gets an answer.
             for stop in &self.plan.stops {
-                if let Some((found, _)) = stop.find(&window) {
+                if let Some((found, _)) = stop.find(window) {
                     return Waited::Ended(RunEnd::Stopped {
                         step: index,
                         line: self.line.clone(),
@@ -2483,7 +2485,7 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 }
             }
             if let PlannedWait::For(pattern) = &step.wait {
-                if let Some((_, end)) = pattern.find(&window) {
+                if let Some((_, end)) = pattern.find(window) {
                     self.screen.consume(start + end);
                     return Waited::Done;
                 }
@@ -2492,17 +2494,14 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 .plan
                 .answers
                 .iter()
-                .filter_map(|answer| answer.when.find(&window).map(|found| (found, answer)))
+                .filter_map(|answer| answer.when.find(window).map(|found| (found, answer)))
                 .min_by_key(|((found, _), _)| *found);
             if let Some(((found, end), answer)) = question {
                 let question = Screen::line_at(&all, start + found).trim().to_string();
                 self.screen.consume(start + end);
                 self.screen.sent(None);
                 if !self.write(&answer.send) {
-                    return Waited::Ended(RunEnd::SessionEnded {
-                        step: index,
-                        line: self.line.clone(),
-                    });
+                    return Waited::Ended(self.session_ended(index));
                 }
                 (self.report)(RunEvent::Answered { index, question });
                 continue;
@@ -2537,10 +2536,7 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             tokio::select! {
                 output = self.watch.next() => match output {
                     Some(bytes) => self.take(&bytes),
-                    None => return Waited::Ended(RunEnd::SessionEnded {
-                        step: index,
-                        line: self.line.clone(),
-                    }),
+                    None => return Waited::Ended(self.session_ended(index)),
                 },
                 () = tokio::time::sleep_until(until) => {
                     if at_prompt {
@@ -2550,20 +2546,14 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                     }
                     if pager && Instant::now() < deadline {
                         if !self.next_page() {
-                            return Waited::Ended(RunEnd::SessionEnded {
-                                step: index,
-                                line: self.line.clone(),
-                            });
+                            return Waited::Ended(self.session_ended(index));
                         }
                         continue;
                     }
                     if past && Instant::now() < deadline {
                         pressed_enter = true;
                         if !self.write("") {
-                            return Waited::Ended(RunEnd::SessionEnded {
-                                step: index,
-                                line: self.line.clone(),
-                            });
+                            return Waited::Ended(self.session_ended(index));
                         }
                         continue;
                     }

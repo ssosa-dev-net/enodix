@@ -26,7 +26,6 @@
 //! Neither ever holds a login: the headless binary reads the logins
 //! itself, and the digest pins the plan.
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use base64ct::{Base64UrlUnpadded, Encoding};
@@ -263,12 +262,7 @@ fn fingerprint_of(parts: &[&str]) -> String {
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part.as_bytes());
     }
-    hash.finalize()[..8]
-        .iter()
-        .fold(String::new(), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
+    crate::logging::hex(&hash.finalize()[..8])
 }
 
 /// The fingerprint written in `text` (a task's XML, a unit file), if any.

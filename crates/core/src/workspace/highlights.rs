@@ -20,7 +20,7 @@ use std::collections::HashSet;
 
 use serde_norway::{Mapping, Value};
 
-use super::scalar_text;
+use super::{entries, scalar_text};
 use crate::highlight::{
     built_in, built_in_rules, check_pattern, parse_color, BuiltInRule, HighlightRule,
     HighlightSource, ListedRule, COLOR_NAMES,
@@ -214,7 +214,7 @@ pub(super) fn write(document: &mut Mapping, previous: &str, rule: &HighlightRule
                 changes.insert(ENABLED.into(), false.into());
             }
             if changes.is_empty() {
-                remove(document, previous);
+                entries::remove(document, previous);
                 return;
             }
             changes
@@ -229,22 +229,7 @@ pub(super) fn write(document: &mut Mapping, previous: &str, rule: &HighlightRule
             definition
         }
     };
-    let name = Value::from(rule.name.as_str());
-    let definition = Value::Mapping(definition);
-    if !document.keys().any(|key| same_key(key, previous)) {
-        document.insert(name, definition);
-        return;
-    }
-    *document = std::mem::take(document)
-        .into_iter()
-        .map(|(key, value)| {
-            if same_key(&key, previous) {
-                (name.clone(), definition.clone())
-            } else {
-                (key, value)
-            }
-        })
-        .collect();
+    entries::put(document, previous, &rule.name, Value::Mapping(definition));
 }
 
 /// The rule called `name` among `rules`, what [`load`] lists of `document`;
@@ -256,7 +241,7 @@ pub(super) fn find<'a>(
 ) -> Result<Option<&'a ListedRule>, ()> {
     let listed = rules.iter().find(|listed| same(&listed.rule.name, name));
     let read = listed.is_some_and(|listed| listed.source != HighlightSource::BuiltIn);
-    if !read && document.keys().any(|key| same_key(key, name)) {
+    if !read && entries::has(document, name) {
         return Err(());
     }
     Ok(listed)
@@ -265,18 +250,7 @@ pub(super) fn find<'a>(
 /// Whether `name` is that of one of `rules`, what [`load`] lists of
 /// `document`, or of an entry that cannot be read as a rule.
 pub(super) fn taken(document: &Mapping, rules: &[ListedRule], name: &str) -> bool {
-    rules.iter().any(|listed| same(&listed.rule.name, name))
-        || document.keys().any(|key| same_key(key, name))
-}
-
-/// Removes the entry called `name` (ignoring case); false if there is none.
-pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
-    let key = document.keys().find(|key| same_key(key, name)).cloned();
-    key.is_some_and(|key| document.shift_remove(&key).is_some())
-}
-
-fn same_key(key: &Value, name: &str) -> bool {
-    scalar_text(key).is_some_and(|key| same(&key, name))
+    rules.iter().any(|listed| same(&listed.rule.name, name)) || entries::has(document, name)
 }
 
 /// Rule names are the same ignoring case and surrounding blanks.

@@ -64,7 +64,7 @@ use super::remote_approval::{
 };
 use super::{
     HostKeyDecision, HostKeyQuestion, Keepalive, LockGate, LoginPrompt, OpenError, QuestionId,
-    QuestionIds, RemoteAnswer, Reply, SessionManager, SessionTarget, SshTarget,
+    RemoteAnswer, Reply, SessionManager, SessionTarget, SshTarget,
 };
 use crate::credentials::{AddressChange, Profiles};
 use crate::known_hosts::KnownHosts;
@@ -549,7 +549,7 @@ impl AskForward for Asker {
                 _ => {}
             }
         }
-        question.id = QuestionIds.next();
+        question.id = QuestionId::next();
         let asked = question.clone();
         self.send(ForwardConnectionEvent::Forward { question });
         let gate = self.lock_gate.clone();

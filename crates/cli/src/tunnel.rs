@@ -33,7 +33,7 @@ use enodix_core::tunnel::{self, Planned, TunnelOptions, TunnelPlan, Tunnels};
 use enodix_core::workspace::{HostId, Workspace};
 
 use crate::credentials::{approval_to_print, data_folder, open_store};
-use crate::{option_and_value, print, scoped_export, Failure, END_OF_OPTIONS, NAME};
+use crate::{print, scoped_hosts, take_options, Failure, NAME};
 
 /// The version of the JSON line's format.
 const FORMAT: u32 = 1;
@@ -41,8 +41,7 @@ const FORMAT: u32 = 1;
 pub fn run(args: &[String]) -> Result<(), Failure> {
     let (args, legacy_login) = legacy_login(args)?;
     let (args, ports) = ports(&args)?;
-    let (workspace, exported) = scoped_export(&args)?;
-    let ids: Vec<HostId> = exported.hosts.into_iter().map(|host| host.id).collect();
+    let (workspace, ids) = scoped_hosts(&args)?;
     let behind = if legacy_login {
         tunnel::tunnelled_logging_in(&workspace, &ids)
     } else {
@@ -243,20 +242,15 @@ fn say_the_app_is_older(status: &mut serde_json::Value, logs_in: &[HostId]) {
 /// Takes the `--legacy-login` options out of `args`, up to the end of the
 /// options (`--`): the rest, and whether there was one.
 fn legacy_login(args: &[String]) -> Result<(Vec<String>, bool), Failure> {
-    let options = args.iter().position(|arg| arg == END_OF_OPTIONS);
-    let (options, others) = args.split_at(options.unwrap_or(args.len()));
-    let mut rest = Vec::with_capacity(args.len());
     let mut given = false;
-    for arg in options {
-        match option_and_value(arg) {
-            ("--legacy-login", None) => given = true,
-            ("--legacy-login", Some(_)) => {
-                return Err(Failure::Usage("--legacy-login takes no value".into()))
-            }
-            _ => rest.push(arg.clone()),
+    let rest = take_options(args, |option, attached, _| match (option, attached) {
+        ("--legacy-login", None) => {
+            given = true;
+            Ok(true)
         }
-    }
-    rest.extend(others.iter().cloned());
+        ("--legacy-login", Some(_)) => Err(Failure::Usage("--legacy-login takes no value".into())),
+        _ => Ok(false),
+    })?;
     Ok((rest, given))
 }
 
@@ -265,19 +259,10 @@ fn legacy_login(args: &[String]) -> Result<(Vec<String>, bool), Failure> {
 /// the order given. A value that is not a port (1 to 65535, in digits) is a
 /// usage error.
 fn ports(args: &[String]) -> Result<(Vec<String>, Vec<u16>), Failure> {
-    let mut rest = Vec::with_capacity(args.len());
     let mut ports = Vec::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == END_OF_OPTIONS {
-            rest.push(arg.clone());
-            rest.extend(args.by_ref().cloned());
-            break;
-        }
-        let (option, attached) = option_and_value(arg);
+    let rest = take_options(args, |option, attached, args| {
         if option != "--port" {
-            rest.push(arg.clone());
-            continue;
+            return Ok(false);
         }
         let value = match attached {
             // Checked as a port below, the empty value too.
@@ -298,6 +283,7 @@ fn ports(args: &[String]) -> Result<(Vec<String>, Vec<u16>), Failure> {
                 ))
             })?;
         ports.push(port);
-    }
+        Ok(true)
+    })?;
     Ok((rest, ports))
 }

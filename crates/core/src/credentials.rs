@@ -23,7 +23,7 @@
 
 use crate::names;
 use crate::policy::Forbidden;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -49,7 +49,7 @@ mod secrets;
 mod vault;
 mod vault_offer;
 
-pub(crate) use access::Members;
+pub(crate) use access::{now_ms, Members};
 pub use access::{
     AgentAccess, AgentApproval, AgentDecision, AgentQuestion, AgentRequest, AgentRequestKind,
     AgentSessionUse, AgentToken, JobGrant, AGENT_TOKEN_VARIABLE, APPROVAL_LIFETIME, CLI_NAME,
@@ -71,6 +71,7 @@ pub use managers::{
     SecretLookups, SecretManager, SecretPrograms, SecretPurpose, SecretReference, WaitingLookup,
     LOOKUP_HOLD, LOOKUP_TIME_LIMIT, UNATTENDED_TIME_LIMIT,
 };
+use places::KeptOfScope;
 pub use places::{
     logins_digest, AddressChange, AddressChanges, FolderAccess, LoginPlace, LoginPlaces, LoginWay,
     FILE_NAME as LOGIN_PLACES_FILE,
@@ -990,15 +991,8 @@ pub struct ProxyLoginUse {
 /// (ignoring case) to a proxy, once it is marked as a proxy login: what
 /// the user is shown before marking it from the command line (#387).
 pub fn proxy_login_uses(workspace: &Workspace, secret: &str) -> Vec<ProxyLoginUse> {
-    fn walk(folder: &Folder, ids: &mut Vec<HostId>) {
-        ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
-        for child in &folder.folders {
-            walk(child, ids);
-        }
-    }
-    let mut ids = Vec::new();
-    walk(workspace.tree(), &mut ids);
     let secret = secret.trim().to_lowercase();
+    let ids = workspace.tree().host_ids();
     ids.into_iter()
         .filter_map(|id| {
             let host = workspace.resolve_host(&id)?;
@@ -1822,7 +1816,6 @@ impl<'a> Profiles<'a> {
                 "{id} has no port: a raw TCP connection has no default one"
             )));
         }
-        let host = self.resolve(id)?;
         let mut target = self.telnet_target(id)?;
         // Raw TCP is never over TLS (#133).
         target.tls = None;
@@ -2035,7 +2028,11 @@ impl<'a> Profiles<'a> {
         let legs = self.legs(&host, own, own != Some(LoginWay::Serial))?;
         // What the card shows: the changes that send a secret. A key or
         // agent login's move is not asked about (settling keeps it).
-        let mut now = self.changes_of(&legs);
+        let mut kept = places.kept_of(&self.scope);
+        let mut now: Vec<AddressChange> = legs
+            .iter()
+            .filter_map(|leg| self.change_of(&kept, leg))
+            .collect();
         now.retain(|change| change.sends_secret);
         let unseen = legs.iter().any(|leg| {
             match shown.iter().find(|change| change.host == leg.host) {
@@ -2063,7 +2060,7 @@ impl<'a> Profiles<'a> {
             if !shown.iter().any(|change| change.host == leg.host) {
                 continue;
             }
-            self.remember(places, &leg).map_err(|error| {
+            self.remember(&mut kept, &leg).map_err(|error| {
                 StoreError(format!(
                     "the new address of {} could not be kept: {error}",
                     leg.name
@@ -2093,16 +2090,10 @@ impl<'a> Profiles<'a> {
 
     /// Every leg of every host, once per host and way.
     fn every_leg(&self) -> Result<Vec<Leg>, ProfileError> {
-        fn walk(folder: &Folder, ids: &mut Vec<HostId>) {
-            ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
-            for child in &folder.folders {
-                walk(child, ids);
-            }
-        }
-        let mut ids = Vec::new();
-        walk(self.workspace.tree(), &mut ids);
         let mut legs: Vec<Leg> = Vec::new();
-        for id in ids {
+        // Which of them each host has, by way.
+        let mut of_host: HashMap<(HostId, LoginWay), Vec<usize>> = HashMap::new();
+        for id in self.workspace.tree().host_ids() {
             let Some(host) = self.workspace.resolve_host(&id) else {
                 continue;
             };
@@ -2118,10 +2109,9 @@ impl<'a> Profiles<'a> {
                 // A jump host's own login and its login as a later hop may
                 // go to different places (its proxy is only for the first
                 // hop): each is listed.
-                let twice = legs.iter().any(|other| {
-                    other.host == leg.host && other.way == leg.way && other.now.same(&leg.now)
-                });
-                if !twice {
+                let known = of_host.entry((leg.host.clone(), leg.way)).or_default();
+                if !known.iter().any(|other| legs[*other].now.same(&leg.now)) {
+                    known.push(legs.len());
                     legs.push(leg);
                 }
             }
@@ -2146,9 +2136,11 @@ impl<'a> Profiles<'a> {
         *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = Some(BTreeMap::new());
         let found = self.every_leg();
         *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let found = found?;
+        let mut kept = places.kept_of(&self.scope);
         let mut left = Vec::new();
-        for leg in found? {
-            let Some(change) = self.change_of(places, &leg) else {
+        for leg in found {
+            let Some(change) = self.change_of(&kept, &leg) else {
                 continue;
             };
             if !change.sends_secret {
@@ -2164,7 +2156,7 @@ impl<'a> Profiles<'a> {
                 left.push(change);
                 continue;
             }
-            self.remember(places, &leg).map_err(|error| {
+            self.remember(&mut kept, &leg).map_err(|error| {
                 StoreError(format!(
                     "where the login of {} goes could not be kept: {error}",
                     leg.name
@@ -2349,8 +2341,12 @@ impl<'a> Profiles<'a> {
         let Some(places) = &self.places else {
             return Vec::new();
         };
+        if legs.is_empty() {
+            return Vec::new();
+        }
+        let kept = places.kept_of(&self.scope);
         legs.iter()
-            .filter_map(|leg| self.change_of(places, leg))
+            .filter_map(|leg| self.change_of(&kept, leg))
             .collect()
     }
 
@@ -2359,7 +2355,7 @@ impl<'a> Profiles<'a> {
     /// port, proxy, TLS), the way, the profile; or the host was never seen
     /// here. `None` when nothing does, or only what keeping it now says
     /// nothing about: a key or agent login's first one, TLS turned on.
-    fn change_of(&self, places: &LoginPlaces, leg: &Leg) -> Option<AddressChange> {
+    fn change_of(&self, kept: &KeptOfScope<'_>, leg: &Leg) -> Option<AddressChange> {
         let change = |was: Option<LoginPlace>| AddressChange {
             host: leg.host.clone(),
             name: leg.name.clone(),
@@ -2377,14 +2373,14 @@ impl<'a> Profiles<'a> {
         if leg.way == LoginWay::Proxy {
             // Kept by the secret's name, wherever it goes from. Its first
             // use waits too (#344): the workspace chose the proxy.
-            return match places.last_by(&self.scope, &leg.host, leg.way) {
-                Some(was) => (!was.same(&leg.now)).then(|| change(Some(was))),
+            return match kept.by(&leg.host, leg.way) {
+                Some(was) => (!was.place.same(&leg.now)).then(|| change(Some(was.place))),
                 None => Some(change(None)),
             };
         }
-        let Some(kept) = places
-            .kept_by(&self.scope, &leg.host, leg.way)
-            .or_else(|| places.kept_otherwise(&self.scope, &leg.host, leg.way))
+        let Some(kept) = kept
+            .by(&leg.host, leg.way)
+            .or_else(|| kept.otherwise(&leg.host, leg.way))
         else {
             // A host this computer has not seen (nothing kept, not even
             // what it was when first seen) waits, if it would send a secret.
@@ -2449,24 +2445,22 @@ impl<'a> Profiles<'a> {
 
     /// Whether `leg` is kept exactly as it goes now: way, place, profile,
     /// and as gone there (not only as first seen).
-    fn kept_as_now(&self, places: &LoginPlaces, leg: &Leg) -> bool {
-        places
-            .kept_by(&self.scope, &leg.host, leg.way)
-            .is_some_and(|kept| {
-                !kept.sighted
-                    && kept.place.same(&leg.now)
-                    && (leg.way == LoginWay::Proxy
-                        || kept
-                            .profile
-                            .as_deref()
-                            .is_some_and(|before| names::same_name(before, &leg.profile)))
-            })
+    fn kept_as_now(&self, kept: &KeptOfScope<'_>, leg: &Leg) -> bool {
+        kept.by(&leg.host, leg.way).is_some_and(|kept| {
+            !kept.sighted
+                && kept.place.same(&leg.now)
+                && (leg.way == LoginWay::Proxy
+                    || kept
+                        .profile
+                        .as_deref()
+                        .is_some_and(|before| names::same_name(before, &leg.profile)))
+        })
     }
 
     /// Keeps where `leg` goes now, with its profile (#343).
-    fn remember(&self, places: &LoginPlaces, leg: &Leg) -> std::io::Result<()> {
+    fn remember(&self, kept: &mut KeptOfScope<'_>, leg: &Leg) -> std::io::Result<()> {
         let profile = (leg.way != LoginWay::Proxy).then_some(leg.profile.as_str());
-        places.remember_login(&self.scope, &leg.host, leg.way, &leg.now, profile)
+        kept.remember(&leg.host, leg.way, &leg.now, profile)
     }
 
     /// [`Self::settle`] for the logins `legs` on the way to the host `id`.
@@ -2474,9 +2468,13 @@ impl<'a> Profiles<'a> {
         let Some(places) = &self.places else {
             return Ok(());
         };
-        let waiting: Vec<AddressChange> = self
-            .changes_of(legs)
-            .into_iter()
+        if legs.is_empty() {
+            return Ok(());
+        }
+        let mut kept = places.kept_of(&self.scope);
+        let waiting: Vec<AddressChange> = legs
+            .iter()
+            .filter_map(|leg| self.change_of(&kept, leg))
             .filter(|change| change.sends_secret)
             .collect();
         if !waiting.is_empty() {
@@ -2487,10 +2485,10 @@ impl<'a> Profiles<'a> {
             }));
         }
         for leg in legs {
-            if !self.kept_as_now(places, leg) {
+            if !self.kept_as_now(&kept, leg) {
                 // A place not kept only makes the next login a first one
                 // again: nothing better to do here.
-                let _ = self.remember(places, leg);
+                let _ = self.remember(&mut kept, leg);
             }
         }
         Ok(())

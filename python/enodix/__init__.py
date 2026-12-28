@@ -125,7 +125,8 @@ def inventory(
     (``enodix-cli inventory``, format 1): every host with the settings
     that apply to it, its jump hosts, folders, tags and custom fields; no
     secrets. Limit it to one of: the hosts in ``folder`` and below, those
-    of the saved filter ``filter``, or the host ids in ``hosts``. In a
+    of the saved filter ``filter``, or the host ids in ``hosts`` (an empty
+    ``hosts`` raises :class:`ValueError`; ``None`` is every host). In a
     script job, only the job's hosts are ever given, and ``workspace``
     defaults to the job's."""
     return run(["inventory", *_workspace_and_limit(workspace, folder, filter, hosts)])
@@ -152,6 +153,8 @@ def _limit(folder: Optional[str], filter: Optional[str], hosts: Optional[Iterabl
     starts with ``-``)."""
     args: List[str] = []
     host_ids = [hosts] if isinstance(hosts, str) else list(hosts or [])
+    if hosts is not None and not host_ids:
+        raise ValueError("hosts names no host: leave it out (or give None) for every host")
     given = [name for name, value in (("folder", folder), ("filter", filter)) if value is not None]
     if host_ids:
         given.append("hosts")
@@ -257,7 +260,7 @@ def host_credentials(workspace: Optional[Folder], hosts: Iterable[str]) -> Dict[
     answers: Dict[str, Dict[str, Any]] = {}
     for batch in _batches(ids):
         try:
-            printed = run(["credentials", *_workspace_and_hosts(root, batch)])
+            printed = run(["credentials", *_workspace_and_limit(root, None, None, batch)])
         except CliFailed as error:
             if error.status != EXIT_USAGE:
                 raise
@@ -284,13 +287,6 @@ def _batches(ids: List[str]) -> List[List[str]]:
         batches[-1].append(host)
         size += len(host) + 10
     return batches
-
-
-def _workspace_and_hosts(root: str, ids: List[str]) -> List[str]:
-    limit = [part for host in ids for part in option("--host", host)]
-    if root.startswith("-"):
-        return [*limit, *values(root)]
-    return [root, *limit]
 
 
 #: What the one-host form says, in its versions since #343, when the check

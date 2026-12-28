@@ -298,15 +298,15 @@ pub fn export(workspace: &Workspace, limit: &Limit) -> Result<InventoryExport, E
     export_within(workspace, limit, None)
 }
 
-/// Exports the hosts `limit` names from `workspace` that are also in
-/// `scope`, if given (the hosts of the script job asking): a folder, a
-/// filter or everything gives only those of them in the scope; host ids
-/// outside it are refused ([`ExportError::OutsideJob`]).
-pub fn export_within(
+/// The ids of the hosts `limit` names that are also in `scope`, if given
+/// (the hosts of the script job asking): a folder, a filter or everything
+/// gives only those of them in the scope; host ids outside it are refused
+/// ([`ExportError::OutsideJob`]).
+pub fn hosts_within(
     workspace: &Workspace,
     limit: &Limit,
     scope: Option<&[HostId]>,
-) -> Result<InventoryExport, ExportError> {
+) -> Result<Vec<HostId>, ExportError> {
     let mut ids = selected(workspace, limit)?;
     if let Some(scope) = scope {
         let scope: HashSet<&HostId> = scope.iter().collect();
@@ -330,6 +330,16 @@ pub fn export_within(
         }
         ids.retain(|id| scope.contains(id));
     }
+    Ok(ids)
+}
+
+/// [`export`] of the hosts [`hosts_within`] gives.
+pub fn export_within(
+    workspace: &Workspace,
+    limit: &Limit,
+    scope: Option<&[HostId]>,
+) -> Result<InventoryExport, ExportError> {
+    let ids = hosts_within(workspace, limit, scope)?;
     let hosts: Vec<ExportedHost> = ids
         .iter()
         .filter_map(|id| workspace.resolve_host(id))
@@ -369,11 +379,11 @@ pub fn export_within(
 /// The ids of the hosts `limit` names, in export order.
 pub(crate) fn selected(workspace: &Workspace, limit: &Limit) -> Result<Vec<HostId>, ExportError> {
     match limit {
-        Limit::All => Ok(sorted(hosts_below(workspace.tree()))),
+        Limit::All => Ok(sorted(workspace.tree().host_ids())),
         Limit::Folder(path) => {
             let folder = find_folder(workspace.tree(), path)
                 .ok_or_else(|| ExportError::UnknownFolder(path.clone()))?;
-            Ok(sorted(hosts_below(folder)))
+            Ok(sorted(folder.host_ids()))
         }
         Limit::Filter(name) => {
             let wanted = names::folded(name.trim());
@@ -416,15 +426,6 @@ fn sorted(mut ids: Vec<HostId>) -> Vec<HostId> {
     ids
 }
 
-/// Every host in `folder` and below.
-fn hosts_below(folder: &Folder) -> Vec<HostId> {
-    let mut ids: Vec<HostId> = folder.hosts.iter().map(|host| host.id.clone()).collect();
-    for child in &folder.folders {
-        ids.extend(hosts_below(child));
-    }
-    ids
-}
-
 /// The folder at `path` below `root`: each name (trimmed) matched exactly,
 /// else ignoring case.
 pub(crate) fn find_folder<'a>(root: &'a Folder, path: &str) -> Option<&'a Folder> {
@@ -462,12 +463,7 @@ fn folder_chain(folder: &str) -> Vec<String> {
 
 fn exported_host(workspace: &Workspace, resolved: &ResolvedHost) -> ExportedHost {
     let host = &resolved.host;
-    let folder = host
-        .id
-        .as_str()
-        .rsplit_once('/')
-        .map_or("", |(folder, _)| folder)
-        .to_owned();
+    let folder = host.id.folder().to_owned();
     let protocol = resolved.settings.protocol.value;
     let way_error = (protocol != Protocol::Serial)
         .then(|| workspace.unreadable_way(resolved))

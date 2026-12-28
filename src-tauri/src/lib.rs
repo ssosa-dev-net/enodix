@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use enodix_core::activity::ActivityLog;
@@ -295,6 +295,10 @@ struct Shell {
     layouts: LayoutStore,
     /// Held while `state.yaml` is read, changed and written back.
     app_state: Mutex<()>,
+    /// Held while a workspace is made the open one: two opens never mix.
+    opening: Mutex<()>,
+    /// How many were opened: one asked for before the last is late.
+    opened: AtomicU64,
     /// Where session logs go: per user, outside every workspace. The
     /// app's own folder; [`Shell::log_folder`] is what applies now (the
     /// user's folder and file name template, a workspace's approved
@@ -439,8 +443,11 @@ impl Shell {
                 .app_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            AppState::load(&self.data_folder)
-                .known_workspaces(None)
+            // Not known now: whose logs are whose is not either. Next time.
+            let Ok(state) = AppState::try_load(&self.data_folder) else {
+                return;
+            };
+            AppState::known_workspaces(&state, None)
                 .into_iter()
                 .map(|known| known.path)
                 .filter(|path| !same_folder(path, workspace.root()))
@@ -472,7 +479,30 @@ impl Shell {
 
     /// Makes `workspace` the open one and watches its folder, so that
     /// changes from outside (a git pull, an editor) reach the interface.
-    fn open(&self, app: &AppHandle, mut workspace: Workspace) -> WorkspaceView {
+    fn open(&self, app: &AppHandle, workspace: Workspace) -> WorkspaceView {
+        self.open_as_of(app, workspace, None)
+            .expect("nothing is late without a count")
+    }
+
+    /// [`Shell::open`], unless another was opened since [`Shell::opened`] was
+    /// `as_of`: then none, and nothing changes.
+    fn open_as_of(
+        &self,
+        app: &AppHandle,
+        workspace: Workspace,
+        as_of: Option<u64>,
+    ) -> Option<WorkspaceView> {
+        let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        if as_of.is_some_and(|as_of| as_of != self.opened.load(Ordering::SeqCst)) {
+            return None;
+        }
+        let view = self.open_now(app, workspace);
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        Some(view)
+    }
+
+    /// What [`Shell::open`] does, while `opening` is held.
+    fn open_now(&self, app: &AppHandle, mut workspace: Workspace) -> WorkspaceView {
         // Its profiles are kept under its own identifier (written to the
         // folder if it has none yet). Without one they stay under its path;
         // the interface shows why with the files that could not be loaded.
@@ -488,22 +518,12 @@ impl Shell {
         let root = workspace.root().to_path_buf();
         // The first folder its identifier is seen at may use its profiles;
         // another asks (#93).
-        let approved = match self.places.note_folder(&workspace) {
-            Ok(access) => access.approved(),
-            Err(error) => {
-                eprintln!("cannot keep the workspace's folder: {error}");
-                self.places.folder_access(&workspace).approved()
-            }
-        };
+        //
         // A workspace opened here for the first time is taken as it is; a
         // host added to it outside the app asks before a stored login
         // goes to it (#343). Not from a folder not approved for its
         // identifier: its hosts are taken once it is.
-        if approved {
-            if let Err(error) = self.places.note_hosts(&workspace) {
-                eprintln!("cannot keep the workspace's hosts: {error}");
-            }
-        }
+        self.note_workspace(&workspace);
         // Before anything else is told: it can take a while.
         let layouts_of = workspace.credential_scope();
         let open = self.workspace().as_ref().map(Workspace::credential_scope);
@@ -587,7 +607,7 @@ impl Shell {
             .app_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut state = AppState::load(&self.data_folder);
+        let mut state = AppState::try_load(&self.data_folder)?;
         let result = change(&mut state);
         state.save(&self.data_folder)?;
         Ok(result)
@@ -609,18 +629,17 @@ impl Shell {
 
     /// Makes `workspace` the open one and adds it to the known workspaces
     /// (at the top), to reopen on the next launch.
-    fn open_and_remember(
-        &self,
-        app: &AppHandle,
-        workspace: Workspace,
-    ) -> Result<WorkspaceView, String> {
+    fn open_and_remember(&self, app: &AppHandle, workspace: Workspace) -> WorkspaceView {
         let path = workspace.root().to_path_buf();
-        let view = self.open(app, workspace);
-        self.update_state(|state| state.remember(&path))
-            .map_err(|error| {
-                format!("the workspace opened, but could not be remembered: {error}")
-            })?;
-        Ok(view)
+        let mut view = self.open(app, workspace);
+        // It is open all the same: a failure here is shown with it.
+        if let Err(error) = self.update_state(|state| state.remember(&path)) {
+            view.problems.push(Problem {
+                file: "state.yaml".into(),
+                message: format!("the workspace opened, but could not be remembered: {error}"),
+            });
+        }
+        view
     }
 
     /// Has the workspace's watcher look for changes the system did not
@@ -633,6 +652,23 @@ impl Shell {
             .as_ref()
         {
             watcher.look_now();
+        }
+    }
+
+    /// Keeps on this computer the folder `workspace` is in and, where that is
+    /// approved for its identifier, its hosts as they are now.
+    fn note_workspace(&self, workspace: &Workspace) {
+        let approved = match self.places.note_folder(workspace) {
+            Ok(access) => access.approved(),
+            Err(error) => {
+                eprintln!("cannot keep the workspace's folder: {error}");
+                self.places.folder_access(workspace).approved()
+            }
+        };
+        if approved {
+            if let Err(error) = self.places.note_hosts(workspace) {
+                eprintln!("cannot keep the workspace's hosts: {error}");
+            }
         }
     }
 
@@ -685,20 +721,10 @@ impl Shell {
         let result = workspace.refresh_with(fresh);
         // Its id may have changed with `_workspace.yaml`: one never seen
         // here is noted at this folder, one approved elsewhere asks (#93).
-        let approved = match self.places.note_folder(workspace) {
-            Ok(access) => access.approved(),
-            Err(error) => {
-                eprintln!("cannot keep the workspace's folder: {error}");
-                self.places.folder_access(workspace).approved()
-            }
-        };
+        //
         // Only a workspace opened here for the first time takes its hosts
         // as they are; this reload's new hosts are not seen (#343).
-        if approved {
-            if let Err(error) = self.places.note_hosts(workspace) {
-                eprintln!("cannot keep the workspace's hosts: {error}");
-            }
-        }
+        self.note_workspace(workspace);
         answer_for(app, workspace, &self.places);
         let view = (workspace.revision() != revision).then(|| self.view(workspace));
         let unreachable = matches!(
@@ -1240,7 +1266,7 @@ fn workspace_open_now(
         refuse_other_folder(&root)?;
     }
     let workspace = Workspace::open(root).map_err(|error| error.to_string())?;
-    shell.open_and_remember(&app, workspace)
+    Ok(shell.open_and_remember(&app, workspace))
 }
 
 /// Refuses, before anything is written, to make a folder of other things a
@@ -1275,7 +1301,7 @@ fn workspace_create_now(
     // be resolved now that the folder is there).
     let workspace =
         Workspace::open(resolved_path(created.root())).map_err(|error| error.to_string())?;
-    shell.open_and_remember(&app, workspace)
+    Ok(shell.open_and_remember(&app, workspace))
 }
 
 /// The known workspaces, most recently opened first (the switcher's list).
@@ -1316,7 +1342,8 @@ fn workspace_forget_now(
     Ok(shell.known_workspaces())
 }
 
-/// Reopens the workspace that was open last, if there was one.
+/// Reopens the workspace that was open last, if there was one. None too once
+/// the user opened another while its folder was read: that one stays.
 #[tauri::command]
 async fn workspace_restore(app: AppHandle) -> Result<Option<WorkspaceView>, String> {
     off_app(app, move |app| {
@@ -1330,6 +1357,7 @@ fn workspace_restore_now(
     shell: State<'_, Shell>,
 ) -> Result<Option<WorkspaceView>, String> {
     shell.refuse_if_locked()?;
+    let as_of = shell.opened.load(Ordering::SeqCst);
     let Some(path) = AppState::load(&shell.data_folder).last_workspace else {
         return Ok(None);
     };
@@ -1343,7 +1371,7 @@ fn workspace_restore_now(
         ));
     }
     let workspace = Workspace::open(&path).map_err(|error| error.to_string())?;
-    Ok(Some(shell.open(&app, workspace)))
+    Ok(shell.open_as_of(&app, workspace, Some(as_of)))
 }
 
 /// The workspace after an edit, and what the edit returned (a new path or
@@ -1693,17 +1721,10 @@ fn named_profiles(workspace: &Workspace, ids: &[HostId]) -> Vec<(HostId, Option<
 
 /// The hosts in the folder `path` and every folder below it.
 fn hosts_below(workspace: &Workspace, path: &str) -> Vec<HostId> {
-    fn walk(folder: &enodix_core::workspace::Folder, ids: &mut Vec<HostId>) {
-        ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
-        for child in &folder.folders {
-            walk(child, ids);
-        }
-    }
-    let mut ids = Vec::new();
-    if let Some(folder) = workspace.folder(path) {
-        walk(folder, &mut ids);
-    }
-    ids
+    workspace
+        .folder(path)
+        .map(|folder| folder.host_ids())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -3746,27 +3767,27 @@ async fn job_start(
         confirmed: confirmed_guarded.unwrap_or(false),
         outside_production: preferred.lock().guard_outside_production,
     };
-    let peeked = plans
+    let runs_script = plans
         .lock()
         .ready(plan, &confirmed_production, guard)
         .map_err(|refused| refused.to_string())?
         .plan
-        .clone();
+        .step
+        .runs_script();
     // A script job runs with the interpreter as it is now (checked here,
     // which takes a moment, before the plan is taken).
-    let script = match peeked.step {
-        ref step if step.runs_script() => {
-            let python = python.inner().clone();
-            let mut options = tauri::async_runtime::spawn_blocking(move || python.script_options())
-                .await
-                .map_err(|error| error.to_string())??;
-            // The job's processes get its token for its hosts' logins.
-            options.agent = Some(agent.0.clone());
-            // Its tunnels go over the app's own connections (#125).
-            options.tunnels = Some(jumps::tunnel_planner(&app, root.clone()));
-            Some(options)
-        }
-        _ => None,
+    let script = if runs_script {
+        let python = python.inner().clone();
+        let mut options = tauri::async_runtime::spawn_blocking(move || python.script_options())
+            .await
+            .map_err(|error| error.to_string())??;
+        // The job's processes get its token for its hosts' logins.
+        options.agent = Some(agent.0.clone());
+        // Its tunnels go over the app's own connections (#125).
+        options.tunnels = Some(jumps::tunnel_planner(&app, root.clone()));
+        Some(options)
+    } else {
+        None
     };
     let mut plans = plans.lock();
     // Kept since the look before the interpreter check (a plan under an
@@ -3984,19 +4005,12 @@ fn config_backed_up(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
 ) -> Result<Vec<BackedUpHost>, String> {
-    fn walk(folder: &enodix_core::workspace::Folder, ids: &mut Vec<HostId>) {
-        ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
-        for child in &folder.folders {
-            walk(child, ids);
-        }
-    }
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
     let Some(id) = workspace.id() else {
         return Ok(Vec::new());
     };
-    let mut hosts = Vec::new();
-    walk(workspace.tree(), &mut hosts);
+    let hosts = workspace.tree().host_ids();
     configs
         .0
         .backed_up(id, &hosts)
@@ -4045,20 +4059,13 @@ async fn config_search(
     workspace: MadeFor,
     search: ConfigSearch,
 ) -> Result<ConfigSearchResults, String> {
-    fn walk(folder: &enodix_core::workspace::Folder, ids: &mut Vec<HostId>) {
-        ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
-        for child in &folder.folders {
-            walk(child, ids);
-        }
-    }
     let (id, hosts) = {
         let guard = shell.workspace();
         let workspace = workspace.among(guard.as_ref())?;
         let Some(id) = workspace.id() else {
             return Ok(ConfigSearchResults::default());
         };
-        let mut hosts = Vec::new();
-        walk(workspace.tree(), &mut hosts);
+        let hosts = workspace.tree().host_ids();
         (id.to_string(), hosts)
     };
     configs
@@ -4417,7 +4424,7 @@ async fn session_open(
     let agent_forwarded = manager.agent_forwarded(id).unwrap_or(false);
     records.record(id, record.clone());
     drop(held);
-    tabs.attach(window, tab, id, transport);
+    tabs.attach(window, tab, id, transport, &manager, &records)?;
     let consumer = relays.start(
         id,
         window,
@@ -5169,7 +5176,7 @@ async fn session_duplicate(
         .map_err(|error| error.to_string())?;
     records.copy(SessionId(id), copy);
     let transport = manager.transport(copy).map_err(|error| error.to_string())?;
-    tabs.attach(window, tab, copy, transport);
+    tabs.attach(window, tab, copy, transport, &manager, &records)?;
     let consumer = relays.start(
         copy,
         window,
@@ -5193,7 +5200,6 @@ async fn session_duplicate(
     let agent_forwarded = manager
         .agent_forwarded(copy)
         .map_err(|error| error.to_string())?;
-    let transport = manager.transport(copy).map_err(|error| error.to_string())?;
     let record = records
         .get(copy)
         .unwrap_or_else(|| SessionRecord::new("", ""));
@@ -5228,10 +5234,27 @@ impl Tabs {
 
     /// Records the session `window`'s `tab` shows. A tab closed while its
     /// session was opening is gone; the interface discards that session.
-    fn attach(&self, window: WindowId, tab: TabId, session: SessionId, transport: Transport) {
-        let _ = self
-            .lock()
-            .attach_transport(window, tab, session, transport);
+    /// Refused once the window closed: its page is gone too, so the session
+    /// is discarded here.
+    fn attach(
+        &self,
+        window: WindowId,
+        tab: TabId,
+        session: SessionId,
+        transport: Transport,
+        manager: &SessionManager,
+        records: &SessionRecords,
+    ) -> Result<(), String> {
+        {
+            let mut windows = self.lock();
+            if windows.windows().contains(&window) {
+                let _ = windows.attach_transport(window, tab, session, transport);
+                return Ok(());
+            }
+        }
+        manager.discard(session);
+        records.forget(session);
+        Err("the window was closed".into())
     }
 }
 
@@ -5949,6 +5972,18 @@ struct PasteStopped {
     token: PasteToken,
 }
 
+/// Tells the windows that a paste, or a line of it, was not sent to the
+/// session `id`, and why: its terminal says it.
+fn tell_paste_refused(app: &AppHandle, id: u64, reason: &str) {
+    let _ = app.emit(
+        PASTE_REFUSED_EVENT,
+        PasteNotSent {
+            id,
+            reason: reason.to_owned(),
+        },
+    );
+}
+
 /// [`session_input`] once a pasted line has room: how it went.
 #[allow(clippy::too_many_arguments)]
 fn session_input_now(
@@ -5995,13 +6030,7 @@ fn session_input_now(
             return LineAnswer::Stopped;
         }
         let reason = refused.to_string();
-        let _ = app.emit(
-            PASTE_REFUSED_EVENT,
-            PasteNotSent {
-                id,
-                reason: reason.clone(),
-            },
-        );
+        tell_paste_refused(app, id, &reason);
         return LineAnswer::Refused { reason };
     }
     let targets = tabs.lock().input_targets(SessionId(id), origin);
@@ -6023,15 +6052,10 @@ fn session_input_now(
         .withheld
         .into_iter()
         .find(|(session, _)| *session == SessionId(id));
+    let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);
     if let Some((_, reason)) = own {
-        if matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste) {
-            let _ = app.emit(
-                PASTE_REFUSED_EVENT,
-                PasteNotSent {
-                    id,
-                    reason: reason.clone(),
-                },
-            );
+        if pasted {
+            tell_paste_refused(app, id, &reason);
             // The window stops the paste: nothing of it went anywhere.
             if targets.is_empty() {
                 return LineAnswer::Refused { reason };
@@ -6051,7 +6075,6 @@ fn session_input_now(
     // never another member's typing that reached it.
     let recorded = targets.contains(&SessionId(id));
     // Backspace and Delete send what each target's host wants (#100).
-    let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);
     let mut answer = LineAnswer::Sent;
     for (targets, data) in records.route_input(&targets, origin, &data) {
         let fanout = manager.write_to_sessions(&targets, &data);
@@ -6059,13 +6082,7 @@ fn session_input_now(
         // said in the session's terminal, as a refused paste is.
         if pasted && fanout.full.contains(&SessionId(id)) {
             let reason = enodix_core::session::SessionError::InputFull.to_string();
-            let _ = app.emit(
-                PASTE_REFUSED_EVENT,
-                PasteNotSent {
-                    id,
-                    reason: reason.clone(),
-                },
-            );
+            tell_paste_refused(app, id, &reason);
             answer = LineAnswer::Refused { reason };
         }
     }
@@ -6679,27 +6696,28 @@ async fn window_detach_run(
         return Err(format!("{run:?} is not a run"));
     }
     let label = format!("{RUN_WINDOW_PREFIX}{run}");
+    open_detached(
+        &app,
+        label,
+        format!("{} - run {run}", product_name(&app)),
+        &preferred,
+    )
+}
+
+/// Shows the detached window labelled `label`: the one that is open, else a
+/// new one with no system frame, as the page draws its own (#80), and with
+/// the shadow that keeps its edge and Windows 11's corners.
+fn open_detached(
+    app: &AppHandle,
+    label: String,
+    title: String,
+    preferred: &UserPreferences,
+) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.unminimize();
         return window.set_focus().map_err(|error| error.to_string());
     }
     let theme = window_theme(preferred.lock().theme);
-    open_detached(
-        &app,
-        label,
-        format!("{} - run {run}", product_name(&app)),
-        theme,
-    )
-}
-
-/// Opens a detached window: no system frame, the page draws its own
-/// (#80), with the shadow that keeps its edge and Windows 11's corners.
-fn open_detached(
-    app: &AppHandle,
-    label: String,
-    title: String,
-    theme: Option<tauri::Theme>,
-) -> Result<(), String> {
     pages::window(app, label)
         .title(title)
         .inner_size(900.0, 640.0)
@@ -6746,16 +6764,11 @@ async fn window_detach_configs(
         return Err("no host to show".into());
     }
     let label = config_window_label(&host);
-    if let Some(window) = app.get_webview_window(&label) {
-        let _ = window.unminimize();
-        return window.set_focus().map_err(|error| error.to_string());
-    }
-    let theme = window_theme(preferred.lock().theme);
     open_detached(
         &app,
         label,
         format!("{} - config history {host}", product_name(&app)),
-        theme,
+        &preferred,
     )
 }
 
@@ -7353,7 +7366,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(tftp::TftpServers::default());
             app.manage(sftp::SftpServers::default());
             app.manage(ftp::FtpServers::default());
-            let preferences = Preferences::load(&data_folder);
+            let preferred = UserPreferences::read(&data_folder);
+            let preferences = preferred.lock().clone();
             app.state::<Configs>()
                 .0
                 .set_git_repositories(preferences.git_repositories());
@@ -7382,7 +7396,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             shared_jumps.set_sharing(preferences.jump_sharing());
             jumps::tell_windows(app.handle().clone(), shared_jumps.clone());
             policy::tell_windows(app.handle().clone(), locker.clone(), shared_jumps.clone());
-            app.manage(UserPreferences::new(preferences));
+            app.manage(preferred);
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks
             // if the preference says so.
@@ -7471,6 +7485,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 layouts: LayoutStore::new(data_folder.clone()),
                 data_folder,
                 app_state: Mutex::new(()),
+                opening: Mutex::new(()),
+                opened: AtomicU64::new(0),
                 log_preferences: Mutex::new(log_preferences),
                 logs,
                 log_copies,
@@ -7971,9 +7987,9 @@ const LOG_COPIES_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// `enodix_core::job`.) The edits sent are written (#494), and the logs of
 /// open sessions finished (#154).
 fn end_with_the_app(app: &AppHandle) {
-    tftp::stop_on_exit(app);
-    sftp::stop_on_exit(app);
-    ftp::stop_on_exit(app);
+    serve::stop_on_exit::<enodix_core::serve::tftp::TftpServer>(app);
+    serve::stop_on_exit::<enodix_core::serve::sftp::SftpServer>(app);
+    serve::stop_on_exit::<enodix_core::serve::ftp::FtpServer>(app);
     let until = std::time::Instant::now() + job::APP_CLOSE_WAIT;
     let setup = app.state::<Arc<python::PythonSetup>>().cancel_running();
     let left = app

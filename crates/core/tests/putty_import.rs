@@ -690,3 +690,17 @@ fn the_registry_gives_non_ascii_values_as_written() {
         Err(PuttyError::NoSessions)
     ));
 }
+
+#[test]
+fn a_registry_key_with_letters_that_change_length_keeps_the_session_name() {
+    let putty = Putty::parse_reg(
+        "Windows Registry Editor Version 5.00\r\n\r\n\
+         [HKEY_USERS\\\u{130}x\\Software\\SimonTatham\\PuTTY\\Sessions\\router1]\r\n\
+         \"HostName\"=\"192.0.2.81\"\r\n\
+         [HKEY_USERS\\\u{130}x\\Software\\SimonTatham\\PuTTY\\Sessions\\\u{e9}cole]\r\n\
+         \"HostName\"=\"192.0.2.82\"\r\n",
+    )
+    .unwrap();
+    let sources: Vec<&str> = putty.sessions.iter().map(|s| s.source.as_str()).collect();
+    assert_eq!(sources, ["router1", "\u{e9}cole"]);
+}

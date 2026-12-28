@@ -186,7 +186,8 @@ a desktop without a keyring) or it has no default keyring to write to, the
 app has no keychain for now: the Logins view says so and why, and the
 vault is the only store. It looks again when you open the Logins view,
 and when credentials are next needed (at most every 30 seconds), so a
-keyring that starts after the app is used without a restart. `enodix-cli` looks for it the same way, so
+keyring that starts after the app, or starts again while it runs, is used
+without a restart. `enodix-cli` looks for it the same way, so
 run over SSH it may find no keychain where the app, on the desktop, has
 one: it then says so instead of reading nothing silently.
 
@@ -703,6 +704,7 @@ readable by anyone who can read your files:
 | Port forwards of your own | `<data folder>\own_forwards.json` | No (hosts, addresses and ports) |
 | The config git store, if you turn it on   | the folder you chose                                  | No (secrets masked by default)          |
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
+| A preferences, workspace list or tab layouts file the app found damaged | beside the new one, as `<name>.damaged-<numbers>` | No |
 | The Python environment and its choice     | `<local folder>\python`, `<data folder>\python.yaml`  | No                                      |
 | Files you download from devices           | where you save them                                   | No                                      |
 | The window's web view data                | `<local folder>\EBWebView`                            | No, but a crash report of the window's engine in it can hold what a terminal showed or what was being typed |
@@ -980,13 +982,15 @@ A script's own connections check the device's host key against the keys
 the app trusts when the Python package sets them up: through a tunnel, and
 for a host reached directly too (Netmiko, scrapli, NAPALM's
 Netmiko-based drivers). **Fill in from devices** sends no login to a host
-whose key the app has not trusted yet. The Nornir plugin still connects to
+whose key the app has not trusted yet, and leaves out a host whose NAPALM
+driver does not check the key (`junos`, `iosxr_netconf` and `nxos` over
+NX-API): it uses `ios`, `eos`, `nxos_ssh` and `iosxr` only. The Nornir plugin still connects to
 such a host only when you ask for it by name (`allow_unchecked_host_keys`):
 by default it gets no username, password, key or enable secret, and a
 warning names it. Even a host with a trusted key gives its login only to
 the plugins that check the key against the app's: Netmiko, scrapli and
 NAPALM's `ios` and `nxos_ssh` drivers. `nornir_paramiko` (which accepts any
-new key), NAPALM's `junos`, `iosxr_netconf`, `eos` and `nxos`, and
+new key), NAPALM's `junos`, `iosxr`, `iosxr_netconf`, `eos` and `nxos`, and
 `nornir_netconf` (your own `~/.ssh/known_hosts`) get none unless you name
 them for that host, with a warning each time it loads. Connect to each host once in the app, and trust and
 remember its key, before a script logs in to it.

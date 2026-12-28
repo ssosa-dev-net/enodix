@@ -44,7 +44,8 @@
 //! - TCP keepalive on the socket, timed from the connect timeout too
 //!   ([`tcp::keep_alive`]), for the devices the probe leaves alone. It
 //!   notices only a link that drops packets (no acknowledgement comes),
-//!   and only while the session is reading.
+//!   and only while the session is reading and nothing written waits for
+//!   an acknowledgement: then the system's own limit holds.
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};

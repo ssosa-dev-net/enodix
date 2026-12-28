@@ -23,9 +23,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::sessions::{decode_text, Folders};
 use super::{
     cap_reason, check_profile_name, existing_hosts, is_secret_name, profiles_to_set_up,
-    settle_entries, write_planned, ImportReport, JumpEntry, Planned, ReportEntry, SettleEntry,
+    settle_entries, write_planned, ImportReport, Planned, PreviewEntry, ReportEntry,
     PASSWORDS_SKIPPED,
 };
 pub use super::{
@@ -99,7 +100,7 @@ impl CsvTable {
 
     /// Reads CSV text (see the module documentation for what is accepted).
     pub fn parse(bytes: &[u8]) -> Result<Self, CsvError> {
-        let text = decode(bytes)?;
+        let text = decode_text(bytes).ok_or(CsvError::NotText)?;
         let separator = detect_separator(&text);
         let mut records = records(&text, separator.char())?.into_iter();
         let (_, headers) = records.next().ok_or(CsvError::Empty)?;
@@ -111,35 +112,6 @@ impl CsvTable {
                 .collect(),
         })
     }
-}
-
-/// The text of a file: UTF-16 or UTF-8 by their byte-order mark, else UTF-8,
-/// else Windows-1252.
-fn decode(bytes: &[u8]) -> Result<String, CsvError> {
-    let utf16 = |bytes: &[u8], from: fn([u8; 2]) -> u16| {
-        if !bytes.len().is_multiple_of(2) {
-            return Err(CsvError::NotText);
-        }
-        let units = bytes.chunks(2).map(|pair| from([pair[0], pair[1]]));
-        char::decode_utf16(units)
-            .collect::<Result<String, _>>()
-            .map_err(|_| CsvError::NotText)
-    };
-    let text = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        utf16(rest, u16::from_le_bytes)?
-    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        utf16(rest, u16::from_be_bytes)?
-    } else {
-        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        match std::str::from_utf8(bytes) {
-            Ok(text) => text.to_string(),
-            Err(_) => bytes.iter().map(|&b| windows_1252(b)).collect(),
-        }
-    };
-    if text.contains('\0') {
-        return Err(CsvError::NotText);
-    }
-    Ok(text)
 }
 
 /// The character a Windows-1252 byte stands for.
@@ -527,13 +499,7 @@ pub fn suggest_mapping(headers: &[String]) -> Vec<ColumnTarget> {
     headers
         .iter()
         .map(|header| {
-            let words: Vec<String> = header
-                .to_lowercase()
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|word| !word.is_empty())
-                .map(str::to_string)
-                .collect();
-            let normal = words.join(" ");
+            let normal = normal(header);
             if normal.is_empty() {
                 return ColumnTarget::Ignore;
             }
@@ -663,48 +629,29 @@ pub struct PreviewRow {
 
 const EMPTY_ROW: &str = "the row has nothing to import";
 
-impl SettleEntry for PreviewRow {
-    fn username(&self) -> Option<&str> {
-        self.username.as_deref()
+impl PreviewEntry for PreviewRow {
+    fn line(&self) -> Option<usize> {
+        Some(self.line)
     }
 
-    fn imported(&self) -> bool {
-        self.host.is_some()
-    }
-
-    fn set_profile(&mut self, name: &str) {
-        if let Some(host) = &mut self.host {
-            host.settings.credential_profile = Some(name.to_string());
-        }
-    }
-
-    fn fail_profile(&mut self, reason: String) {
-        self.outcome = PreviewOutcome::Fail { reason };
-        self.host = None;
-    }
-}
-
-impl JumpEntry for PreviewRow {
     fn name(&self) -> &str {
         &self.name
     }
 
-    fn id(&self) -> Option<HostId> {
-        match (&self.outcome, &self.host) {
-            (PreviewOutcome::Create { id } | PreviewOutcome::Exists { id }, Some(_)) => {
-                Some(id.clone())
-            }
-            _ => None,
-        }
+    fn outcome(&self) -> &PreviewOutcome {
+        &self.outcome
     }
 
-    fn jump_host(&mut self) -> Option<&mut Option<String>> {
-        self.host.as_mut().map(|host| &mut host.settings.jump_host)
+    fn host(&self) -> Option<&ImportedHost> {
+        self.host.as_ref()
     }
 
-    fn fail(&mut self, reason: String) {
-        self.outcome = PreviewOutcome::Fail { reason };
-        self.host = None;
+    fn result_mut(&mut self) -> (&mut PreviewOutcome, &mut Option<ImportedHost>) {
+        (&mut self.outcome, &mut self.host)
+    }
+
+    fn username(&self) -> Option<&str> {
+        self.username.as_deref()
     }
 }
 
@@ -741,30 +688,9 @@ impl CsvImport {
             skipped: preview.skipped_columns.clone(),
             ..ImportReport::default()
         };
-        let planned: Vec<Planned<'_>> = preview
-            .rows
-            .iter()
-            .map(|row| Planned {
-                line: Some(row.line),
-                name: &row.name,
-                outcome: &row.outcome,
-                host: row.host.as_ref(),
-            })
-            .collect();
+        let planned: Vec<Planned<'_>> = preview.rows.iter().map(PreviewEntry::planned).collect();
         write_planned(workspace, &planned, replace, &mut report);
-        report.profiles = profiles_to_set_up(
-            preview.rows.iter().map(|row| {
-                (
-                    Some(row.line),
-                    row.username.as_deref(),
-                    row.host
-                        .as_ref()
-                        .and_then(|host| host.settings.credential_profile.as_deref()),
-                )
-            }),
-            &preview.proposed_profiles,
-            &report,
-        );
+        report.profiles = profiles_to_set_up(&preview.rows, &preview.proposed_profiles, &report);
         Ok(report)
     }
 }
@@ -838,9 +764,7 @@ struct Planner<'a> {
     workspace: &'a Workspace,
     /// Columns never written: passwords.
     secret: Vec<bool>,
-    /// New folders by lower-case path → the path as first written.
-    new_folders: HashMap<String, String>,
-    new_folder_order: Vec<String>,
+    folders: Folders,
     /// Hosts already planned by lower-case `folder/name` → their line.
     planned: HashMap<String, usize>,
     /// Existing hosts by folder path, then lower-case file stem.
@@ -926,8 +850,7 @@ impl<'a> Planner<'a> {
             import,
             workspace,
             secret,
-            new_folders: HashMap::new(),
-            new_folder_order: Vec::new(),
+            folders: Folders::default(),
             planned: HashMap::new(),
             existing: HashMap::new(),
             wants: Vec::new(),
@@ -958,24 +881,10 @@ impl<'a> Planner<'a> {
             .collect();
         let mut rows: Vec<PreviewRow> = table.rows.iter().map(|row| self.plan_row(row)).collect();
         let proposed_profiles = self.settle(&mut rows);
-        // Only the folders the rows that will be written need (a row that
-        // failed to find its jump host has none).
-        let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for row in &rows {
-            if let (PreviewOutcome::Create { .. }, Some(host)) = (&row.outcome, &row.host) {
-                // The folder and every folder above it.
-                let mut path = String::new();
-                for name in host.folder.split('/').filter(|name| !name.is_empty()) {
-                    path = join(&path, name);
-                    needed.insert(names::folded(&path));
-                }
-            }
-        }
-        self.new_folder_order
-            .retain(|folder| needed.contains(&names::folded(folder)));
+        let new_folders = self.folders.needed(&rows);
         Ok(ImportPreview {
             rows,
-            new_folders: self.new_folder_order,
+            new_folders,
             skipped_columns,
             proposed_profiles,
         })
@@ -1169,7 +1078,11 @@ impl<'a> Planner<'a> {
             Ok(checked) => checked.to_string(),
             Err(reason) => return fail(name, reason),
         };
-        let folder = match self.folder(&folder_path) {
+        let path = folder_path.split(['/', '\\']);
+        let folder = match self
+            .folders
+            .resolve(self.workspace, &self.import.target, path)
+        {
             Ok(folder) => folder,
             Err(reason) => return fail(name, format!("folder path {folder_path}: {reason}")),
         };
@@ -1196,61 +1109,13 @@ impl<'a> Planner<'a> {
         let outcome = match self.existing_host(&folder, &host_name) {
             Some(id) => PreviewOutcome::Exists { id },
             None => {
-                self.note_new_folders(&folder);
+                self.folders.note_new(self.workspace, &folder);
                 PreviewOutcome::Create {
                     id: HostId::new(join(&folder, &format!("{host_name}.{HOST_EXTENSION}"))),
                 }
             }
         };
         preview(host_name, outcome, Some(host), username)
-    }
-
-    /// The workspace path of the folder `path` names below the target: each
-    /// name matched to an existing folder ignoring case, or to a new folder
-    /// another row names.
-    fn folder(&self, path: &str) -> Result<String, String> {
-        let mut current = self.import.target.clone();
-        let mut existing = self.workspace.folder(&current);
-        for name in path
-            .split(['/', '\\'])
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-        {
-            let name = check_import_name(name)?;
-            let child = existing.and_then(|folder| {
-                folder
-                    .folders
-                    .iter()
-                    .find(|child| names::same_name(&child.name, name))
-            });
-            current = match child {
-                Some(child) => child.path.clone(),
-                None => {
-                    let path = join(&current, name);
-                    self.new_folders
-                        .get(&names::folded(&path))
-                        .cloned()
-                        .unwrap_or(path)
-                }
-            };
-            existing = child;
-        }
-        Ok(current)
-    }
-
-    /// Records the folders of `folder` that do not exist yet.
-    fn note_new_folders(&mut self, folder: &str) {
-        let mut current = String::new();
-        for name in folder.split('/').filter(|n| !n.is_empty()) {
-            current = join(&current, name);
-            if self.workspace.folder(&current).is_none()
-                && !self.new_folders.contains_key(&names::folded(&current))
-            {
-                self.new_folders
-                    .insert(names::folded(&current), current.clone());
-                self.new_folder_order.push(current.clone());
-            }
-        }
     }
 
     /// The host of the folder at `folder` that a new host called `name`

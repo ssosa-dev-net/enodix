@@ -7,12 +7,13 @@
 //! and every import ends with an [`ImportReport`].
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::names;
 use crate::workspace::import::{HostWrite, ImportedValues, WriteOutcome};
-use crate::workspace::{CustomField, HostId, Settings, Workspace};
+use crate::workspace::{CustomField, HostId, Origin, Settings, Workspace};
 
 pub mod ansible;
 pub mod csv;
@@ -184,6 +185,24 @@ pub(crate) fn read_reason(error: &std::io::Error) -> String {
     }
 }
 
+/// Refuses a file of `size` bytes when that is more than `most`.
+pub(crate) fn check_size(size: u64, most: u64) -> Result<(), String> {
+    if size > most {
+        return Err(format!(
+            "the file is larger than {} MiB",
+            most / 1024 / 1024
+        ));
+    }
+    Ok(())
+}
+
+/// The bytes of the file at `path`, of at most `most`, or why it is not read.
+pub(crate) fn read_capped(path: &Path, most: u64) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|error| read_reason(&error))?;
+    check_size(meta.len(), most)?;
+    std::fs::read(path).map_err(|error| read_reason(&error))
+}
+
 /// Whether a field called `name` holds a password or another secret (a
 /// token, a key, an SNMP community, credentials), which an import never
 /// writes to the workspace. Judged by the name alone, erring on the side of
@@ -235,11 +254,9 @@ pub(crate) fn existing_hosts(workspace: &Workspace, folder: &str) -> HashMap<Str
                 .hosts
                 .iter()
                 .flat_map(|host| {
-                    let file = host.id.as_str().rsplit('/').next().unwrap_or_default();
-                    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
                     [
                         (names::folded(&host.name), host.id.clone()),
-                        (names::folded(stem), host.id.clone()),
+                        (names::folded(host.id.stem()), host.id.clone()),
                     ]
                 })
                 .collect()
@@ -282,8 +299,12 @@ pub(crate) fn write_planned_in(
         reason,
     };
 
+    let refused = loops_of_the_chosen(workspace, planned, replace);
     let mut writes = Vec::new();
-    for planned in planned {
+    for (index, planned) in planned.iter().enumerate() {
+        if refused.contains_key(&index) {
+            continue;
+        }
         match (planned.outcome, planned.host) {
             (PreviewOutcome::Create { .. }, Some(host)) => writes.push(HostWrite::New {
                 folder: host.folder.clone(),
@@ -302,7 +323,13 @@ pub(crate) fn write_planned_in(
     let written = workspace.write_imported_in(writes, folder_settings);
     let mut outcomes = written.outcomes.into_iter();
 
-    for planned in planned {
+    for (index, planned) in planned.iter().enumerate() {
+        if let Some(reason) = refused.get(&index) {
+            report
+                .failed
+                .push(entry(planned, None, Some(reason.clone())));
+            continue;
+        }
         match (planned.outcome, planned.host) {
             (PreviewOutcome::Create { .. }, Some(_)) => match outcomes.next() {
                 Some(WriteOutcome::Created(id)) => {
@@ -441,34 +468,92 @@ pub struct ProposedProfile {
     pub problem: Option<String>,
 }
 
-/// An entry that can be settled with its jump host and its profile: what
-/// [`settle_entries`] needs of one.
-pub(crate) trait SettleEntry: JumpEntry {
+/// One previewed entry of an import: what [`settle_entries`] settles its
+/// jump host and its profile through.
+pub(crate) trait PreviewEntry {
+    /// Its row or line in the file.
+    fn line(&self) -> Option<usize>;
+    /// The host's name.
+    fn name(&self) -> &str;
+    fn outcome(&self) -> &PreviewOutcome;
+    /// The values the host would get; `None` once it fails.
+    fn host(&self) -> Option<&ImportedHost>;
+    /// [`Self::outcome`] and [`Self::host`], to change.
+    fn result_mut(&mut self) -> (&mut PreviewOutcome, &mut Option<ImportedHost>);
     /// The username the entry gives.
     fn username(&self) -> Option<&str>;
     /// How its profile logs in, when the import knows.
     fn login(&self) -> Option<ProfileLogin> {
         None
     }
-    /// Whether the entry is still going to be written.
-    fn imported(&self) -> bool;
-    /// The entry's host logs in with the profile `name`.
-    fn set_profile(&mut self, name: &str);
-    /// The entry fails for its profile (keeping its username, so that the
-    /// proposal still shows the problem).
-    fn fail_profile(&mut self, reason: String);
+
+    /// The id the host would be written to; `None` once it fails.
+    fn id(&self) -> Option<HostId> {
+        match (self.outcome(), self.host()) {
+            (PreviewOutcome::Create { id } | PreviewOutcome::Exists { id }, Some(_)) => {
+                Some(id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The profile the host logs in with.
+    fn profile(&self) -> Option<&str> {
+        self.host()?.settings.credential_profile.as_deref()
+    }
+
+    /// The host is not imported after all. Its username stays, so that the
+    /// profiles proposed still show the problem.
+    fn fail(&mut self, reason: String) {
+        let (outcome, host) = self.result_mut();
+        *outcome = PreviewOutcome::Fail { reason };
+        *host = None;
+    }
+
+    /// The entry as [`write_planned`] takes it.
+    fn planned(&self) -> Planned<'_> {
+        Planned {
+            line: self.line(),
+            name: self.name(),
+            outcome: self.outcome(),
+            host: self.host(),
+        }
+    }
+}
+
+/// Why an entry fails that is the host `id`, which `first` is already.
+pub(crate) fn repeated_host(first: &str, id: &HostId) -> String {
+    format!("{first} is the same host, {id}: keep one of them")
+}
+
+/// Fails each entry that is a host of the workspace an earlier entry is
+/// already: one by its name, the other by its file name.
+fn fail_repeated_hosts<E: PreviewEntry>(entries: &mut [E]) {
+    let mut first: HashMap<HostId, String> = HashMap::new();
+    for entry in entries {
+        let (PreviewOutcome::Exists { id }, Some(_)) = (entry.outcome(), entry.host()) else {
+            continue;
+        };
+        if let Some(name) = first.get(id) {
+            let reason = cap_reason(&repeated_host(name, id));
+            entry.fail(reason);
+        } else {
+            first.insert(id.clone(), entry.name().to_string());
+        }
+    }
 }
 
 /// Settles what depends on other entries: the jump hosts and the profiles
 /// of usernames, until no entry fails any more (an entry that fails takes
 /// with it the entries that lead to it). Returns the profiles proposed.
-pub(crate) fn settle_entries<E: SettleEntry>(
+pub(crate) fn settle_entries<E: PreviewEntry>(
     workspace: &Workspace,
     entries: &mut [E],
     jump_hosts: &[Option<String>],
     choices: &[ProfileChoice],
     existing: &[ExistingProfile],
 ) -> Vec<ProposedProfile> {
+    fail_repeated_hosts(entries);
     // Entries that fail for their profile keep taking part in the plan, so
     // that the proposal shows the problem that failed them.
     let mut by_profile = vec![false; entries.len()];
@@ -478,7 +563,7 @@ pub(crate) fn settle_entries<E: SettleEntry>(
             entries
                 .iter()
                 .enumerate()
-                .filter(|(index, entry)| entry.imported() || by_profile[*index])
+                .filter(|(index, entry)| entry.host().is_some() || by_profile[*index])
                 .filter_map(|(_, entry)| entry.username().map(|name| (name, entry.login()))),
             choices,
             existing,
@@ -489,21 +574,21 @@ pub(crate) fn settle_entries<E: SettleEntry>(
                 continue;
             };
             let key = profile_key(&username, entry.login().as_ref());
-            if !entry.imported() && !by_profile[index] {
+            if entry.host().is_none() && !by_profile[index] {
                 continue;
             }
             match plan.problem_for(&key) {
                 Some(problem) if !by_profile[index] => {
                     by_profile[index] = true;
                     failed_now = true;
-                    entry.fail_profile(cap_reason(&format!(
+                    entry.fail(cap_reason(&format!(
                         "the profile for user {username}: {problem}"
                     )));
                 }
                 Some(_) => {}
                 None => {
-                    if let (true, Some(name)) = (entry.imported(), plan.name_for(&key)) {
-                        entry.set_profile(name);
+                    if let (Some(host), Some(name)) = (entry.result_mut().1, plan.name_for(&key)) {
+                        host.settings.credential_profile = Some(name.to_string());
                     }
                 }
             }
@@ -515,10 +600,10 @@ pub(crate) fn settle_entries<E: SettleEntry>(
 }
 
 /// The profiles the written entries name, with the username each was
-/// proposed for: `entries` gives each entry's line, username and profile.
-/// A profile that exists already (`proposed.exists`) is left out.
-pub(crate) fn profiles_to_set_up<'a>(
-    entries: impl Iterator<Item = (Option<usize>, Option<&'a str>, Option<&'a str>)>,
+/// proposed for. A profile that exists already (`proposed.exists`) is left
+/// out.
+pub(crate) fn profiles_to_set_up<E: PreviewEntry>(
+    entries: &[E],
     proposed: &[ProposedProfile],
     report: &ImportReport,
 ) -> Vec<ProfileToSetUp> {
@@ -529,7 +614,9 @@ pub(crate) fn profiles_to_set_up<'a>(
         .filter_map(|entry| entry.line)
         .collect();
     profiles_to_set_up_by(
-        entries.map(|(line, username, name)| (line, username, None, name)),
+        entries
+            .iter()
+            .map(|entry| (entry.line(), entry.username(), None, entry.profile())),
         &written,
         proposed,
     )
@@ -773,18 +860,6 @@ pub(crate) fn cap_reason(reason: &str) -> String {
     format!("{cut}…")
 }
 
-/// An entry whose jump host is settled by [`settle_jump_hosts`].
-pub(crate) trait JumpEntry {
-    /// The host's name.
-    fn name(&self) -> &str;
-    /// The id the host would be written to; `None` once it fails.
-    fn id(&self) -> Option<HostId>;
-    /// The jump host setting, if the host is still imported.
-    fn jump_host(&mut self) -> Option<&mut Option<String>>;
-    /// The host is not imported after all.
-    fn fail(&mut self, reason: String);
-}
-
 /// Where the jump host of an entry is.
 #[derive(Clone)]
 enum Jump {
@@ -808,7 +883,7 @@ enum Jump {
 /// Linear in the entries: names are resolved through maps built once, and
 /// each chain of jump hosts is followed once, with a mark on every entry
 /// seen. A file of many thousand rows settles in milliseconds.
-pub(crate) fn settle_jump_hosts<E: JumpEntry>(
+pub(crate) fn settle_jump_hosts<E: PreviewEntry>(
     workspace: &Workspace,
     entries: &mut [E],
     written: &[Option<String>],
@@ -817,7 +892,7 @@ pub(crate) fn settle_jump_hosts<E: JumpEntry>(
     let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut not_imported: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let own: Vec<Option<HostId>> = entries.iter().map(JumpEntry::id).collect();
+    let own: Vec<Option<HostId>> = entries.iter().map(PreviewEntry::id).collect();
     for (index, id) in own.iter().enumerate() {
         match id {
             Some(id) => {
@@ -833,8 +908,6 @@ pub(crate) fn settle_jump_hosts<E: JumpEntry>(
             None => {}
         }
     }
-    // The workspace's hosts by name, built when a name needs it.
-    let mut workspace_names: Option<HashMap<String, Vec<HostId>>> = None;
 
     // 1. Where each entry's jump host is, resolved once.
     let mut jump: Vec<Jump> = vec![Jump::None; count];
@@ -859,17 +932,13 @@ pub(crate) fn settle_jump_hosts<E: JumpEntry>(
                     "jump host {text} is a host of the file that is not imported: fix its row \
                      first"
                 )),
-                None => {
-                    let names =
-                        workspace_names.get_or_insert_with(|| workspace_host_names(workspace));
-                    match names.get(&folded).map(Vec::as_slice) {
-                        Some([one]) => Jump::Workspace(one.clone()),
-                        _ => Jump::Refused(format!(
-                            "jump host {text}: no host of this workspace or of the file has \
-                             that id, or is the only one with that name"
-                        )),
-                    }
-                }
+                None => match workspace.host_named(text) {
+                    Some(id) => Jump::Workspace(id),
+                    None => Jump::Refused(format!(
+                        "jump host {text}: no host of this workspace or of the file has \
+                         that id, or is the only one with that name"
+                    )),
+                },
             }
         };
         jump[index] = match resolved {
@@ -882,6 +951,8 @@ pub(crate) fn settle_jump_hosts<E: JumpEntry>(
             other => other,
         };
     }
+
+    refuse_loops_through_workspace(workspace, &own, &by_id, &mut jump);
 
     // 2. Follow each chain once. `state`: 0 not seen, 1 on the path being
     // followed, 2 settled well, 3 failed (with its reason in `failure`).
@@ -905,25 +976,11 @@ pub(crate) fn settle_jump_hosts<E: JumpEntry>(
                     // Named once, shortly: its length and its first hosts,
                     // never every host of it (a loop through a whole file
                     // would give every row a reason as long as the file).
-                    let size = path.len() - from;
-                    let first: Vec<&str> = path[from..]
+                    let names: Vec<&str> = path[from..]
                         .iter()
-                        .take(LOOP_NAMED)
                         .map(|index| entries[*index].name())
                         .collect();
-                    let reason = cap_reason(&if size > LOOP_NAMED {
-                        format!(
-                            "the jump hosts form a loop of {size} hosts: {} and {} more",
-                            first.join(" → "),
-                            size - LOOP_NAMED
-                        )
-                    } else {
-                        format!(
-                            "the jump hosts form a loop: {} → {}",
-                            first.join(" → "),
-                            entries[at].name()
-                        )
-                    });
+                    let reason = loop_reason(&names);
                     for index in path.split_off(from) {
                         state[index] = 3;
                         failure[index] = Some(reason.clone());
@@ -978,32 +1035,147 @@ pub(crate) fn settle_jump_hosts<E: JumpEntry>(
             Jump::Entry(target) => own[*target].as_ref().map(ToString::to_string),
             _ => None,
         };
-        if let (Some(id), Some(setting)) = (id, entries[index].jump_host()) {
-            *setting = Some(id);
+        if let (Some(id), Some(host)) = (id, entries[index].result_mut().1) {
+            host.settings.jump_host = Some(id);
         }
     }
 }
 
-/// The hosts of the workspace by lower-case name, each name with the ids of
-/// the hosts that have it.
-fn workspace_host_names(workspace: &Workspace) -> HashMap<String, Vec<HostId>> {
-    fn collect(workspace: &Workspace, folder: &str, found: &mut HashMap<String, Vec<HostId>>) {
-        let Some(folder) = workspace.folder(folder) else {
-            return;
-        };
-        for host in &folder.hosts {
-            found
-                .entry(names::folded(&host.name))
-                .or_default()
-                .push(host.id.clone());
-        }
-        for child in &folder.folders {
-            collect(workspace, &child.path, found);
+/// Why the hosts called `names`, each the jump host of the one before and the
+/// first that of the last, cannot be reached.
+fn loop_reason(names: &[&str]) -> String {
+    let first = names[..names.len().min(LOOP_NAMED)].join(" → ");
+    cap_reason(&if names.len() > LOOP_NAMED {
+        format!(
+            "the jump hosts form a loop of {} hosts: {first} and {} more",
+            names.len(),
+            names.len() - LOOP_NAMED
+        )
+    } else {
+        format!("the jump hosts form a loop: {first} → {}", names[0])
+    })
+}
+
+/// Refuses the jump host of each entry on a loop that goes through a host of
+/// the workspace, as the hosts will be once every entry is written. A loop
+/// the entries form by themselves is left to [`settle_jump_hosts`].
+fn refuse_loops_through_workspace(
+    workspace: &Workspace,
+    own: &[Option<HostId>],
+    by_id: &HashMap<String, usize>,
+    jump: &mut [Jump],
+) {
+    let entry = |id: &HostId| by_id.get(&names::folded(id.as_str())).copied();
+    let named = |id: &HostId| match &jump[entry(id)?] {
+        Jump::Entry(target) => own[*target].clone(),
+        Jump::Workspace(target) => Some(target.clone()),
+        Jump::None | Jump::Refused(_) => None,
+    };
+    let starts = own.iter().flatten().filter(|id| named(id).is_some());
+    let mut loops = jump_loops(workspace, starts, named);
+    loops.retain(|ids| {
+        !ids.iter()
+            .all(|id| entry(id).is_some_and(|at| matches!(jump[at], Jump::Entry(_))))
+    });
+    for ids in loops {
+        let reason = loop_of(&ids);
+        for at in ids.iter().filter_map(entry) {
+            if matches!(jump[at], Jump::Workspace(_) | Jump::Entry(_)) {
+                jump[at] = Jump::Refused(reason.clone());
+            }
         }
     }
-    let mut found = HashMap::new();
-    collect(workspace, "", &mut found);
-    found
+}
+
+/// The loops of jump hosts that the ways from `starts` end in: `named` gives
+/// the jump host an import writes for a host; one it gives none for keeps
+/// its own, or its folder's. Each host is passed once.
+fn jump_loops<'a>(
+    workspace: &Workspace,
+    starts: impl Iterator<Item = &'a HostId>,
+    named: impl Fn(&HostId) -> Option<HostId>,
+) -> Vec<Vec<HostId>> {
+    let kept = |id: &HostId| -> Option<HostId> {
+        let set = match workspace.resolve_host(id) {
+            Some(host) => host.settings.jump_host,
+            None => {
+                // A new host: the nearest folder that is there already.
+                let mut folder = id.folder();
+                loop {
+                    if let Some(settings) = workspace.resolve_folder(folder) {
+                        break settings.jump_host;
+                    }
+                    folder = folder.rsplit_once('/').map_or("", |(parent, _)| parent);
+                }
+            }
+        }?;
+        let target = workspace.find_host_id(set.value.trim())?;
+        (target != *id || set.origin == Origin::Host).then_some(target)
+    };
+    let mut loops = Vec::new();
+    // The start whose way each host is on.
+    let mut passed: HashMap<HostId, usize> = HashMap::new();
+    for (start, id) in starts.enumerate() {
+        let mut path: Vec<HostId> = Vec::new();
+        let mut at = Some(id.clone());
+        while let Some(id) = at {
+            match passed.get(&id) {
+                Some(way) if *way == start => {
+                    let from = path.iter().position(|seen| *seen == id).unwrap_or(0);
+                    loops.push(path.split_off(from));
+                    break;
+                }
+                Some(_) => break,
+                None => {
+                    passed.insert(id.clone(), start);
+                    at = named(&id).or_else(|| kept(&id));
+                    path.push(id);
+                }
+            }
+        }
+    }
+    loops
+}
+
+/// [`loop_reason`] of the hosts `ids`.
+fn loop_of(ids: &[HostId]) -> String {
+    let ids: Vec<&str> = ids.iter().map(HostId::as_str).collect();
+    loop_reason(&ids)
+}
+
+/// Why each of `planned` that would be written cannot be: its jump host
+/// would form a loop, as the hosts that exist and are not in `replace` stay
+/// as they are (the preview takes every entry as written).
+fn loops_of_the_chosen(
+    workspace: &Workspace,
+    planned: &[Planned<'_>],
+    replace: &[HostId],
+) -> HashMap<usize, String> {
+    let mut written: HashMap<HostId, (usize, HostId)> = HashMap::new();
+    let mut starts: Vec<&HostId> = Vec::new();
+    for (index, planned) in planned.iter().enumerate() {
+        let id = match planned.outcome {
+            PreviewOutcome::Create { id } => id,
+            PreviewOutcome::Exists { id } if replace.contains(id) => id,
+            _ => continue,
+        };
+        let jump_host = planned
+            .host
+            .and_then(|host| host.settings.jump_host.as_ref());
+        if let Some(jump_host) = jump_host {
+            starts.push(id);
+            written.insert(id.clone(), (index, HostId::new(jump_host)));
+        }
+    }
+    let named = |id: &HostId| written.get(id).map(|(_, jump_host)| jump_host.clone());
+    let mut refused = HashMap::new();
+    for ids in jump_loops(workspace, starts.into_iter(), named) {
+        let reason = loop_of(&ids);
+        for (index, _) in ids.iter().filter_map(|id| written.get(id)) {
+            refused.insert(*index, reason.clone());
+        }
+    }
+    refused
 }
 
 impl ImportReport {

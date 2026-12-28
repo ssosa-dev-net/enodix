@@ -43,12 +43,7 @@ impl NornirInventory {
             reason,
         };
         let meta = std::fs::metadata(path).map_err(|e| io(super::read_reason(&e)))?;
-        if meta.len() > MAX_BYTES {
-            return Err(io(format!(
-                "the file is larger than {} MiB",
-                MAX_BYTES / 1024 / 1024
-            )));
-        }
+        super::check_size(meta.len(), MAX_BYTES).map_err(io)?;
         let text = std::fs::read_to_string(path).map_err(|e| io(super::read_reason(&e)))?;
         Self::parse_ansible(&text)
     }
@@ -511,8 +506,8 @@ fn unquote(text: &str) -> &str {
 }
 
 /// The names a host pattern stands for: itself, or with its first
-/// `[a:b]` range (numbers, keeping the width of leading zeros, or single
-/// letters) written out, at most [`MAX_RANGE`] names.
+/// `[a:b]` or `[a:b:step]` range (numbers, keeping the width of leading
+/// zeros, or single letters) written out, at most [`MAX_RANGE`] names.
 fn expand(pattern: &str) -> Vec<String> {
     let Some(open) = pattern.find('[') else {
         return vec![pattern.to_string()];
@@ -528,12 +523,20 @@ fn expand(pattern: &str) -> Vec<String> {
     let Some((from, to)) = range.split_once(':') else {
         return vec![pattern.to_string()];
     };
+    let (to, step) = match to.split_once(':') {
+        Some((to, step)) => (to, step.parse::<usize>().unwrap_or(0)),
+        None => (to, 1),
+    };
+    if step == 0 {
+        return vec![pattern.to_string()];
+    }
     let names: Vec<String> = if let (Ok(a), Ok(b)) = (from.parse::<u64>(), to.parse::<u64>()) {
         let width = if from.starts_with('0') { from.len() } else { 0 };
-        if b < a || b - a >= MAX_RANGE as u64 {
+        if b < a || (b - a) / step as u64 >= MAX_RANGE as u64 {
             return vec![pattern.to_string()];
         }
         (a..=b)
+            .step_by(step)
             .map(|n| format!("{head}{n:0width$}{tail}"))
             .collect()
     } else {
@@ -546,7 +549,10 @@ fn expand(pattern: &str) -> Vec<String> {
                     && a.is_ascii_lowercase() == b.is_ascii_lowercase()
                     && a <= b =>
             {
-                (a..=b).map(|c| format!("{head}{c}{tail}")).collect()
+                (a..=b)
+                    .step_by(step)
+                    .map(|c| format!("{head}{c}{tail}"))
+                    .collect()
             }
             _ => return vec![pattern.to_string()],
         }

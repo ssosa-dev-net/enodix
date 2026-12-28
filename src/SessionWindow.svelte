@@ -21,7 +21,6 @@
   // button, or all but the production hosts at once.
   import { tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { listen } from "@tauri-apps/api/event";
   import Lazy from "./lib/Lazy.svelte";
   import * as views from "./lib/viewLoaders";
   import { VIEWS } from "./lib/views";
@@ -34,7 +33,7 @@
   import ConfirmClose from "./lib/ConfirmClose.svelte";
   import ConfirmCloseWindow from "./lib/ConfirmCloseWindow.svelte";
   import ConfirmJoin from "./lib/ConfirmJoin.svelte";
-  import PasteConfirm, { type PasteMember } from "./lib/PasteConfirm.svelte";
+  import PaneQuestion from "./lib/PaneQuestion.svelte";
   import PaneView, {
     type PaneHandlers,
     type TabInfo,
@@ -45,7 +44,6 @@
     type SessionAction,
     type SessionMove,
   } from "./lib/SessionMenu.svelte";
-  import SnippetVariables from "./lib/SnippetVariables.svelte";
   import StatusLine from "./lib/StatusLine.svelte";
   import ConfirmCloseJumps from "./lib/ConfirmCloseJumps.svelte";
   import { closingJumps } from "./lib/jumps.svelte";
@@ -72,22 +70,17 @@
     keysAsked,
   } from "./lib/keys";
   import { PaneRects, sessionWindowSize } from "./lib/paneRects.svelte";
-  import {
-    joinConfirmations,
-    NO_SAFETY,
-    type ShownControlLine,
-    type GuardedLine,
-  } from "./lib/paste";
+  import { joinConfirmations, NO_SAFETY } from "./lib/paste";
   import {
     expandForMembers,
     GroupPaste,
     onLayoutChanged,
     sessionSafety,
+    type TabPasteQuestion,
   } from "./lib/groupPaste";
   import {
     currentWorkspace,
     onWorkspaceChanged,
-    type Environment,
     type Host,
     type PasteSafety,
   } from "./lib/workspace";
@@ -101,14 +94,7 @@
     setWorkspace,
     workspaceHere,
   } from "./lib/inventory.svelte";
-  import {
-    fontStack,
-    showTheme,
-    loadPreferences,
-    preferences,
-    zoomFont,
-    type Preferences,
-  } from "./lib/preferences.svelte";
+  import { zoomFont } from "./lib/preferences.svelte";
   import {
     appName,
     sessionRecord,
@@ -148,6 +134,13 @@
     followTabDrags,
     TabDragOut,
   } from "./lib/tabDrag.svelte";
+  import {
+    followPreferences,
+    followTheme,
+    noPageZoom,
+  } from "./lib/windowStart.svelte";
+  import SlotQuestions from "./lib/SlotQuestions.svelte";
+  import { tabStepKey, typedLetter, zoomKey } from "./lib/keyBindings";
 
   /** A tab's session: how its terminal takes it, and the app's record. */
   interface WindowSession {
@@ -229,44 +222,12 @@
   /** Tabs opened here whose record was fetched from the app (#88). */
   const recordsFetched = new Set<TabId>();
   /** A paste to the multi-send group waiting for the user's yes (#87). */
-  let groupPasteQuestion = $state<{
-    /** The tab pasted in, over whose terminal the question is shown. */
-    tab: TabId;
-    text: string;
-    lineCount: number;
-    environment: Environment | null;
-    members: PasteMember[];
-    controls: boolean;
-    controlLines: ShownControlLine[];
-    controlLineCount: number;
-    markerRemoved: boolean;
-    guarded: GuardedLine[];
-    answer: (send: boolean) => void;
-  } | null>(null);
+  let groupPasteQuestion = $state<TabPasteQuestion | null>(null);
 
-  void loadPreferences();
-  // Changed in another window (zoom, theme): shown here too.
-  void listen<Preferences>("preferences-changed", (event) => {
-    preferences.current = event.payload;
-  });
+  followPreferences();
   trackSessionWindows();
-
-  $effect(() => {
-    showTheme();
-    document.documentElement.style.setProperty(
-      "--font-mono",
-      fontStack(preferences.current.fontFamily),
-    );
-  });
-
-  // Ctrl+scroll sizes the terminal font (TerminalSession), never the page.
-  window.addEventListener(
-    "wheel",
-    (event) => {
-      if (event.ctrlKey) event.preventDefault();
-    },
-    { passive: false },
-  );
+  followTheme();
+  noPageZoom();
 
   /** Shows `next` unless a newer layout is already shown. */
   function adopt(next: Layout) {
@@ -730,7 +691,9 @@
 
   // A session that ends while its closing waits needs no confirmation.
   $effect(() => {
-    if (closing !== null && tabState(closing) === "disconnected")
+    // It can also leave this window meanwhile.
+    if (closing !== null && !placement.has(closing)) closing = null;
+    else if (closing !== null && tabState(closing) === "disconnected")
       confirmClose();
   });
 
@@ -804,18 +767,21 @@
     }
   }
 
-  /** Why Dock all back cannot happen now (a session that must stay), or
-   * null. */
-  function dockAllRefusal(): string | null {
-    for (const tab of openTabs) {
+  /** The sessions that must stay now, each with why. */
+  function dockRefusals(): string[] {
+    return openTabs.flatMap((tab) => {
       const terminal = terminals[tab];
       // (moveRefusal's null means it may move: not `??`.)
       const refusal = terminal ? terminal.moveRefusal() : "Not yet";
-      if (refusal !== null)
-        return `${sessions[tab]?.record.name ?? "A session"}: ${refusal}`;
-    }
-    return null;
+      return refusal === null
+        ? []
+        : [`${sessions[tab]?.record.name ?? "A session"}: ${refusal}`];
+    });
   }
+
+  /** Why Dock all back cannot happen now (a session that must stay), or
+   * null. */
+  const dockAllRefusal = () => dockRefusals()[0] ?? null;
 
   /**
    * Dock all back (#85): every session goes back to the main window, in
@@ -853,15 +819,13 @@
         await takeBackAll();
         return [...openTabs];
       }
-      try {
-        const shown = await dockAll(given.map((each) => each.docking));
-        if (shown) adopt(shown);
-        return left;
-      } catch (reason) {
-        await takeBackAll();
-        error = `The sessions could not dock back: ${reason}`;
-        return [...openTabs];
-      }
+      const shown = await dockAll(given.map((each) => each.docking));
+      if (shown) adopt(shown);
+      return left;
+    } catch (reason) {
+      await takeBackAll();
+      error = `The sessions could not dock back: ${reason}`;
+      return [...openTabs];
     } finally {
       moving = false;
     }
@@ -964,7 +928,11 @@
   function windowQuestionOf(tab: TabId): string | null {
     if (asking?.tab === tab)
       return "Not while the snippet's variables are asked";
-    if (groupPasteQuestion?.tab === tab || joining?.tab === tab)
+    if (
+      groupPasteQuestion?.tab === tab ||
+      joining?.tab === tab ||
+      closing === tab
+    )
       return "Not while a question about the session is open";
     return null;
   }
@@ -1127,16 +1095,7 @@
     closing = null;
     const mark = keyMark();
     await tick();
-    const reasons = openTabs
-      .map((tab) => {
-        const terminal = terminals[tab];
-        // (moveRefusal's null means it may move: not `??`.)
-        const refusal = terminal ? terminal.moveRefusal() : "Not yet";
-        return refusal === null
-          ? null
-          : `${sessions[tab]?.record.name ?? "A session"}: ${refusal}`;
-      })
-      .filter((reason) => reason !== null);
+    const reasons = dockRefusals();
     const left = await dockEvery(true);
     if (left.length > 0) {
       const count = left.length === 1 ? "A session" : `${left.length} sessions`;
@@ -1403,28 +1362,9 @@
   /** The window's shortcuts, as the main window's for its tabs. */
   function shortcut(event: KeyboardEvent): (() => void) | null {
     if (!event.ctrlKey || event.altKey || event.metaKey) return null;
-    const letter = (key: string) =>
-      event.code === `Key${key}` ||
-      event.key.toLowerCase() === key.toLowerCase();
-    if (
-      event.code === "Equal" ||
-      event.code === "NumpadAdd" ||
-      event.key === "+" ||
-      event.key === "="
-    )
-      return () => void zoomFont("in");
-    if (
-      !event.shiftKey &&
-      (event.code === "Minus" ||
-        event.code === "NumpadSubtract" ||
-        event.key === "-")
-    )
-      return () => void zoomFont("out");
-    if (
-      !event.shiftKey &&
-      (event.code === "Digit0" || event.code === "Numpad0")
-    )
-      return () => void zoomFont("reset");
+    const letter = (name: string) => typedLetter(event, name);
+    const zoom = zoomKey(event);
+    if (zoom) return () => void zoomFont(zoom);
     if (
       closing !== null ||
       closingFiles !== null ||
@@ -1434,28 +1374,26 @@
     )
       return null;
     const tab = activeTab;
-    if (!event.shiftKey && letter("K")) return () => void openPalette();
-    if (
-      event.key === "Tab" ||
-      event.key === "PageDown" ||
-      event.key === "PageUp"
-    ) {
-      const forward =
-        event.key === "PageDown" || (event.key === "Tab" && !event.shiftKey);
-      if (event.key !== "Tab" && event.shiftKey) {
-        return tab === null
-          ? null
-          : () =>
-              void edit({ kind: "moveTabBy", tab, offset: forward ? 1 : -1 });
-      }
-      return () => void edit({ kind: forward ? "nextTab" : "previousTab" });
-    }
-    if (event.shiftKey && letter("W"))
+    if (!event.shiftKey && letter("k")) return () => void openPalette();
+    const step = tabStepKey(event);
+    if (step?.moves)
+      return tab === null
+        ? null
+        : () =>
+            void edit({
+              kind: "moveTabBy",
+              tab,
+              offset: step.forward ? 1 : -1,
+            });
+    if (step)
+      return () =>
+        void edit({ kind: step.forward ? "nextTab" : "previousTab" });
+    if (event.shiftKey && letter("w"))
       return tab === null ? null : () => closeTab(tab);
-    if (event.shiftKey && letter("M"))
+    if (event.shiftKey && letter("m"))
       return tab === null ? null : () => void toggleGroup(tab);
     // A refused dock says nothing (the menu entry gives the reason).
-    if (event.shiftKey && letter("N"))
+    if (event.shiftKey && letter("n"))
       return tab === null ? null : () => void dock(tab);
     return null;
   }
@@ -1572,49 +1510,25 @@
               windowQuestion={windowQuestionOf(tab)}
             />
           {/if}
-          {#if groupPasteQuestion?.tab === tab}
-            {@const question = groupPasteQuestion}
-            <PasteConfirm
-              text={question.text}
-              lineCount={question.lineCount}
-              target={record.name}
-              environment={question.environment}
-              lineDelayMs={0}
-              members={question.members}
-              controls={question.controls}
-              controlLines={question.controlLines}
-              controlLineCount={question.controlLineCount}
-              markerRemoved={question.markerRemoved}
-              guarded={question.guarded}
-              onsend={() => question.answer(true)}
-              oncancel={() => question.answer(false)}
-            />
-          {/if}
-          {#if asking?.tab === tab}
-            {@const { name: snippet, names, group, workspace } = asking}
-            <SnippetVariables
-              {snippet}
-              target={group ? groupName() : record.name}
-              environment={safetyOf(record).environment}
-              {names}
-              onsend={(answers) => {
-                const send = { snippet, tab, group, workspace };
-                asking = null;
-                requestKeys();
-                void sendSnippet(
-                  send.workspace,
-                  send.tab,
-                  send.snippet,
-                  answers,
-                  send.group,
-                );
-              }}
-              oncancel={() => {
-                asking = null;
-                requestKeys();
-              }}
-            />
-          {/if}
+          <SlotQuestions
+            paste={groupPasteQuestion?.tab === tab ? groupPasteQuestion : null}
+            asking={asking?.tab === tab ? asking : null}
+            name={record.name}
+            environment={safetyOf(record).environment}
+            groupName={groupName()}
+            onsend={(answers) => {
+              if (!asking) return;
+              // Read before clearing `asking`, which these come from.
+              const { name: snippet, group, workspace } = asking;
+              asking = null;
+              requestKeys();
+              void sendSnippet(workspace, tab, snippet, answers, group);
+            }}
+            oncancel={() => {
+              asking = null;
+              requestKeys();
+            }}
+          />
         </div>
       {/each}
       {#each viewTabs as item (item.tab)}
@@ -1655,15 +1569,7 @@
         {@const question = closingFiles}
         {@const about = filesHost(question.tab)}
         {@const pane = placement.get(question.tab)?.pane}
-        {@const rect = pane === undefined ? undefined : rects[pane]}
-        <div
-          class="question"
-          data-pane-dialog={pane}
-          style:left={rect ? `${rect.left}px` : "0"}
-          style:top={rect ? `${rect.top}px` : "0"}
-          style:width={rect ? `${rect.width}px` : "100%"}
-          style:height={rect ? `${rect.height}px` : "100%"}
-        >
+        <PaneQuestion {pane} {rects}>
           <ConfirmClose
             name={VIEWS.files.title(about)}
             state="connected"
@@ -1682,41 +1588,25 @@
               requestKeys();
             }}
           />
-        </div>
+        </PaneQuestion>
       {/if}
       {#if joining}
         {@const question = joining}
         {@const pane = placement.get(question.tab)?.pane}
-        {@const rect = pane === undefined ? undefined : rects[pane]}
-        <div
-          class="question"
-          data-pane-dialog={pane}
-          style:left={rect ? `${rect.left}px` : "0"}
-          style:top={rect ? `${rect.top}px` : "0"}
-          style:width={rect ? `${rect.width}px` : "100%"}
-          style:height={rect ? `${rect.height}px` : "100%"}
-        >
+        <PaneQuestion {pane} {rects}>
           <ConfirmJoin
             production={question.production}
             joining={1}
             onjoin={() => question.answer(true)}
             oncancel={() => question.answer(false)}
           />
-        </div>
+        </PaneQuestion>
       {/if}
       {#if closing !== null && sessions[closing]}
         {@const tab = closing}
         {@const state = tabState(tab)}
         {@const pane = placement.get(tab)?.pane}
-        {@const rect = pane === undefined ? undefined : rects[pane]}
-        <div
-          class="question"
-          data-pane-dialog={pane}
-          style:left={rect ? `${rect.left}px` : "0"}
-          style:top={rect ? `${rect.top}px` : "0"}
-          style:width={rect ? `${rect.width}px` : "100%"}
-          style:height={rect ? `${rect.height}px` : "100%"}
-        >
+        <PaneQuestion {pane} {rects}>
           <ConfirmClose
             name={sessions[tab].record.name}
             state={state === "disconnected" ? "connected" : state}
@@ -1727,7 +1617,7 @@
               requestKeys();
             }}
           />
-        </div>
+        </PaneQuestion>
       {/if}
     {:else}
       <div class="frame" data-window-bar data-tauri-drag-region="deep"></div>
@@ -1861,14 +1751,6 @@
 
   .slot.view {
     background: var(--bg);
-  }
-
-  /* A question about one pane's tab, over that pane's body only (#74). */
-  .question {
-    position: absolute;
-    z-index: 5;
-    min-width: 0;
-    min-height: 0;
   }
 
   .note {

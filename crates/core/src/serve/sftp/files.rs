@@ -18,7 +18,9 @@ use russh_sftp::protocol::{
 use russh_sftp::server::StatusReply;
 
 use super::super::door::NO_LONGER_ANSWERED;
-use super::super::names::{self, inside, read_up_to, real_path, Look, NameRefusal, Upload};
+use super::super::names::{
+    self, blocking, inside, read_up_to, real_path, Look, NameRefusal, Upload,
+};
 use super::super::quota::Share;
 use super::super::{FREE_SPACE_MARGIN, MAX_LISTED};
 use super::line::Line;
@@ -270,9 +272,10 @@ impl Files {
         };
         self.take_handle()?;
         let root = self.shared.root.clone();
-        let opened = tokio::task::spawn_blocking(move || names::open_for_reading(&root, &name))
-            .await
-            .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be opened".into())));
+        let opened = blocking("the file could not be opened", move || {
+            names::open_for_reading(&root, &name)
+        })
+        .await;
         let (file, size) = match opened {
             Ok(opened) => opened,
             Err(refusal) => {
@@ -341,11 +344,10 @@ impl Files {
             .max_upload
             .min(self.shared.quota.left())
             .saturating_add(FREE_SPACE_MARGIN);
-        let begun = tokio::task::spawn_blocking(move || {
+        let begun = blocking("the file could not be created", move || {
             names::begin_upload(&root, &name, needed, &partials)
         })
-        .await
-        .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be created".into())));
+        .await;
         let upload = match begun {
             Ok(upload) => upload,
             Err(refusal) => {
@@ -421,9 +423,10 @@ impl Files {
         let name =
             inside(&path).map_err(|refusal| self.refusal(SftpOperation::Other, &path, refusal))?;
         let root = self.shared.root.clone();
-        let looked = tokio::task::spawn_blocking(move || names::look(&root, name.as_deref()))
-            .await
-            .unwrap_or_else(|_| Err(NameRefusal::Io("it could not be looked at".into())));
+        let looked = blocking("it could not be looked at", move || {
+            names::look(&root, name.as_deref())
+        })
+        .await;
         match looked {
             Ok(look) => Ok(Attrs {
                 id,
@@ -518,9 +521,8 @@ impl russh_sftp::server::Handler for Files {
                     return Err(StatusCode::Failure.with_message("the upload failed"));
                 };
                 let root = self.shared.root.clone();
-                let finished = tokio::task::spawn_blocking(move || upload.finish(&root))
-                    .await
-                    .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be named".into())));
+                let finished =
+                    blocking("the file could not be named", move || upload.finish(&root)).await;
                 // Open until it has its name: a connection with nothing
                 // open may be closed (`no_longer_answered`).
                 Limits::give_back(&self.limits.handles);
@@ -713,15 +715,14 @@ impl russh_sftp::server::Handler for Files {
             return Err(refused);
         }
         let root = self.shared.root.clone();
-        let listed = tokio::task::spawn_blocking(move || {
+        let listed = blocking("the folder could not be listed", move || {
             let look = names::look(&root, name.as_deref())?;
             if !look.folder {
                 return Err(NameRefusal::NotFound);
             }
             names::list(&root, name.as_deref(), MAX_LISTED).map(|listing| (look, listing))
         })
-        .await
-        .unwrap_or_else(|_| Err(NameRefusal::Io("the folder could not be listed".into())));
+        .await;
         let (look, listing) = match listed {
             Ok(listed) => listed,
             Err(refusal) => {

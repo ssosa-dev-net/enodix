@@ -5,7 +5,7 @@
   // password goes to the core for one call and is not kept here.
   import { onMount, tick } from "svelte";
   import LockKeyhole from "@lucide/svelte/icons/lock-keyhole";
-  import { giveToCard } from "./keys";
+  import { giveToCard, onEscape } from "./keys";
   import { focusUncovered, overWindow } from "./overWindow";
   import { unlockVault, vaultFailure } from "./vault";
 
@@ -49,13 +49,7 @@
     takeKeys();
   }
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
+  const onkeydown = onEscape(() => oncancel());
 </script>
 
 <div class="overlay" class:window use:overWindow={window ? oncancel : null}>
@@ -107,16 +101,6 @@
 </div>
 
 <style>
-  .overlay {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    padding: var(--space-6);
-    background: var(--backdrop);
-    overflow: auto;
-  }
-
   .overlay.window {
     position: fixed;
   }

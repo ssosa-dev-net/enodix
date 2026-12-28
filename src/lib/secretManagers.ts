@@ -58,22 +58,6 @@ export interface WaitingLookup {
 export const managerTitle = (manager: SecretManager) =>
   MANAGERS.find((known) => known.manager === manager)?.title ?? manager;
 
-/** Where `reference` points, on one line. */
-export function referenceText(reference: SecretReference): string {
-  switch (reference.manager) {
-    case "one_password":
-      return reference.account
-        ? `${reference.reference} (${reference.account})`
-        : reference.reference;
-    case "bitwarden":
-      return `${reference.field} of ${reference.item}`;
-    case "vault":
-      return `${reference.field} of ${reference.path}`;
-    case "pass":
-      return reference.entry;
-  }
-}
-
 /** The form's fields for a reference: every manager's, so that changing
  * the manager and back loses nothing typed. */
 export interface PlaceDraft {

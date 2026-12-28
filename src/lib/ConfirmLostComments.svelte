@@ -24,7 +24,7 @@
 </script>
 
 <div
-  class="backdrop"
+  class="window-backdrop"
   use:overWindow={oncancel}
   role="dialog"
   aria-modal="true"
@@ -33,6 +33,7 @@
   data-lost-comments
 >
   <form
+    class="question-card"
     onsubmit={(event) => {
       event.preventDefault();
       onremove();
@@ -66,37 +67,9 @@
 </div>
 
 <style>
-  /* Above the dialogs an edit is made in, below the unlock screen. */
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    padding: var(--space-6);
-    background: var(--backdrop);
-  }
-
   form {
     width: min(28rem, 100%);
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
     box-shadow: var(--shadow);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    overflow-wrap: anywhere;
-  }
-
-  p {
-    margin: 0;
-    font-size: var(--text-sm);
   }
 
   ul {
@@ -120,11 +93,5 @@
   code {
     font-family: var(--font-mono);
     white-space: pre-wrap;
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 </style>

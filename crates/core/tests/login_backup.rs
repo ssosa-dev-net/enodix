@@ -25,7 +25,7 @@ use enodix_core::session::{
     SessionManager, SessionRelays, SessionState, SessionTarget, SshTarget, TerminalSize,
 };
 use enodix_core::workspace::{HostId, Workspace};
-use support::{next_state, TestSshServer, PASSWORD, USERNAME, WAIT};
+use support::{next_state, ServerQuirks, TestSshServer, PASSWORD, USERNAME, WAIT};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -453,6 +453,35 @@ async fn a_device_refusing_a_second_channel_gets_a_second_connection_for_a_profi
     assert_eq!(server.logins(), 2);
     // The terminal's connection is the one that stays.
     terminal_answers(&manager, id, &mut events, &server, &mut seen).await;
+}
+
+/// A device that neither opens a second channel nor refuses it, or opens it
+/// and never starts its shell, is taken as one that refuses it.
+#[tokio::test]
+async fn a_device_silent_about_a_second_channel_gets_a_second_connection() {
+    for ignore in [
+        ServerQuirks::ignore_second_channel,
+        ServerQuirks::ignore_second_shell,
+    ] {
+        let server = TestSshServer::start_device("r1").await;
+        ignore(server.quirks());
+        let folder = "credential_profile: lab\nbackup_on_login: true\nconnect_timeout: 2\n";
+        let site = Site::with_files(&server, &[("Site/_folder.yaml", folder.into())]);
+        let approvals = site.gate.approvals();
+        approvals.approve_login_backup(site.key()).unwrap();
+        let manager = support::manager();
+        let (id, mut events) = site.open(&manager, SessionLogin::Profile);
+        let mut seen = Seen::default();
+        connected(&mut events, &server, &mut seen).await;
+
+        let outcome = backup_outcome(&mut events, &mut seen).await;
+        assert!(
+            matches!(outcome, LoginBackupOutcome::Saved { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(server.logins(), 2);
+        terminal_answers(&manager, id, &mut events, &server, &mut seen).await;
+    }
 }
 
 /// The terminal shows the device's login banner (#134); the backup it

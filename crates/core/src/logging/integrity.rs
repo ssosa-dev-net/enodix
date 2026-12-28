@@ -598,9 +598,9 @@ fn number_of(_: &File) -> io::Result<(u64, u64)> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// SHA-256 in hex.
-pub(crate) fn hex(digest: impl AsRef<[u8]>) -> String {
-    digest
+/// Bytes as lower-case hex: digests, mostly.
+pub(crate) fn hex(bytes: impl AsRef<[u8]>) -> String {
+    bytes
         .as_ref()
         .iter()
         .map(|byte| format!("{byte:02x}"))

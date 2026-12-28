@@ -31,8 +31,8 @@
 
 use std::path::Path;
 
-use super::sessions::{decode_text, description, Session};
-use super::{cap_reason, read_reason};
+use super::sessions::{capped, decode_text, description, source_of, Session};
+use super::{cap_reason, read_capped, read_reason};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
 use crate::workspace::Settings;
@@ -69,13 +69,7 @@ impl MobaXterm {
                 "choose the export (.mxtsessions) or MobaXterm.ini, not a folder".into(),
             ));
         }
-        if meta.len() > MAX_BYTES {
-            return Err(MobaXtermError::Io(format!(
-                "the file is larger than {} MiB",
-                MAX_BYTES / 1024 / 1024
-            )));
-        }
-        let bytes = std::fs::read(path).map_err(|e| MobaXtermError::Io(read_reason(&e)))?;
+        let bytes = read_capped(path, MAX_BYTES).map_err(MobaXtermError::Io)?;
         Self::parse(&decode_text(&bytes).ok_or(MobaXtermError::NotText)?)
     }
 
@@ -205,12 +199,7 @@ fn map_session(
     folders: &[String],
     line: usize,
 ) -> (Session, Option<Gateway>) {
-    let source = folders
-        .iter()
-        .map(String::as_str)
-        .chain([name])
-        .collect::<Vec<_>>()
-        .join("/");
+    let source = source_of(folders, name);
     let mut session = Session {
         key: names::folded(&source),
         source,
@@ -383,10 +372,7 @@ fn map_session(
         }
     }
     session.settings = settings;
-    session.left_out = left_out
-        .into_iter()
-        .map(|reason| cap_reason(&reason))
-        .collect();
+    session.left_out = capped(left_out);
     (session, gateway)
 }
 

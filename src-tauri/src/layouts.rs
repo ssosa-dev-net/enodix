@@ -212,7 +212,7 @@ pub(super) fn layout_restore(
     let (key, known, production) = read_of(&shell, &workspace, |w| {
         (
             w.credential_scope(),
-            w.host_paste_safety().into_keys().collect::<BTreeSet<_>>(),
+            w.tree().host_ids().into_iter().collect::<BTreeSet<_>>(),
             w.production_hosts(),
         )
     })?;
@@ -310,8 +310,10 @@ pub(super) fn layout_connect_restored(
     // The workspace first, then the windows (as everywhere else). Held, so
     // that a host marked production by a change under way counts as one.
     let guard = shell.hold_workspace();
-    let production = workspace.among(guard.as_ref())?.production_hosts();
+    let open = workspace.among(guard.as_ref())?;
     tabs.lock()
-        .release_restored(window, &restored, named, &|host| production.contains(host))
+        .release_restored(window, &restored, named, &|host| {
+            open.touches_production(host)
+        })
         .map_err(|error| error.to_string())
 }

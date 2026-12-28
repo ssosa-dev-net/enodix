@@ -513,6 +513,47 @@ async fn a_device_that_reads_nothing_cannot_make_the_session_keep_input_without_
     .await;
 }
 
+/// A device whose system answers but whose program reads nothing for longer
+/// than a silent link is given (three connect timeouts) keeps its session,
+/// and then gets the input that waited.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_stops_reading_for_a_while_keeps_its_session() {
+    let device = RawDevice::reading_when_let_go().await;
+    let manager = support::manager();
+    let target = TelnetTarget {
+        connect_timeout: SHORT,
+        ..device.telnet_target()
+    };
+    let (id, mut events) = open(&manager, target).await;
+    // More than the system's buffers on both ends take.
+    let piece = vec![b'a'; 1 << 20];
+    while manager.write(id, piece.clone()).is_ok() {}
+
+    // The session echoes what is written, as the device does not.
+    let ended = tokio::time::timeout(SHORT * 8, async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                other => return other,
+            }
+        }
+    })
+    .await;
+
+    assert!(ended.is_err(), "the session ended: {ended:?}");
+    device.let_go();
+    tokio::time::timeout(WAIT, manager.input_room(id))
+        .await
+        .expect("no room once the device reads")
+        .unwrap();
+    manager.write(id, b"after".to_vec()).unwrap();
+    wait_until(
+        || device.received().ends_with(b"after"),
+        "the input written after the device read again",
+    )
+    .await;
+}
+
 /// A paste larger than the limit, written line by line with a wait for
 /// room before each line, reaches a device that reads nothing for a while
 /// whole and in order: no line is refused.

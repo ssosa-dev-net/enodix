@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { onEscape } from "./keys";
   import { HEX_CAPTURE_BYTES, type HexCapture } from "./hexdump";
 
   /** The panel draws this many of the newest lines; Copy takes all. */
@@ -73,13 +74,7 @@
   class="hex"
   data-hex-view
   aria-label="Hex view of what the device sends"
-  onkeydown={(event) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      onclose();
-    }
-  }}
+  onkeydown={onEscape(() => onclose())}
 >
   <header>
     <strong>Hex view</strong>
@@ -105,7 +100,9 @@
         data-hex-copy
         title="Copy the whole kept dump as text"
         onclick={copy}>{copied ? "Copied" : "Copy"}</button
-      ><span class="sr-only" aria-live="polite">{copied ? "Copied" : ""}</span>
+      ><span class="visually-hidden" aria-live="polite"
+        >{copied ? "Copied" : ""}</span
+      >
       <button
         type="button"
         class="compact"
@@ -154,15 +151,6 @@
     gap: var(--space-2);
     padding: var(--space-1) var(--space-2);
     border-bottom: 1px solid var(--border);
-  }
-
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
   }
 
   .note {

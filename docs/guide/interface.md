@@ -666,6 +666,8 @@ workspaces](inventory.md#opening-creating-and-switching-workspaces)).
   file and process, the program the system says started it, and what it asks
   for; **Allow** (a key for its later requests, until taken back, the app
   closes or 8 hours pass) or **Refuse**. Nothing is given before the answer.
+  Several questions come one at a time, the oldest first, and each takes no
+  answer for a moment after it appears.
   The Logins view lists the yeses that still hold, each with **Take back**.
 - **Script session cards** (bottom right): a script job asks to drive sessions
   you have open. The card names the job, when its run started, and the open

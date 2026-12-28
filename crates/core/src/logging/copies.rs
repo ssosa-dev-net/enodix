@@ -1544,12 +1544,8 @@ impl Copying<'_> {
         fs::rename(from, to.expect("there is always another number"))?;
         // The folders that are empty now.
         let top = self.job.base.join(&self.name);
-        let mut left = from.parent();
-        while let Some(folder) = left.filter(|folder| *folder != top) {
-            if fs::remove_dir(folder).is_err() {
-                break;
-            }
-            left = folder.parent();
+        if let Some(folder) = from.parent() {
+            super::remove_empty(folder, &top);
         }
         Ok(())
     }

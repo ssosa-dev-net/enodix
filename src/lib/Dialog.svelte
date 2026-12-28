@@ -73,13 +73,13 @@
 </script>
 
 <div
-  class="backdrop"
+  class="window-backdrop"
   use:overWindow={onclose}
   role="dialog"
   aria-modal="true"
   aria-labelledby="dialog-title"
 >
-  <form bind:this={form} onsubmit={submit}>
+  <form class="question-card" bind:this={form} onsubmit={submit}>
     <h2 id="dialog-title">{request.title}</h2>
     {#if request.message}
       <p>{request.message}</p>
@@ -153,36 +153,21 @@
 </div>
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    display: grid;
-    place-items: center;
+  .window-backdrop {
     padding: var(--space-4);
-    background: var(--backdrop);
   }
 
   form {
     width: min(24rem, 100%);
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
     box-shadow: var(--shadow);
   }
 
   h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
+    overflow-wrap: normal;
   }
 
   p {
-    margin: 0;
     color: var(--muted);
-    font-size: var(--text-sm);
     overflow-wrap: anywhere;
   }
 
@@ -225,12 +210,6 @@
   textarea {
     resize: vertical;
     font-family: var(--font-mono);
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 
   .actions button[type="submit"] {

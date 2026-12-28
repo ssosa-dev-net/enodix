@@ -247,17 +247,65 @@
     });
   }
 
+  /** The name given to a field that another one has already. */
+  let takenKey = $state<string | null>(null);
+  /** Whether `key` is free for the field named `mine` (null: a new one);
+   * says so if not. */
+  function keyFree(key: string, mine: string | null): boolean {
+    const taken =
+      key !== mine && host.custom.some((field) => field.key === key);
+    takenKey = taken ? key : null;
+    return !taken;
+  }
+
+  function renameCustom(event: Event, from: string) {
+    const input = event.currentTarget as Field;
+    const key = input.value.trim();
+    if (!keyFree(key, from)) {
+      input.value = from;
+      return;
+    }
+    return commit(
+      event,
+      () => changeCustom(from, { key }),
+      () => (host.custom.some((field) => field.key === key) ? key : from),
+    );
+  }
+
   function addCustom(event: SubmitEvent) {
     event.preventDefault();
-    const field = { key: newKey, value: newValue };
+    const field = { key: newKey.trim(), value: newValue };
+    if (!keyFree(field.key, null)) return;
     save((current) => ({ custom: [...current.custom, field] })).then(() => {
-      if (host.custom.some((saved) => saved.key === field.key.trim())) {
+      if (host.custom.some((saved) => saved.key === field.key)) {
         newKey = "";
         newValue = "";
       }
     });
   }
 </script>
+
+{#snippet textFields(fields: typeof deviceFields)}
+  {#each fields as [key, label] (key)}
+    <label class="field">
+      <span>{label}</span>
+      <span class="row">
+        <input
+          name={key}
+          value={host[key] ?? ""}
+          spellcheck="false"
+          onchange={(event) =>
+            commit(
+              event,
+              (value) => ({ [key]: value }),
+              () => host[key] ?? "",
+            )}
+        />
+        <CopyButton value={host[key] ?? ""} what={label.toLowerCase()} />
+      </span>
+    </label>
+  {/each}
+{/snippet}
 
 <div class="details" class:summary aria-label="Host details" bind:this={root}>
   <header>
@@ -426,28 +474,7 @@
               </select>
             </span>
           </label>
-          {#each deviceFields as [key, label] (key)}
-            <label class="field">
-              <span>{label}</span>
-              <span class="row">
-                <input
-                  name={key}
-                  value={host[key] ?? ""}
-                  spellcheck="false"
-                  onchange={(event) =>
-                    commit(
-                      event,
-                      (value) => ({ [key]: value }),
-                      () => host[key] ?? "",
-                    )}
-                />
-                <CopyButton
-                  value={host[key] ?? ""}
-                  what={label.toLowerCase()}
-                />
-              </span>
-            </label>
-          {/each}
+          {@render textFields(deviceFields)}
           <SettingsPanel
             part="device"
             {item}
@@ -462,28 +489,7 @@
 
         <section aria-label="Location" data-details-section="location">
           <h3>Location</h3>
-          {#each locationFields as [key, label] (key)}
-            <label class="field">
-              <span>{label}</span>
-              <span class="row">
-                <input
-                  name={key}
-                  value={host[key] ?? ""}
-                  spellcheck="false"
-                  onchange={(event) =>
-                    commit(
-                      event,
-                      (value) => ({ [key]: value }),
-                      () => host[key] ?? "",
-                    )}
-                />
-                <CopyButton
-                  value={host[key] ?? ""}
-                  what={label.toLowerCase()}
-                />
-              </span>
-            </label>
-          {/each}
+          {@render textFields(locationFields)}
         </section>
 
         <section aria-label="Connection" data-details-section="connection">
@@ -536,12 +542,7 @@
                 aria-label="Field name"
                 value={field.key}
                 spellcheck="false"
-                onchange={(event) =>
-                  commit(
-                    event,
-                    (key) => changeCustom(field.key, { key }),
-                    () => field.key,
-                  )}
+                onchange={(event) => renameCustom(event, field.key)}
               />
               <input
                 class="value"
@@ -585,6 +586,11 @@
             />
             <button type="submit" disabled={newKey.trim() === ""}>Add</button>
           </form>
+          {#if takenKey !== null}
+            <p class="error" role="alert" data-custom-taken>
+              There is a field named {takenKey} already.
+            </p>
+          {/if}
         </section>
 
         <section aria-label="Description" data-details-section="description">

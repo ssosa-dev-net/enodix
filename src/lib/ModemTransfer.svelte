@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
+  import { onEscape } from "./keys";
   import {
     baseName,
     MODEM_PROTOCOLS,
@@ -80,13 +81,7 @@
     starting = false;
   }
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
+  const onkeydown = onEscape(() => oncancel());
 </script>
 
 <div
@@ -97,7 +92,7 @@
   {onkeydown}
 >
   <form
-    class="card"
+    class="question-card"
     data-modem-form={direction}
     onsubmit={(event) => {
       event.preventDefault();
@@ -203,31 +198,13 @@
 
 <style>
   .overlay {
-    position: absolute;
-    inset: 0;
     z-index: 3;
-    display: grid;
-    place-items: center;
     padding: var(--space-4);
-    background: var(--backdrop);
-    overflow: auto;
   }
 
-  .card {
+  .question-card {
     width: min(32rem, 100%);
-    display: grid;
     gap: var(--space-2-5);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    overflow-wrap: anywhere;
   }
 
   .field {
@@ -268,11 +245,5 @@
     color: var(--danger);
     font-size: var(--text-sm);
     overflow-wrap: anywhere;
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 </style>

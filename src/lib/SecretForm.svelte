@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { WorkspaceRoot } from "./madeFor";
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { saveSecret } from "./profiles.svelte";
 
   interface Props {
@@ -23,6 +23,8 @@
   let proxyLogin = $state(false);
   let error = $state<string | null>(null);
   let busy = $state(false);
+  let closed = false;
+  onDestroy(() => (closed = true));
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
@@ -37,7 +39,7 @@
     busy = false;
     if (error === null) {
       value = "";
-      onsaved();
+      if (!closed) onsaved();
     }
   }
 </script>

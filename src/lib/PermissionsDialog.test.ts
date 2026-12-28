@@ -135,7 +135,7 @@ test("Set permissions sends the mode and reports what the device holds", async (
     name: "running.cfg",
     mode: 0o600,
   });
-  expect(onchanged).toHaveBeenCalledWith(now);
+  expect(onchanged).toHaveBeenCalledWith("running.cfg", now);
 });
 
 test("up to three digits keep the device's setuid, setgid and sticky bits; four set the whole mode", async () => {

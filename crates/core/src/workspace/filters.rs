@@ -39,7 +39,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
-use super::patterns;
+use super::{entries, patterns};
 use super::{
     scalar_text, ADDRESS, BUILDING, CUSTOM, DESCRIPTION, MODEL, NAME, PLATFORM, RACK, RACK_UNIT,
     ROLE, ROOM, SERIAL_NUMBER, SITE, TAGS, VENDOR,
@@ -357,33 +357,7 @@ pub(super) fn write(
     previous: Option<&str>,
     filter: &SavedFilter,
 ) -> Result<(), String> {
-    // An entry of that name that is not the one replaced (one defined badly,
-    // so not loaded) is never written over.
-    let taken = document.keys().any(|key| {
-        same_name(key, &filter.name) && previous.is_none_or(|previous| !same_name(key, previous))
-    });
-    if taken {
-        return Err(filter.name.clone());
-    }
-    let name = Value::from(filter.name.as_str());
-    let definition = to_value(filter);
-    let Some(previous) =
-        previous.filter(|previous| document.keys().any(|key| same_name(key, previous)))
-    else {
-        document.insert(name, definition);
-        return Ok(());
-    };
-    *document = std::mem::take(document)
-        .into_iter()
-        .map(|(key, value)| {
-            if same_name(&key, previous) {
-                (name.clone(), definition.clone())
-            } else {
-                (key, value)
-            }
-        })
-        .collect();
-    Ok(())
+    entries::write(document, previous, &filter.name, to_value(filter))
 }
 
 /// The filter called `name` in the filters file's `document`, as [`load`]
@@ -393,17 +367,7 @@ pub(super) fn find(document: &Mapping, name: &str) -> Result<Option<SavedFilter>
         .0
         .into_iter()
         .find(|filter| names::same_trimmed_name(&filter.name, name));
-    match filter {
-        None if document.keys().any(|key| same_name(key, name)) => Err(()),
-        found => Ok(found),
-    }
-}
-
-/// Removes the filter called `name` (ignoring case) from the filters
-/// file's `document`; false if it has none.
-pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
-    let key = document.keys().find(|key| same_name(key, name)).cloned();
-    key.is_some_and(|key| document.shift_remove(&key).is_some())
+    entries::find(document, name, filter)
 }
 
 /// A filter's definition as written in the filters file: tags go in one
@@ -457,9 +421,4 @@ fn condition_value(condition: &Condition) -> Value {
         map.insert("match".into(), Value::from(condition.kind.name()));
     }
     Value::Mapping(map)
-}
-
-/// Whether the filters file key `key` names the filter `name`, ignoring case.
-fn same_name(key: &Value, name: &str) -> bool {
-    scalar_text(key).is_some_and(|key| names::same_trimmed_name(&key, name))
 }

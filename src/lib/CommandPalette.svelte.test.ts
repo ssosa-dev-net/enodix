@@ -200,3 +200,65 @@ test("the selected host's menu is in the palette, files only over SSH", () => {
   );
   expect(listed("telnet").map(({ id }) => id)).not.toContain("item-files");
 });
+
+test("as it opens, the line stays on its host when a pull changes the list", async () => {
+  const { onconnect, press, close } = openPalette();
+  await press("ArrowDown");
+  inventory.workspace = workspaceView("/ws", [
+    { id: "a.yaml" },
+    { id: "b.yaml" },
+  ]);
+  flushSync();
+  await settle();
+  await press("Enter");
+  expect(onconnect.mock.calls[0][0].id).toBe("b.yaml");
+  close();
+});
+
+test("Enter does nothing once the chosen host is gone, until a line is chosen", async () => {
+  const onran = vi.fn();
+  const { onconnect, press, close } = openPalette([
+    { ...action("search", "search"), opening: true, run: onran },
+  ]);
+  inventory.workspace = workspaceView("/ws", [
+    { id: "a.yaml" },
+    { id: "b.yaml" },
+  ]);
+  flushSync();
+  await settle();
+  await press("Enter");
+  expect(onconnect).not.toHaveBeenCalled();
+  expect(onran).not.toHaveBeenCalled();
+  await press("ArrowDown");
+  await press("Enter");
+  expect(onconnect.mock.calls[0][0].id).toBe("b.yaml");
+  close();
+});
+
+test("the chosen host stays chosen when the workspace changes on disk", async () => {
+  const { shell, onconnect, press, close } = openPalette();
+  const hit = (id: string) => ({ id, name: id, address: "", matches: [] });
+  let found = ["a.yaml", "b.yaml", "c.yaml"];
+  shell.answer("workspace_search", () => ({
+    hits: found.map(hit),
+    total: found.length,
+  }));
+  const field = document.querySelector<HTMLInputElement>(
+    "[name=palette-query]",
+  )!;
+  field.value = "yaml";
+  field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  flushSync();
+  await settle();
+  await press("ArrowDown");
+  found = ["0.yaml", "a.yaml", "b.yaml", "c.yaml"];
+  inventory.workspace = workspaceView(
+    "/ws",
+    found.map((id) => ({ id })),
+  );
+  flushSync();
+  await settle();
+  await press("Enter");
+  expect(onconnect.mock.calls[0][0].id).toBe("b.yaml");
+  close();
+});

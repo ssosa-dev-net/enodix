@@ -27,7 +27,7 @@
     type NeighbourList,
   } from "./neighbours";
   import { visible } from "./visible";
-  import { sameName, type Folder } from "./workspace";
+  import { allFolders, sameName } from "./workspace";
 
   /** The workspace it was opened in (#518). */
   const workspace = workspaceHere();
@@ -67,10 +67,6 @@
   );
 
   const tree = $derived(inventory.workspace?.tree);
-  /** Every folder of the tree, the root first. */
-  function folders(tree: Folder): Folder[] {
-    return [tree, ...tree.folders.flatMap(folders)];
-  }
   const platforms = $derived(
     (inventory.workspace?.platforms ?? []).map(
       (platform) => platform.definition.name,
@@ -188,7 +184,7 @@
 
   function search() {
     if (!tree) return;
-    const chosen = folders(tree).find((f) => f.path === searched) ?? tree;
+    const chosen = allFolders(tree).find((f) => f.path === searched) ?? tree;
     openNeighbourSearch({ kind: "folder", path: chosen.path }, chosen.name);
   }
 
@@ -204,7 +200,10 @@
     clearing = false;
     try {
       await clearNeighbours(workspace);
-      list = await neighbourList(workspace);
+      // A list asked for before is of the devices that are gone.
+      const mine = ++latest;
+      const left = await neighbourList(workspace);
+      if (mine === latest) list = left;
       ticked = {};
       error = null;
     } catch (reason) {
@@ -320,7 +319,7 @@
       <label class="folder">
         <span>Folder</span>
         <select name="neighbours-folder" bind:value={adding.folder}>
-          {#each tree ? folders(tree) : [] as entry (entry.path)}
+          {#each tree ? allFolders(tree) : [] as entry (entry.path)}
             <option value={entry.path}
               >{entry.path === ""
                 ? `${entry.name} (top level)`
@@ -450,7 +449,7 @@
             aria-label="Folder to search"
             bind:value={searched}
           >
-            {#each tree ? folders(tree) : [] as entry (entry.path)}
+            {#each tree ? allFolders(tree) : [] as entry (entry.path)}
               <option value={entry.path}
                 >{entry.path === ""
                   ? `${entry.name} (all hosts)`

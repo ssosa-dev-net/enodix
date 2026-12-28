@@ -651,6 +651,35 @@ impl Item {
     }
 }
 
+/// Renames `from` to `to`, over a file there. On Windows that is refused
+/// (access denied, or a sharing violation) for as long as another program
+/// holds either open without sharing its deletion: tried again until it lets
+/// go, for `limit`. Once elsewhere.
+pub(crate) fn rename_patiently(from: &Path, to: &Path, limit: Duration) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let until = Instant::now() + limit;
+        loop {
+            match fs::rename(from, to) {
+                Err(error)
+                    if (error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+                        && Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => return other,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = limit;
+        fs::rename(from, to)
+    }
+}
+
 /// Whether the name `path` is there (a file, a folder or a link).
 fn present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
@@ -666,12 +695,29 @@ fn has_entries(path: &Path) -> bool {
     }
 }
 
+/// Removes `path`: a folder with what is in it, a file, or a link itself
+/// (never what it points to).
 fn remove_all(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+        Ok(meta) if meta.file_type().is_symlink() => remove_link(path),
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
+    }
+}
+
+/// Removes the link `path` itself. On Windows a directory junction or a
+/// directory symbolic link is removed as a folder (`remove_file` refuses
+/// it), a file symbolic link as a file; neither follows the link.
+fn remove_link(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
     }
 }
 

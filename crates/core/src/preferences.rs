@@ -553,77 +553,111 @@ impl Preferences {
         }
     }
 
-    /// Reads the preferences kept in `data_folder`. A missing or unreadable
-    /// file gives the defaults; a bad value gives that value's default.
+    /// Reads the preferences kept in `data_folder`, to look at. A missing or
+    /// unreadable file gives the defaults; a bad value gives that value's
+    /// default. Whoever saves them again takes [`Self::try_load`].
     pub fn load(data_folder: &Path) -> Self {
-        let mapping = read_file(data_folder);
+        Self::try_load(data_folder).unwrap_or_else(|_| Self::of(&Mapping::new()))
+    }
+
+    /// As [`Self::load`]; an error if the file is there and cannot be read,
+    /// tried again for a moment (Windows: a scanner or a backup holds it).
+    /// Saving over it then would lose what it holds.
+    pub fn try_load(data_folder: &Path) -> io::Result<Self> {
+        const TRIES: u32 = 10;
+        let path = data_folder.join(FILE_NAME);
+        let mut tries = 1;
+        loop {
+            match fs::read(&path) {
+                // A damaged file is moved aside by the next save.
+                Ok(bytes) => {
+                    return Ok(Self::of(
+                        &serde_norway::from_slice(&bytes).unwrap_or_default(),
+                    ))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Self::of(&Mapping::new()))
+                }
+                Err(error) if tries == TRIES => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{} cannot be read ({error})", path.display()),
+                    ))
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+            tries += 1;
+        }
+    }
+
+    /// The preferences of a file's `mapping`.
+    fn of(mapping: &Mapping) -> Self {
         let defaults = Self::default();
         Self {
-            theme: read(&mapping, "theme").unwrap_or(defaults.theme),
-            dark_theme: read(&mapping, "dark_theme").unwrap_or(defaults.dark_theme),
-            light_theme: read(&mapping, "light_theme").unwrap_or(defaults.light_theme),
-            font_family: read(&mapping, "font_family").unwrap_or(defaults.font_family),
-            font_size: read_number(&mapping, "font_size", u16::MAX).unwrap_or(defaults.font_size),
-            line_height: read_number(&mapping, "line_height", u16::MAX)
+            theme: read(mapping, "theme").unwrap_or(defaults.theme),
+            dark_theme: read(mapping, "dark_theme").unwrap_or(defaults.dark_theme),
+            light_theme: read(mapping, "light_theme").unwrap_or(defaults.light_theme),
+            font_family: read(mapping, "font_family").unwrap_or(defaults.font_family),
+            font_size: read_number(mapping, "font_size", u16::MAX).unwrap_or(defaults.font_size),
+            line_height: read_number(mapping, "line_height", u16::MAX)
                 .unwrap_or(defaults.line_height),
-            cursor_blink: read(&mapping, "cursor_blink").unwrap_or(defaults.cursor_blink),
-            always_frame_production: read(&mapping, "always_frame_production")
+            cursor_blink: read(mapping, "cursor_blink").unwrap_or(defaults.cursor_blink),
+            always_frame_production: read(mapping, "always_frame_production")
                 .unwrap_or(defaults.always_frame_production),
-            interface_size: read_number(&mapping, "interface_size", u16::MAX)
+            interface_size: read_number(mapping, "interface_size", u16::MAX)
                 .unwrap_or(defaults.interface_size),
-            rail_names: read(&mapping, "rail_names").unwrap_or(defaults.rail_names),
-            scrollback: read_number(&mapping, "scrollback", u32::MAX)
-                .unwrap_or(defaults.scrollback),
-            copy_on_select: read(&mapping, "copy_on_select").unwrap_or(defaults.copy_on_select),
-            right_click_paste: read(&mapping, "right_click_paste")
+            rail_names: read(mapping, "rail_names").unwrap_or(defaults.rail_names),
+            scrollback: read_number(mapping, "scrollback", u32::MAX).unwrap_or(defaults.scrollback),
+            copy_on_select: read(mapping, "copy_on_select").unwrap_or(defaults.copy_on_select),
+            right_click_paste: read(mapping, "right_click_paste")
                 .unwrap_or(defaults.right_click_paste),
-            highlighting: read(&mapping, "highlighting").unwrap_or(defaults.highlighting),
-            confirm_multi_line_paste: read(&mapping, "confirm_multi_line_paste")
+            highlighting: read(mapping, "highlighting").unwrap_or(defaults.highlighting),
+            confirm_multi_line_paste: read(mapping, "confirm_multi_line_paste")
                 .unwrap_or(defaults.confirm_multi_line_paste),
-            confirm_line_break_paste: read(&mapping, "confirm_line_break_paste")
+            confirm_line_break_paste: read(mapping, "confirm_line_break_paste")
                 .unwrap_or(defaults.confirm_line_break_paste),
-            guard_outside_production: read(&mapping, "guard_outside_production")
+            guard_outside_production: read(mapping, "guard_outside_production")
                 .unwrap_or(defaults.guard_outside_production),
-            reconnect_restored_tabs: read(&mapping, "reconnect_restored_tabs")
+            reconnect_restored_tabs: read(mapping, "reconnect_restored_tabs")
                 .unwrap_or(defaults.reconnect_restored_tabs),
-            check_for_updates: read(&mapping, "check_for_updates")
+            check_for_updates: read(mapping, "check_for_updates")
                 .unwrap_or(defaults.check_for_updates),
-            vault_lock_minutes: read_number(&mapping, "vault_lock_minutes", u32::MAX)
+            vault_lock_minutes: read_number(mapping, "vault_lock_minutes", u32::MAX)
                 .unwrap_or(defaults.vault_lock_minutes),
-            vault_lock_with_computer: read(&mapping, "vault_lock_with_computer")
+            vault_lock_with_computer: read(mapping, "vault_lock_with_computer")
                 .unwrap_or(defaults.vault_lock_with_computer),
-            share_jump_hosts: read(&mapping, "share_jump_hosts")
+            share_jump_hosts: read(mapping, "share_jump_hosts")
                 .unwrap_or(defaults.share_jump_hosts),
-            jump_host_grace_minutes: read_number(&mapping, "jump_host_grace_minutes", u32::MAX)
+            jump_host_grace_minutes: read_number(mapping, "jump_host_grace_minutes", u32::MAX)
                 .unwrap_or(defaults.jump_host_grace_minutes),
-            side_view: read(&mapping, "side_view").unwrap_or(defaults.side_view),
-            left_panel_width: read_number(&mapping, "left_panel_width", u16::MAX)
+            side_view: read(mapping, "side_view").unwrap_or(defaults.side_view),
+            left_panel_width: read_number(mapping, "left_panel_width", u16::MAX)
                 .unwrap_or(defaults.left_panel_width),
-            left_panel_hidden: read(&mapping, "left_panel_hidden")
+            left_panel_hidden: read(mapping, "left_panel_hidden")
                 .unwrap_or(defaults.left_panel_hidden),
-            button_bar_hidden: read(&mapping, "button_bar_hidden")
+            button_bar_hidden: read(mapping, "button_bar_hidden")
                 .unwrap_or(defaults.button_bar_hidden),
-            local_shell: read(&mapping, "local_shell").unwrap_or(defaults.local_shell),
+            local_shell: read(mapping, "local_shell").unwrap_or(defaults.local_shell),
             own_shells: read_own_shells(mapping.get("own_shells")).0,
-            config_git_repository: read(&mapping, "config_git_repository")
+            config_git_repository: read(mapping, "config_git_repository")
                 .unwrap_or(defaults.config_git_repository),
-            config_git_repositories: read_strings(&mapping, "config_git_repositories"),
-            secret_manager_programs: read_strings(&mapping, "secret_manager_programs"),
-            log_folder: read(&mapping, "log_folder").unwrap_or(defaults.log_folder),
-            log_file_name: read(&mapping, "log_file_name").unwrap_or(defaults.log_file_name),
-            log_copy_folder: read(&mapping, "log_copy_folder").unwrap_or(defaults.log_copy_folder),
-            log_syslog: read(&mapping, "log_syslog").unwrap_or(defaults.log_syslog),
-            config_git_mask_secrets: read(&mapping, "config_git_mask_secrets")
+            config_git_repositories: read_strings(mapping, "config_git_repositories"),
+            secret_manager_programs: read_strings(mapping, "secret_manager_programs"),
+            log_folder: read(mapping, "log_folder").unwrap_or(defaults.log_folder),
+            log_file_name: read(mapping, "log_file_name").unwrap_or(defaults.log_file_name),
+            log_copy_folder: read(mapping, "log_copy_folder").unwrap_or(defaults.log_copy_folder),
+            log_syslog: read(mapping, "log_syslog").unwrap_or(defaults.log_syslog),
+            config_git_mask_secrets: read(mapping, "config_git_mask_secrets")
                 .unwrap_or(defaults.config_git_mask_secrets),
-            config_export_mask_secrets: read(&mapping, "config_export_mask_secrets")
+            config_export_mask_secrets: read(mapping, "config_export_mask_secrets")
                 .unwrap_or(defaults.config_export_mask_secrets),
-            run_keep_days: read_number(&mapping, "run_keep_days", u32::MAX)
+            run_keep_days: read_number(mapping, "run_keep_days", u32::MAX)
                 .unwrap_or(defaults.run_keep_days),
-            neighbour_refresh_hours: read_number(&mapping, "neighbour_refresh_hours", u32::MAX)
+            neighbour_refresh_hours: read_number(mapping, "neighbour_refresh_hours", u32::MAX)
                 .unwrap_or(defaults.neighbour_refresh_hours),
-            color_scheme: read(&mapping, "color_scheme").unwrap_or(defaults.color_scheme),
-            bell: read(&mapping, "bell").unwrap_or(defaults.bell),
-            custom_colors: read::<BTreeMap<String, Value>>(&mapping, "custom_colors")
+            color_scheme: read(mapping, "color_scheme").unwrap_or(defaults.color_scheme),
+            bell: read(mapping, "bell").unwrap_or(defaults.bell),
+            custom_colors: read::<BTreeMap<String, Value>>(mapping, "custom_colors")
                 .map(|colors| {
                     colors
                         .into_iter()
@@ -631,9 +665,9 @@ impl Preferences {
                         .collect()
                 })
                 .unwrap_or(defaults.custom_colors),
-            shortcuts: read_strings(&mapping, "shortcuts"),
-            snippet_keys: read_strings(&mapping, "snippet_keys"),
-            keymap: read_keymap(&mapping),
+            shortcuts: read_strings(mapping, "shortcuts"),
+            snippet_keys: read_strings(mapping, "snippet_keys"),
+            keymap: read_keymap(mapping),
             keymap_resolved: BTreeMap::new(),
         }
         .normalized()
@@ -654,7 +688,9 @@ impl Preferences {
     /// folder if needed. The file is replaced whole, never left half written.
     /// An own shell in it that cannot be read (a slip made by hand) is not
     /// among these preferences, so it is carried over as it is. So is a key
-    /// this version does not know: a newer one wrote it.
+    /// this version does not know: a newer one wrote it. A damaged file is
+    /// first moved aside (`preferences.yaml.damaged-` and a suffix of its
+    /// own); one that cannot be read is an error, and nothing is written.
     pub fn save(&self, data_folder: &Path) -> io::Result<()> {
         let preferences = self.clone().normalized();
         let mut mapping = Mapping::new();
@@ -722,7 +758,10 @@ impl Preferences {
         put("left_panel_hidden", preferences.left_panel_hidden.into());
         put("button_bar_hidden", preferences.button_bar_hidden.into());
         put("local_shell", Value::String(preferences.local_shell));
-        let file = read_file(data_folder);
+        let file: Mapping = crate::settings_file::read(data_folder, FILE_NAME, |text| {
+            serde_norway::from_str(text).ok()
+        })?
+        .unwrap_or_default();
         let mut own_shells = Vec::new();
         for shell in preferences.own_shells {
             own_shells.push(serde_norway::to_value(shell).map_err(io::Error::other)?);
@@ -1102,15 +1141,6 @@ fn normalized_color(color: &str) -> Option<String> {
         )),
         _ => None,
     }
-}
-
-/// The preferences file in `data_folder`; empty if it is missing or cannot be
-/// read.
-fn read_file(data_folder: &Path) -> Mapping {
-    fs::read_to_string(data_folder.join(FILE_NAME))
-        .ok()
-        .and_then(|text| serde_norway::from_str(&text).ok())
-        .unwrap_or_default()
 }
 
 /// The value under `key`, if present and of the right kind.

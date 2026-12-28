@@ -234,17 +234,35 @@ class FillIn(BridgeTest):
     def test_the_driver_arguments_follow_the_driver(self) -> None:
         host = {"address": "10.0.0.1", "settings": {"port": 22, "connect_timeout": 15}}
         agent = {"username": "u", "auth": {"kind": "agent"}, "enable_secret": None}
-        junos = enrich.driver_arguments(host, agent, "junos")
-        self.assertEqual(junos["timeout"], 15)
-        self.assertEqual(junos["optional_args"], {"port": 22, "allow_agent": True})
         ios = enrich.driver_arguments(host, agent, "ios")
-        self.assertEqual(ios["optional_args"]["port"], 22)
+        self.assertEqual(ios["timeout"], 15)
+        self.assertEqual(ios["optional_args"], {"port": 22, "allow_agent": True})
+        eos = enrich.driver_arguments(host, agent, "eos")
+        self.assertEqual(eos["optional_args"]["transport"], "ssh")
 
-    def test_through_a_tunnel_the_drivers_that_use_netmiko_check_the_device_key(self) -> None:
+    def test_a_driver_that_checks_no_host_key_gets_no_login(self) -> None:
+        (self.workspace.data / "known_hosts").write_text(
+            f"[127.0.0.1]:{self.server.device_port} {self.server.device_key}\n", encoding="utf-8"
+        )
+        for name in ("junos", "iosxr_netconf", "nxos"):
+            with self.subTest(driver=name):
+                driver = Recording({})
+                with self.job({"devices/r-pass.yaml": name}):
+                    with mock.patch.object(enrich, "credentials", side_effect=AssertionError("login fetched")):
+                        [entry] = enrich.collect(self.targets, self.facts_file, driver, lambda line: None)
+                self.assertEqual(
+                    entry["error"],
+                    f"NAPALM's {name} driver does not check the device's host key, so it gets no login",
+                )
+                self.assertEqual(driver.opened, [])
+                with self.assertRaises(ValueError):
+                    enrich.driver_arguments({"address": "10.0.0.1"}, {}, name)
+
+    def test_through_a_tunnel_every_driver_checks_the_device_key(self) -> None:
         host = {"address": "10.0.0.1", "settings": {"port": 22, "connect_timeout": 15}}
         login = {"username": "u", "auth": {"kind": "password", "password": "p"}, "enable_secret": None}
         tunnel = {"address": "127.0.0.1", "port": 50022, "host_keys": [], "known_hosts": "keys"}
-        for driver in ("ios", "nxos_ssh", "eos"):
+        for driver in ("ios", "nxos_ssh", "eos", "iosxr"):
             with self.subTest(driver=driver):
                 arguments = enrich.driver_arguments(host, login, driver, tunnel)
                 self.assertEqual(arguments["hostname"], "127.0.0.1")
@@ -252,10 +270,6 @@ class FillIn(BridgeTest):
                 self.assertEqual(optional["port"], 50022)
                 self.assertTrue(optional["ssh_strict"])
                 self.assertEqual(optional["alt_key_file"], "keys")
-        # Junos logs in without Netmiko, which is what takes the file.
-        junos = enrich.driver_arguments(host, login, "junos", tunnel)["optional_args"]
-        self.assertNotIn("ssh_strict", junos)
-        self.assertEqual(junos["port"], 50022)
 
     def test_run_by_hand_it_says_what_runs_it(self) -> None:
         environment = {k: v for k, v in os.environ.items() if k not in ("ENODIX_JOB_TARGETS", "ENODIX_FACTS_FILE")}

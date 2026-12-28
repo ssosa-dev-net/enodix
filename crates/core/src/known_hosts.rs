@@ -4,7 +4,8 @@
 //! format, so other tools can read it.
 //!
 //! The file is read again on every check, so keys trusted by another window
-//! (or edited by hand) count at once. An entry's host may be hashed
+//! (or edited by hand) count at once; only [`KnownHosts::snapshot`] keeps
+//! what it read. An entry's host may be hashed
 //! (`|1|salt|hash`, as `ssh-keygen -H` and `HashKnownHosts yes` write it):
 //! it counts as the entry of the one name it hashes. Lines this module does
 //! not understand (comments, anything else) are ignored and kept as they
@@ -199,29 +200,14 @@ impl KnownHosts {
         port: u16,
         key: &PublicKey,
     ) -> Result<HostKeyStatus, KnownHostsError> {
-        let store = self.lock();
-        let lines = store.load()?;
-        let pattern = pattern(host, port);
-        let mut stored: Vec<&PublicKey> = Vec::new();
-        for line in &lines {
-            match line {
-                Line::Entry { patterns, key, .. } if names(patterns, &pattern) => {
-                    // A damaged entry must not make a changed key look new.
-                    let key = key.as_ref().ok_or_else(|| {
-                        store.read_error(format!("the key stored for {pattern} cannot be read"))
-                    })?;
-                    stored.push(key);
-                }
-                _ => {}
-            }
-        }
-        Ok(if stored.iter().any(|s| s.key_data() == key.key_data()) {
+        let stored = self.snapshot()?.remembered(host, port)?;
+        Ok(if is_in(&stored, key) {
             HostKeyStatus::Trusted
         } else if stored.is_empty() {
             HostKeyStatus::Unknown
         } else {
             HostKeyStatus::Changed {
-                stored: stored.into_iter().map(HostKey::of).collect(),
+                stored: stored.iter().map(HostKey::of).collect(),
             }
         })
     }
@@ -231,10 +217,7 @@ impl KnownHosts {
     /// among them (see [`Self::revoked_remembered`]). A damaged entry for
     /// them is an error, as in [`Self::check`].
     pub fn trusted(&self, host: &str, port: u16) -> Result<Vec<PublicKey>, KnownHostsError> {
-        let revoked = self.revoked(host, port)?;
-        let mut stored = self.remembered(host, port)?;
-        stored.retain(|key| !is_in(&revoked, key));
-        Ok(stored)
+        self.snapshot()?.trusted(host, port)
     }
 
     /// The keys remembered for `host` at `port` that a `@revoked` line
@@ -246,8 +229,9 @@ impl KnownHosts {
         host: &str,
         port: u16,
     ) -> Result<Vec<PublicKey>, KnownHostsError> {
-        let revoked = self.revoked(host, port)?;
-        let mut stored = self.remembered(host, port)?;
+        let known = self.snapshot()?;
+        let revoked = known.marked(REVOKED, "revoked", host, port)?;
+        let mut stored = known.remembered(host, port)?;
         stored.retain(|key| is_in(&revoked, key));
         Ok(stored)
     }
@@ -259,29 +243,21 @@ impl KnownHosts {
         host: &str,
         port: u16,
     ) -> Result<Vec<PublicKey>, KnownHostsError> {
-        let revoked = self.revoked(host, port)?;
-        let mut authorities = self.certificate_authorities(host, port)?;
+        let known = self.snapshot()?;
+        let revoked = known.marked(REVOKED, "revoked", host, port)?;
+        let mut authorities = known.marked(CERT_AUTHORITY, "certificate authority", host, port)?;
         authorities.retain(|key| !is_in(&revoked, key));
         Ok(authorities)
     }
 
-    /// The plain keys stored for `host` at `port`, revoked or not.
-    fn remembered(&self, host: &str, port: u16) -> Result<Vec<PublicKey>, KnownHostsError> {
+    /// The known keys as they are now, read once: for asking about many
+    /// hosts. A key saved later is not among them.
+    pub fn snapshot(&self) -> Result<KnownHostsSnapshot, KnownHostsError> {
         let store = self.lock();
-        let lines = store.load()?;
-        let pattern = pattern(host, port);
-        let mut stored = Vec::new();
-        for line in &lines {
-            if let Line::Entry { patterns, key, .. } = line {
-                if names(patterns, &pattern) {
-                    let key = key.as_ref().ok_or_else(|| {
-                        store.read_error(format!("the key stored for {pattern} cannot be read"))
-                    })?;
-                    stored.push(key.clone());
-                }
-            }
-        }
-        Ok(stored)
+        Ok(KnownHostsSnapshot {
+            lines: store.load()?,
+            file: store.name(),
+        })
     }
 
     /// The certificate authorities trusted for `host` at `port`: the keys of
@@ -295,7 +271,8 @@ impl KnownHosts {
         host: &str,
         port: u16,
     ) -> Result<Vec<PublicKey>, KnownHostsError> {
-        self.marked(CERT_AUTHORITY, "certificate authority", host, port)
+        self.snapshot()?
+            .marked(CERT_AUTHORITY, "certificate authority", host, port)
     }
 
     /// The keys revoked for `host` at `port`: the keys of the `@revoked`
@@ -304,35 +281,7 @@ impl KnownHosts {
     /// it is the host's key, the key inside its host certificate, or the
     /// authority that signed the certificate, as OpenSSH refuses it.
     pub fn revoked(&self, host: &str, port: u16) -> Result<Vec<PublicKey>, KnownHostsError> {
-        self.marked(REVOKED, "revoked", host, port)
-    }
-
-    /// The keys of the lines with `marker` whose patterns match `host` at
-    /// `port`, in file order; `what` names them in an error.
-    fn marked(
-        &self,
-        marker: &str,
-        what: &str,
-        host: &str,
-        port: u16,
-    ) -> Result<Vec<PublicKey>, KnownHostsError> {
-        let store = self.lock();
-        let lines = store.load()?;
-        let name = pattern(host, port);
-        let mut keys = Vec::new();
-        for line in &lines {
-            let Line::Other(text) = line else { continue };
-            let Some((patterns, key)) = marker_line(text, marker) else {
-                continue;
-            };
-            if matches_patterns(patterns, &name) {
-                let key = key.parse::<PublicKey>().map_err(|_| {
-                    store.read_error(format!("the {what} key for {name} cannot be read"))
-                })?;
-                keys.push(key);
-            }
-        }
-        Ok(keys)
+        self.snapshot()?.marked(REVOKED, "revoked", host, port)
     }
 
     /// Trusts `key` for `host` at `port` from now on, replacing any key
@@ -366,7 +315,6 @@ impl KnownHosts {
         let key_text = key.to_openssh().map_err(|error| store.write_error(error))?;
         lines.push(Line::Entry {
             patterns: vec![pattern],
-            key: Some(key.clone()),
             key_text,
         });
         store.save(lines)
@@ -374,6 +322,72 @@ impl KnownHosts {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The known keys as they were at one moment ([`KnownHosts::snapshot`]).
+pub struct KnownHostsSnapshot {
+    lines: Vec<Line>,
+    /// The file they are from, for an error.
+    file: String,
+}
+
+impl KnownHostsSnapshot {
+    /// [`KnownHosts::trusted`], of the keys known at that moment.
+    pub fn trusted(&self, host: &str, port: u16) -> Result<Vec<PublicKey>, KnownHostsError> {
+        let revoked = self.marked(REVOKED, "revoked", host, port)?;
+        let mut stored = self.remembered(host, port)?;
+        stored.retain(|key| !is_in(&revoked, key));
+        Ok(stored)
+    }
+
+    /// The plain keys stored for `host` at `port`, revoked or not.
+    fn remembered(&self, host: &str, port: u16) -> Result<Vec<PublicKey>, KnownHostsError> {
+        let pattern = pattern(host, port);
+        let mut stored = Vec::new();
+        for line in &self.lines {
+            match line {
+                Line::Entry { patterns, key_text } if names(patterns, &pattern) => {
+                    // A damaged entry must not make a changed key look new.
+                    let key = key_text.parse::<PublicKey>().map_err(|_| {
+                        self.read_error(format!("the key stored for {pattern} cannot be read"))
+                    })?;
+                    stored.push(key);
+                }
+                _ => {}
+            }
+        }
+        Ok(stored)
+    }
+
+    /// The keys of the lines with `marker` whose patterns match `host` at
+    /// `port`, in file order; `what` names them in an error.
+    fn marked(
+        &self,
+        marker: &str,
+        what: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<PublicKey>, KnownHostsError> {
+        let name = pattern(host, port);
+        let mut keys = Vec::new();
+        for line in &self.lines {
+            let Line::Other(text) = line else { continue };
+            let Some((patterns, key)) = marker_line(text, marker) else {
+                continue;
+            };
+            if matches_patterns(patterns, &name) {
+                let key = key.parse::<PublicKey>().map_err(|_| {
+                    self.read_error(format!("the {what} key for {name} cannot be read"))
+                })?;
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
+    fn read_error(&self, error: impl std::fmt::Display) -> KnownHostsError {
+        read_error(self.file.clone(), error)
     }
 }
 
@@ -385,12 +399,11 @@ fn starts_a_line(pattern: &str) -> bool {
 /// One line of the file.
 #[derive(Clone)]
 enum Line {
-    /// Host patterns (comma-separated in the file) and their key, `None`
-    /// if the key cannot be read (damaged, or a format not supported).
+    /// Host patterns (comma-separated in the file) and their key.
     Entry {
         patterns: Vec<String>,
-        key: Option<PublicKey>,
-        /// Everything after the patterns, as it was written.
+        /// Everything after the patterns, as it was written: read as a key
+        /// only for the host asked about, as the file can have thousands.
         key_text: String,
     },
     /// Anything else, kept exactly.
@@ -412,7 +425,6 @@ impl Line {
         let key_text = rest.trim();
         Self::Entry {
             patterns: patterns.split(',').map(str::to_owned).collect(),
-            key: key_text.parse::<PublicKey>().ok(),
             key_text: key_text.to_owned(),
         }
     }
@@ -472,10 +484,7 @@ impl Store {
     }
 
     fn read_error(&self, error: impl std::fmt::Display) -> KnownHostsError {
-        KnownHostsError::Read {
-            file: self.name(),
-            reason: error.to_string(),
-        }
+        read_error(self.name(), error)
     }
 
     fn write_error(&self, error: impl std::fmt::Display) -> KnownHostsError {
@@ -490,6 +499,13 @@ impl Store {
             Self::File { file, .. } => file.display().to_string(),
             Self::Memory(_) => "memory".into(),
         }
+    }
+}
+
+fn read_error(file: String, error: impl std::fmt::Display) -> KnownHostsError {
+    KnownHostsError::Read {
+        file,
+        reason: error.to_string(),
     }
 }
 
@@ -815,5 +831,52 @@ mod tests {
         assert!(matches_patterns(&format!("*.lab,!{HASHED_R1}"), "r2.lab"));
         assert!(!matches_patterns("|1|not base64|x", "r1.lab"));
         assert!(!matches_patterns("|1|nohash", "r1.lab"));
+    }
+
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+    const REVOKED_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB8eHRwbGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgEA";
+
+    #[test]
+    fn a_snapshot_answers_as_the_file_does() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join(FILE_NAME);
+        let text = format!(
+            "{HASHED_R1} {KEY}\nr2.lab,[r2.lab]:2222 {KEY}\nr2.lab {REVOKED_KEY}\n\
+             @revoked *.lab {REVOKED_KEY}\nr3.lab {REVOKED_KEY}\nr4.lab ssh-ed25519 AAAA\n\
+             r5 {KEY}\n@revoked r5 ssh-ed25519 AAAA\n"
+        );
+        fs::write(&file, text).unwrap();
+        let hosts = KnownHosts::in_data_folder(folder.path());
+        let known = hosts.snapshot().unwrap();
+        let key = |text: &str| text.parse::<PublicKey>().unwrap();
+        let trusted = |host, port| {
+            let trusted = known.trusted(host, port);
+            assert_eq!(trusted, hosts.trusted(host, port), "{host}:{port}");
+            trusted
+        };
+
+        // Hashed, plain, at another port, and one of them revoked.
+        assert_eq!(trusted("r1.lab", 22), Ok(vec![key(KEY)]));
+        assert_eq!(trusted("R2.lab", 22), Ok(vec![key(KEY)]));
+        assert_eq!(trusted("r2.lab", 2222), Ok(vec![key(KEY)]));
+        assert_eq!(trusted("r1.lab", 2222), Ok(Vec::new()));
+        assert_eq!(trusted("r3.lab", 22), Ok(Vec::new()));
+        assert_eq!(trusted("r9.lab", 22), Ok(Vec::new()));
+        // A damaged line is an error for its own host only.
+        let unread = |what: &str| {
+            Err(KnownHostsError::Read {
+                file: file.display().to_string(),
+                reason: format!("{what} cannot be read"),
+            })
+        };
+        assert_eq!(trusted("r4.lab", 22), unread("the key stored for r4.lab"));
+        assert_eq!(trusted("r5", 22), unread("the revoked key for r5"));
+
+        // A key saved later is in the file, not in what was read before.
+        hosts.remember("r9.lab", 22, &key(KEY)).unwrap();
+        assert_eq!(hosts.trusted("r9.lab", 22), Ok(vec![key(KEY)]));
+        assert_eq!(known.trusted("r9.lab", 22), Ok(Vec::new()));
     }
 }

@@ -2,15 +2,17 @@
 //! computer (`enodix_core::checks`). It connects to nothing and writes
 //! nothing. Its JSON is a contract, as the rest of the command line is.
 
+use std::collections::HashMap;
+
 use enodix_core::checks::{report_csv, CheckPlan, CheckReport, CheckRule, HostResult, Outcome};
-use enodix_core::configs::ConfigStore;
+use enodix_core::configs::{BackedUpHost, ConfigStore};
 use enodix_core::data_folders;
 use enodix_core::job::JobTarget;
 use enodix_core::workspace::{HostId, CHECKS_FILE};
 use serde_json::{json, Value};
 
 use crate::credentials::{data_folder, local_folder};
-use crate::{option_and_value, option_value, print, scoped_export, Failure, END_OF_OPTIONS, NAME};
+use crate::{option_value, print, scoped_hosts, take_options, Failure, NAME};
 
 /// The version of the JSON's layout.
 const FORMAT: u32 = 1;
@@ -22,8 +24,8 @@ const CSV: &str = "--csv";
 /// `check <workspace> [limit] [--rule <name>...] [--json | --csv]`.
 pub(crate) fn run(args: &[String]) -> Result<(), Failure> {
     let (args, names, form) = options(args)?;
-    let (workspace, exported) = scoped_export(&args)?;
-    for problem in &exported.problems {
+    let (workspace, ids) = scoped_hosts(&args)?;
+    for problem in workspace.problems() {
         eprintln!("{NAME}: warning: {problem}");
     }
     let rules = picked(workspace.check_rules(), &names)?;
@@ -34,9 +36,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), Failure> {
             "the checks named are turned off".into()
         }));
     }
-    let hosts = JobTarget::Hosts {
-        ids: exported.hosts.iter().map(|host| host.id.clone()).collect(),
-    };
+    let hosts = JobTarget::Hosts { ids };
     let folders = data_folders::located(&data_folder()?, &local_folder()?);
     let report =
         CheckPlan::new(&workspace, &rules, Some(&hosts)).run(&ConfigStore::new(folders.configs));
@@ -69,26 +69,16 @@ enum Form {
 /// Takes the options of `check` out of `args`: the rest, the rules named and
 /// how to print.
 fn options(args: &[String]) -> Result<(Vec<String>, Vec<String>, Form), Failure> {
-    let (mut rest, mut names, mut form) = (Vec::new(), Vec::new(), None);
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == END_OF_OPTIONS {
-            rest.push(arg.clone());
-            rest.extend(args.by_ref().cloned());
-            break;
-        }
-        let (option, attached) = option_and_value(arg);
+    let (mut names, mut form) = (Vec::new(), None);
+    let rest = take_options(args, |option, attached, args| {
         let given = match option {
             RULE => {
-                names.push(option_value(option, attached, &mut args)?.to_string());
-                continue;
+                names.push(option_value(option, attached, args)?.to_string());
+                return Ok(true);
             }
             JSON => Form::Json,
             CSV => Form::Csv,
-            _ => {
-                rest.push(arg.clone());
-                continue;
-            }
+            _ => return Ok(false),
         };
         if attached.is_some() {
             return Err(Failure::Usage(format!("{option} takes no value")));
@@ -98,7 +88,8 @@ fn options(args: &[String]) -> Result<(Vec<String>, Vec<String>, Form), Failure>
                 "give {JSON} or {CSV}, and only once"
             )));
         }
-    }
+        Ok(true)
+    })?;
     Ok((rest, names, form.unwrap_or(Form::Text)))
 }
 
@@ -119,16 +110,20 @@ fn picked(rules: &[CheckRule], names: &[String]) -> Result<Vec<CheckRule>, Failu
     Ok(rules.iter().filter(wanted).cloned().collect())
 }
 
+/// The backup each host was checked by.
+type Backups<'a> = HashMap<&'a HostId, &'a BackedUpHost>;
+
+fn backups_of(report: &CheckReport) -> Backups<'_> {
+    let kept = report.backups.iter();
+    kept.map(|kept| (&kept.host, kept)).collect()
+}
+
 fn as_json(report: &CheckReport) -> String {
-    let backup = |host: &HostId| {
-        let kept = report.backups.iter().find(|kept| kept.host == *host);
-        kept.map(|kept| json!({"version": kept.newest, "last_backup": kept.last_backup}))
-    };
-    let mut hosts = std::collections::HashMap::new();
-    let mut host = |result: &HostResult| -> Value {
-        let backup = hosts
-            .entry(result.host.clone())
-            .or_insert_with(|| backup(&result.host));
+    let backups = backups_of(report);
+    let host = |result: &HostResult| -> Value {
+        let backup = backups
+            .get(&result.host)
+            .map(|kept| json!({"version": kept.newest, "last_backup": kept.last_backup}));
         json!({
             "host": result.host,
             "result": match result.outcome {
@@ -152,7 +147,7 @@ fn as_json(report: &CheckReport) -> String {
                 "rule": rule.rule,
                 "why": rule.why,
                 "problem": rule.problem,
-                "hosts": rule.results.iter().map(&mut host).collect::<Vec<_>>(),
+                "hosts": rule.results.iter().map(host).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -161,6 +156,7 @@ fn as_json(report: &CheckReport) -> String {
 }
 
 fn text(report: &CheckReport) -> String {
+    let backups = backups_of(report);
     let mut text = String::new();
     for rule in &report.rules {
         let counts: Vec<String> = [
@@ -184,7 +180,7 @@ fn text(report: &CheckReport) -> String {
             text += &format!("  problem: {problem}\n");
         }
         for result in &rule.results {
-            let Some(line) = said(report, result) else {
+            let Some(line) = said(&backups, result) else {
                 continue;
             };
             text += &line;
@@ -194,13 +190,13 @@ fn text(report: &CheckReport) -> String {
 }
 
 /// A host that did not pass, and why.
-fn said(report: &CheckReport, result: &HostResult) -> Option<String> {
+fn said(backups: &Backups<'_>, result: &HostResult) -> Option<String> {
     let host = &result.host;
     let reason = result.reason.as_deref().unwrap_or_default();
     let mut text = match result.outcome {
         Outcome::Passed => return None,
         Outcome::Failed => {
-            let kept = report.backups.iter().find(|kept| kept.host == *host);
+            let kept = backups.get(host);
             let kept = kept.map_or("", |kept| kept.last_backup.as_str());
             let new = if result.new { ", new since then" } else { "" };
             format!("  failed       {host} (backup of {kept}{new})\n")

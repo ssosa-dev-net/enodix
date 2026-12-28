@@ -1,0 +1,141 @@
+/* The import views (CSV, SSH config, Nornir, another tool's sessions): what
+ * their pages have in common. */
+
+.import {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  font-size: var(--text-sm);
+}
+
+.import .inner {
+  height: 100%;
+  max-width: 70rem;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+}
+
+/* A step has the keyboard as it appears, for Tab to go on from. */
+.import [tabindex="-1"]:focus {
+  outline: none;
+}
+
+.import h2 {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: var(--weight-semibold);
+}
+
+.import h3 {
+  margin: var(--space-1-5) 0 var(--space-0-5);
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.import form {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.import .row {
+  display: flex;
+  gap: var(--space-1-5);
+  align-items: center;
+}
+
+.import .row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.import .scroll {
+  overflow: auto;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.import table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.import th,
+.import td {
+  text-align: left;
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.import th {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  font-weight: var(--weight-semibold);
+}
+
+.import .details {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.import tr.fail td {
+  color: var(--danger);
+}
+
+.import tr.exists .outcome {
+  color: var(--warning);
+}
+
+.import .outcome {
+  white-space: nowrap;
+}
+
+.import .target {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.import .note {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.import .note.warning {
+  color: var(--warning);
+  line-height: 1.5;
+}
+
+.import .profiles {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.import section ul {
+  margin: 0;
+  padding: 0 var(--space-2) var(--space-1) var(--space-5);
+}
+
+.import section {
+  padding: 0 var(--space-2);
+}
+
+.import .actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.import .error {
+  margin: 0;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}

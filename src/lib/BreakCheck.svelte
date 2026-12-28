@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { onEscape } from "./keys";
   import { cardHold } from "./cardHold.svelte";
   import { focusUncovered } from "./overWindow";
   import type { BreakQuestion } from "./session";
@@ -34,13 +35,7 @@
     );
   });
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
+  const onkeydown = onEscape(() => oncancel());
 </script>
 
 <div
@@ -51,7 +46,7 @@
   {onkeydown}
 >
   <section
-    class="card"
+    class="question-card"
     bind:this={card}
     data-break-check={question.production ? "production" : ""}
     data-card-held={hold.held || undefined}
@@ -106,36 +101,7 @@
 
 <style>
   .overlay {
-    position: absolute;
-    inset: 0;
     z-index: 3;
-    display: grid;
-    place-items: center;
-    padding: var(--space-6);
-    background: var(--backdrop);
-    overflow: auto;
-  }
-
-  .card {
-    width: min(30rem, 100%);
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    overflow-wrap: anywhere;
-  }
-
-  p {
-    margin: 0;
-    font-size: var(--text-sm);
   }
 
   .production {
@@ -164,9 +130,6 @@
   }
 
   .actions {
-    display: flex;
     flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 </style>

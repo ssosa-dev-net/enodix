@@ -66,7 +66,8 @@
   let first = $state<HTMLInputElement>();
 
   vaultStatus().then(
-    (value) => (status = value),
+    // What a change said meanwhile is newer.
+    (value) => (status ??= value),
     (failure) => (error = String(failure)),
   );
   // Locked or unlocked from the status line, the palette or the idle lock.

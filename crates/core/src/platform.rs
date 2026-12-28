@@ -217,10 +217,7 @@ impl PlatformDefinition {
                 field(key, value);
             }
         }
-        hash.finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::logging::hex(hash.finalize())
     }
 
     /// Each of the definition's patterns and commands that cannot be used,

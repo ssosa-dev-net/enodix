@@ -123,6 +123,13 @@ export interface GroupPasteQuestion {
   scope: "group" | "shown";
 }
 
+/** That question as a window asks it, over the terminal of a tab. */
+export interface TabPasteQuestion extends GroupPasteQuestion {
+  /** The tab pasted in, over whose terminal the question is shown. */
+  tab: TabId;
+  answer: (send: boolean) => void;
+}
+
 /** A group paste handed to its members (#376): its plan's token, and
  * whether the tab it was pasted in is one of them (its own part arrives
  * as the others' do). */
@@ -399,6 +406,7 @@ export class GroupPaste {
     for (const [index, member] of members.entries()) {
       const lacking = plan.members[index].unencodable;
       if (lacking !== "") {
+        void forgetPaste(plan.token);
         throw `${member.name}'s encoding cannot hold ${plan.members[index].unencodableShown}, so nothing was pasted`;
       }
     }

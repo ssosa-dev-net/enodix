@@ -5,7 +5,7 @@
   // other panes stay usable. Escape is handled here, not on the window, so
   // Escape typed in another terminal reaches its device.
   import { untrack } from "svelte";
-  import { markField } from "./keys";
+  import { markField, onEscape } from "./keys";
   import { focusUncovered } from "./overWindow";
   import type { Environment } from "./workspace";
 
@@ -40,13 +40,7 @@
     focusUncovered(fields?.querySelector("input"));
   });
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
+  const onkeydown = onEscape(() => oncancel());
 </script>
 
 <div
@@ -59,7 +53,7 @@
   {onkeydown}
 >
   <form
-    class="card"
+    class="question-card"
     onfocusin={markField}
     onsubmit={(event) => {
       event.preventDefault();
@@ -93,39 +87,18 @@
 
 <style>
   .overlay {
-    position: absolute;
-    inset: 0;
     z-index: 3;
-    display: grid;
-    place-items: center;
     padding: var(--space-4);
-    background: var(--backdrop);
-    overflow: auto;
   }
 
-  .card {
+  .question-card {
     width: min(26rem, 100%);
     max-height: 100%;
     overflow: auto;
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    overflow-wrap: anywhere;
   }
 
   p {
-    margin: 0;
     color: var(--muted);
-    font-size: var(--text-sm);
   }
 
   .fields {
@@ -139,11 +112,5 @@
   label {
     font-family: var(--font-mono);
     overflow-wrap: anywhere;
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 </style>

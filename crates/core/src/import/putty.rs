@@ -47,8 +47,8 @@
 
 use std::path::Path;
 
-use super::sessions::{decode_text, Session};
-use super::{cap_reason, read_reason};
+use super::sessions::{capped, decode_text, source_of, unreadable, Session};
+use super::{cap_reason, read_capped, read_reason};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
 use crate::workspace::Settings;
@@ -106,13 +106,7 @@ impl Putty {
             };
             read_dir(path, &mut Vec::new(), &mut budget, &mut found)?;
         } else {
-            if meta.len() > MAX_BYTES {
-                return Err(PuttyError::Io(format!(
-                    "the file is larger than {} MiB",
-                    MAX_BYTES / 1024 / 1024
-                )));
-            }
-            let bytes = std::fs::read(path).map_err(|e| PuttyError::Io(read_reason(&e)))?;
+            let bytes = read_capped(path, MAX_BYTES).map_err(PuttyError::Io)?;
             let text = decode_text(&bytes).ok_or(PuttyError::NotText)?;
             if is_reg(&text) {
                 return Self::parse_reg(&text);
@@ -348,7 +342,8 @@ fn session_key(key: &str) -> Option<&str> {
     if key.starts_with('-') {
         return None;
     }
-    let lower = key.to_lowercase();
+    // ASCII only: another letter may change length, and `at` is a place in `key`.
+    let lower = key.to_ascii_lowercase();
     let (at, mark) = MARKS
         .iter()
         .find_map(|mark| lower.find(mark).map(|at| (at, mark)))?;
@@ -499,49 +494,25 @@ fn read_dir(
             continue;
         }
         let read = match std::fs::metadata(entry.path()) {
-            Ok(meta) if meta.len() > MAX_FILE_BYTES => Err(format!(
-                "the file is larger than {} MiB",
-                MAX_FILE_BYTES / 1024 / 1024
-            )),
-            Ok(meta) if meta.len() > budget.bytes => return Err(PuttyError::TooLarge),
-            _ => std::fs::read(entry.path())
-                .map_err(|e| read_reason(&e))
-                .and_then(|bytes| {
-                    // What was read, whatever the size said before.
-                    budget.bytes = budget.bytes.saturating_sub(bytes.len() as u64);
-                    decode_text(&bytes).ok_or_else(|| "the file is not text".to_string())
-                }),
+            // A file over its own limit is only left out.
+            Ok(meta) if meta.len() <= MAX_FILE_BYTES && meta.len() > budget.bytes => {
+                return Err(PuttyError::TooLarge)
+            }
+            _ => read_capped(&entry.path(), MAX_FILE_BYTES).and_then(|bytes| {
+                // What was read, whatever the size said before.
+                budget.bytes = budget.bytes.saturating_sub(bytes.len() as u64);
+                decode_text(&bytes).ok_or_else(|| "the file is not text".to_string())
+            }),
         };
         let session = match read {
             Ok(text) => file_session(&name, &text, folders),
-            Err(reason) => Some((unreadable(&session_name, folders, reason), None)),
+            Err(reason) => Some((unreadable(folders, &session_name, reason), None)),
         };
         if let Some(session) = session {
             out.add(session);
         }
     }
     Ok(())
-}
-
-fn unreadable(name: &str, folders: &[String], reason: String) -> Session {
-    let source = source_of(name, folders);
-    Session {
-        key: names::folded(&source),
-        source,
-        folders: folders.to_vec(),
-        name: name.to_string(),
-        unsupported: Some(format!("cannot read the file: {reason}")),
-        ..Session::default()
-    }
-}
-
-fn source_of(name: &str, folders: &[String]) -> String {
-    folders
-        .iter()
-        .map(String::as_str)
-        .chain([name])
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 /// The name of a PuTTY proxy method.
@@ -649,7 +620,7 @@ fn map_session(raw: &Raw, name: &str, folders: &[String]) -> (Session, Option<Ss
 
 /// The values of a PuTTY session.
 fn map_fields(raw: &Raw, name: &str, folders: &[String]) -> Session {
-    let source = source_of(name, folders);
+    let source = source_of(folders, name);
     let mut session = Session {
         key: names::folded(&source),
         source,
@@ -850,10 +821,7 @@ fn map_fields(raw: &Raw, name: &str, folders: &[String]) -> Session {
 
 fn finish(mut session: Session, settings: Settings, left_out: Vec<String>) -> Session {
     session.settings = settings;
-    session.left_out = left_out
-        .into_iter()
-        .map(|reason| cap_reason(&reason))
-        .collect();
+    session.left_out = capped(left_out);
     session
 }
 

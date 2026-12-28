@@ -96,7 +96,7 @@
 
 <div class="overlay" class:below-banner={banner}>
   <form
-    class="questions"
+    class="questions question-card"
     data-login-prompt
     class:from-app={!device}
     data-passphrase-prompt={ask ? "" : undefined}
@@ -190,12 +190,7 @@
   /* The card is centred by its margins, which give way when it is taller
      than the pane: its top, naming who asks, can always be scrolled to. */
   .overlay {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    padding: var(--space-6);
-    background: var(--backdrop);
-    overflow: auto;
+    place-items: initial;
   }
 
   /* The banner stays readable above the card, and the terminal behind
@@ -218,19 +213,6 @@
   .questions {
     margin: auto;
     width: min(22rem, 100%);
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    overflow-wrap: anywhere;
   }
 
   .overlay.below-banner .questions {
@@ -304,11 +286,5 @@
     gap: var(--space-2);
     font-size: var(--text-sm);
     color: var(--text);
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 </style>

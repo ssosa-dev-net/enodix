@@ -354,6 +354,7 @@ describe("a group paste", () => {
         })),
         confirm: false,
         environment: null,
+        token: "refused-plan",
       };
     });
     const { paste, questions, failures } = pastingWindow();
@@ -364,6 +365,9 @@ describe("a group paste", () => {
     expect(failures).toHaveLength(1);
     expect(String(failures[0])).toContain("core-1");
     expect(String(failures[0])).toContain("U+200B");
+    expect(shell.called("paste_forget").map(({ args }) => args)).toEqual([
+      { token: "refused-plan" },
+    ]);
     expect(String(failures[0])).not.toContain("​");
   });
 

@@ -16,7 +16,9 @@ import {
   chordFor,
   chordOf,
   chordsOf,
+  tabStepKey,
   typedLetter,
+  zoomKey,
 } from "./keyBindings";
 
 /** A press of the key at `code` printing `key`, with modifiers. */
@@ -318,5 +320,39 @@ describe("the keymap", () => {
       bindingOf(press("Q", "KeyQ", { ctrl: true, shift: true }), {}, {}, [])
         .action,
     ).toBe("send-next-key");
+  });
+});
+
+describe("the fixed keys", () => {
+  const ctrl = { ctrl: true };
+  const both = { ctrl: true, shift: true };
+
+  test("zoom: by what the key prints, or where it sits", () => {
+    expect(zoomKey(press("=", "Equal", ctrl))).toBe("in");
+    expect(zoomKey(press("+", "Equal", both))).toBe("in");
+    expect(zoomKey(press("+", "NumpadAdd", ctrl))).toBe("in");
+    expect(zoomKey(press("+", "BracketRight", ctrl))).toBe("in");
+    expect(zoomKey(press("-", "Minus", ctrl))).toBe("out");
+    expect(zoomKey(press("-", "NumpadSubtract", ctrl))).toBe("out");
+    expect(zoomKey(press("0", "Digit0", ctrl))).toBe("reset");
+    expect(zoomKey(press("0", "Numpad0", ctrl))).toBe("reset");
+    expect(zoomKey(press("_", "Minus", both))).toBeNull();
+    expect(zoomKey(press(")", "Digit0", both))).toBeNull();
+    expect(zoomKey(press("=", "Equal"))).toBeNull();
+    expect(zoomKey(press("=", "Equal", { ctrl: true, alt: true }))).toBeNull();
+  });
+
+  test("tabs: a step to the next or the previous, or the tab moves", () => {
+    const step = (key: string, modifiers: Parameters<typeof press>[2]) =>
+      tabStepKey(press(key, key, modifiers));
+    expect(step("Tab", ctrl)).toEqual({ forward: true, moves: false });
+    expect(step("Tab", both)).toEqual({ forward: false, moves: false });
+    expect(step("PageDown", ctrl)).toEqual({ forward: true, moves: false });
+    expect(step("PageUp", ctrl)).toEqual({ forward: false, moves: false });
+    expect(step("PageDown", both)).toEqual({ forward: true, moves: true });
+    expect(step("PageUp", both)).toEqual({ forward: false, moves: true });
+    expect(step("Tab", {})).toBeNull();
+    expect(step("PageUp", { ctrl: true, alt: true })).toBeNull();
+    expect(step("Home", ctrl)).toBeNull();
   });
 });

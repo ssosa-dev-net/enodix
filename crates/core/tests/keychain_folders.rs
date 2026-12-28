@@ -221,6 +221,24 @@ fn a_vault_turned_on_in_one_data_folder_leaves_the_logins_of_the_others() {
     assert_eq!(logins(&customer), customers);
 }
 
+/// While the list of workspaces used until now cannot be read (here a link
+/// to itself), the folder is given no names: they would be written down as
+/// starting with no logins.
+#[cfg(unix)]
+#[test]
+fn a_copy_gets_no_names_while_its_list_of_workspaces_cannot_be_read() {
+    let computer = Computer::new();
+    let state = computer.folder("stick").join("state.yaml");
+    std::os::unix::fs::symlink(&state, &state).unwrap();
+
+    computer.copy("stick");
+    assert!(!computer.names_file("stick").exists());
+
+    fs::remove_file(&state).unwrap();
+    computer.copy("stick");
+    assert!(computer.names_file("stick").exists());
+}
+
 /// A copy in use before copies had names of their own finds the logins of
 /// the workspaces used in it, and only those; the installed app's stay.
 #[test]

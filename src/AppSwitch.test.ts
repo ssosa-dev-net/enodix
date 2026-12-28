@@ -656,3 +656,45 @@ test("a password login asked for in a session window says why the saved one is n
   );
   expect(find("[data-credentials-hint]")).toBeNull();
 });
+
+test("the last workspace, reopened late, does not replace the one opened meanwhile", async () => {
+  const late = pending<ReturnType<typeof view> | null>();
+  shell.answer("workspace_restore", () => late.promise);
+  await start();
+  await chooseB();
+  expect(inventory.workspace?.root).toBe(B);
+
+  late.resolve(null);
+  await settled();
+  expect(inventory.workspace?.root).toBe(B);
+});
+
+test("the question about closing a tab goes with it, and the shortcuts work again", async () => {
+  shell.answer("layout_connect_restored", () => ({
+    released: [1],
+    leftProduction: 0,
+  }));
+  shell.answer("session_open", () => opened(7));
+  shell.answer("session_buttons", () => []);
+  shell.answer("snippet_buttons", () => []);
+  await startRestored();
+  await click("[data-closed-connect]");
+  const [open] = shell.called("session_open");
+  sessionEvents(open.args as unknown as SessionChannels).connected();
+  await settled();
+  await click("[data-tab-close]");
+  expect(find("[data-confirm=cancel]")).not.toBeNull();
+
+  await shell.emit("layout-changed", layout(50, []));
+  await settled();
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "k",
+      code: "KeyK",
+      ctrlKey: true,
+      bubbles: true,
+    }),
+  );
+  await settled();
+  expect(find("[name=palette-query]")).not.toBeNull();
+});

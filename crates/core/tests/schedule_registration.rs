@@ -1549,6 +1549,147 @@ fn the_next_due_time_says_when_the_clock_skips_it_and_takes_the_first_of_two() {
     assert_eq!(next_due(&none, &now("2026-12-20 10:00")), None);
 }
 
+/// A rename the system refuses half way leaves every task as it was, the
+/// ones already registered under the new name too.
+#[test]
+fn a_rename_refused_half_way_registers_the_old_tasks_again() {
+    let place = place();
+    let memory = MemoryScheduler::new();
+    let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
+    for name in ["First", "Second", "Third"] {
+        set(&scheduling, &place, new(name, job("Save"), Limit::All)).unwrap();
+    }
+    let kept = scheduling.list(WS).unwrap();
+    let tasks = memory.tasks();
+    memory.refuse_registering_one(&kept[2].id, "Access is denied.");
+    let refused = scheduling.rename_job(WS, &place.workspace, "Save", "Configs");
+    assert_eq!(
+        refused,
+        Err(SchedulingError::Register {
+            name: kept[2].name.clone(),
+            reason: "Access is denied.".into()
+        })
+    );
+    assert_eq!(scheduling.list(WS).unwrap(), kept);
+    let left = memory.tasks();
+    for (id, task) in &tasks {
+        assert_eq!(left[id].definition, task.definition, "{id}");
+    }
+}
+
+/// A program for a test: `body` as a shell script in `folder`.
+#[cfg(unix)]
+fn script(folder: &std::path::Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(folder).unwrap();
+    let file = folder.join("program");
+    std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    file
+}
+
+/// systemd refusing a timer leaves no unit files of a new schedule, and
+/// those of a schedule it had as they were.
+#[cfg(unix)]
+#[test]
+fn a_timer_systemd_refuses_leaves_the_unit_files_as_they_were() {
+    let place = place();
+    let units = place.folder.join("units");
+    let refusing = place.folder.join("refusing");
+    let program = script(
+        &place.folder.join("bin"),
+        &format!(
+            "if [ -e '{}' ] && [ \"$2\" = enable ]; then echo 'no bus' >&2; exit 1; fi",
+            refusing.display()
+        ),
+    );
+    let system = SystemdUser::new("enodix", &units).with_program(program);
+    let scheduling = Scheduling::new(&place.folder, systemd(None), Box::new(system.clone()));
+    let files = || {
+        let mut files: Vec<(String, String)> = std::fs::read_dir(&units)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().into_string().unwrap(),
+                    std::fs::read_to_string(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let kept = set(
+        &scheduling,
+        &place,
+        new("Kept", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    let before = files();
+    assert_eq!(before.len(), 2);
+
+    std::fs::write(&refusing, "").unwrap();
+    let refused = set(
+        &scheduling,
+        &place,
+        new("New", ScheduledWork::Backup, Limit::All),
+    );
+    assert!(refused.unwrap_err().to_string().contains("no bus"));
+    assert_eq!(files(), before, "a new schedule's");
+    assert_eq!(system.ids_in_folder(), std::slice::from_ref(&kept.id));
+
+    let mut changed = new("Kept", job("Save"), Limit::All);
+    changed.id = Some(kept.id.clone());
+    set(&scheduling, &place, changed).unwrap_err();
+    assert_eq!(files(), before, "a changed schedule's");
+}
+
+/// A query Task Scheduler does not answer is no missing task: removing a
+/// schedule then says so. One that is not there, in a folder that is or is
+/// not, still counts as removed.
+#[cfg(unix)]
+#[test]
+fn a_task_that_cannot_be_looked_at_is_not_taken_for_a_missing_one() {
+    let place = place();
+    let id = "0123456789abcdef";
+    let scheduler = |name: &str, body: &str| {
+        TaskScheduler::new("enodix", place.folder.join("scratch")).with_program(
+            script(&place.folder.join(name), body),
+            TaskUser {
+                sid: "S-1-5-21-1".into(),
+                account: None,
+            },
+        )
+    };
+    // The task is asked for with /XML, its folder with /TN, all without.
+    let answers = |task: &str, folder: &str, all: &str| {
+        format!("case \"$*\" in */XML*) {task};; */TN*) {folder};; *) {all};; esac")
+    };
+    let listed = r#"printf '%s\n' '"\enodix\0123456789abcdef","N/A","Ready"'"#;
+    let others = r#"printf '%s\n' '"\Microsoft\Windows\Defrag","N/A","Ready"'"#;
+    let fails = "echo 'ERROR: it does not answer' >&2; exit 1";
+
+    let down = scheduler("down", &answers(fails, fails, fails));
+    let error = down.unregister(id).unwrap_err();
+    assert!(error.contains("it does not answer"), "{error}");
+    assert!(down.fingerprint(id).is_err());
+    assert!(down.listed().is_err());
+
+    let there = scheduler("there", &answers(fails, listed, others));
+    assert!(there
+        .unregister(id)
+        .unwrap_err()
+        .contains("does not answer"));
+    assert!(there.fingerprint(id).is_err());
+
+    for (name, folder) in [("no-folder", fails), ("no-task", ":")] {
+        let absent = scheduler(name, &answers(fails, folder, others));
+        assert_eq!(absent.unregister(id), Ok(()), "{name}");
+        assert_eq!(absent.fingerprint(id), Ok(None), "{name}");
+        assert_eq!(absent.listed(), Ok(Vec::new()), "{name}");
+    }
+}
+
 /// The real Task Scheduler takes the task's XML (awkward values and all),
 /// shows back its fingerprint, lists it, and removes it; uninstalling
 /// removes one this data folder has no record of, then the folder. It
