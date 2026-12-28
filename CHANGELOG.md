@@ -8,6 +8,306 @@ in the project's tracker.
 Entries wait as one file per pull request in `changelog.d/` and are added here
 at release time.
 
+## 0.10.1
+
+This release comes from one pass over the whole code: a clean-up, reviews and
+a security check. It has stricter rules for what a shared workspace, a device
+or another program can make the app do, limits on the memory and disk they can
+take, and many fixes. Every user of 0.10.0 should update.
+
+**After the update from 0.10.0:**
+
+- **The SSH agent, X11 and port forwards** ask once more for hosts behind a
+  jump host or proxy, also where you had said always [732].
+- **A Bitwarden login or secret** needs the item's id or its whole name in the
+  profile; part of the name no longer finds it [732].
+- **A proxy command** starts in an empty folder: give full paths. It is refused
+  when its program or a file it names lies in the workspace [732].
+- **Config backups** of a host whose lines are now masked show that as a change
+  once [729] [732].
+- **"Fill in from devices"** leaves out Junos hosts and IOS XR over NETCONF, and
+  says why [729].
+
+### Security
+
+- When several programs ask for a login, the questions now come one at a time,
+  and a double click on one can no longer answer the next unread [729].
+- Masking now also hides: the values of RouterOS and VyOS container variables,
+  a mail server login written as `user:password@host`, telegraf tokens, the
+  Umbrella token and static WEP key of IOS XE, RouterOS `ah-key`, Huawei
+  RSVP-TE keys, password variables of Cisco EEM scripts, and the name of a
+  Junos SNMP trap group [729].
+- Fill in from devices now leaves out hosts whose NAPALM driver does not check
+  the device's host key (Junos, and IOS XR over NETCONF) and says why; NX-OS
+  is always asked over SSH, and IOS XR's key is now checked [729].
+- The command guard now also asks about `sudo -H reboot`,
+  `sudo --user root reboot`, `env -u NAME reboot` and the like [729].
+- A snippet sent to a shell on this computer asks first, once, with its text;
+  a changed one asks again [732].
+- The forms for a new host, and the importers, list what hosts take from the
+  folder they go to: credential profile, jump host, proxy, forwards and the
+  rest that decides where the app connects and with which login [732].
+- An "always" for the SSH agent, X11 or a port forward holds for the host at
+  that address, reached by the same jump hosts and proxy; another way there
+  asks again. Hosts behind a jump host or proxy therefore ask once more after
+  this update [732].
+- The question before a stored login goes to a host new on this computer, or
+  to a new place, says when it goes over telnet, in clear or with TLS, and
+  through which jump hosts and proxy; it writes out hidden characters, and
+  adds the `xn--` form of a name with other letters than a to z [732].
+- When a profile was changed outside the app while its login sent no secret,
+  the first secret of it asks first [732].
+- When a `_folder.yaml` that names `telnet_tls` cannot be read, telnet to the
+  hosts below runs inside TLS until it is put right [732].
+- Fill in from devices sends no login to a host whose address, port, protocol,
+  jump host or proxy changed while the job ran [732].
+- A secret from Bitwarden is used only if the item found has the id or the
+  whole name in the profile; part of a name is refused, with the reason [732].
+- A program's question for a login closes, and is refused, when you open
+  another workspace; an answer to the backup on login's question counts only
+  for the question shown [732].
+- Two workspace identifiers that differ only in letter case count as one: the
+  second folder asks first [732].
+- `enodix-cli` with a data folder that has no logins of its own keeps to the
+  folders and login places approved in the installed app, whose logins it
+  uses; the two no longer lose each other's changes to these [732].
+- A file a proxy command names in a URL is part of your approval too. Refused
+  are a `file:` URL, paths that mean another file to each program
+  (`/proc/self/...`, `/dev/fd/...`), and a program or file that a link leads
+  to a network share [732].
+- The name of a proxy holds letters, digits, `.`, `-` and `_` only; another
+  alphabet is written in its `xn--` form [732].
+- Files that a job fetches, and those devices upload or send through a
+  session, are readable by you alone on Linux and macOS, and marked on Windows
+  as coming from the internet, as downloads are [732].
+- A device cannot upload a hidden file, nor a shortcut or settings file that
+  Windows acts on by itself. Folder downloads name the hidden files
+  they bring, and leave out such files and an inner `.git` [732].
+- A file replaced over SFTP does not keep its setuid, setgid and sticky bits,
+  and a private file is sent over SCP as private [732].
+- The app changes nothing in a workspace folder that became a link since it
+  was read, and logs nothing behind a link below the log folder [732].
+- Snippet steps do not start while text that a script typed without Enter
+  stands on the line [732].
+- Masking covers more: configurations printed as JSON (Arista EOS), SNMP
+  communities of RMON events and Junos proxies, keys of digits in a server
+  block, logins in URLs without a user name, and secrets with `;` or `{` in
+  them. A recording also masks pasted keys and certificates, `-p` passwords
+  and what only the menu you entered tells, and a job hides a secret answer
+  that the device's echo breaks up. The next backup of a host whose lines are
+  now masked shows that as a change [732].
+- On Linux, a terminal that programs run in cannot be opened as a serial port,
+  and on Windows a workspace file with a device's name (`COM1.yaml`) is not
+  opened [732].
+- A stored login that is answered over plain telnet asks before it is sent
+  again when a jump host on the way was added, replaced, moved or removed; the
+  automatic reconnect stops in that case [732].
+- When a host moved while its login sent no secret (a key or the SSH agent),
+  the first login that would send one there asks first; a script gets the
+  enable secret of a moved host only after that yes too [732].
+- A script job gets no login and no named secret in a folder that is not
+  approved for its workspace, and leaves out hosts whose login waits for your
+  yes [732].
+- A login you type is sent only to the address the form showed [732].
+- The Nornir plugin gives no login to a host the library would reach
+  unencrypted or past its jump host, checks the host key also when the script
+  brings its own login, and refuses to load a host that changed while the
+  inventory was read [732].
+- Approving a folder counts only for the workspace identifier named on the
+  card, and saving a file job approves exactly the job you saved [732].
+- A folder that itself holds the files of a git repository's own folder is
+  refused for keeping configurations in git, and one that a committed link
+  leads to is asked about [732].
+- Every key and certificate on a line is masked, and a password a device
+  echoes is left out of a job's output [732].
+- A recorded snippet never waits for text that holds what you typed, and an
+  answer that is a secret is sent only while the device waits at that question
+  [732].
+- The device's text can no longer pass for one of the app's own lines in a
+  log, and logs, their record and their copies follow no link below their
+  folders [732].
+- Exports, saved files and workspace files are always written through a new
+  file of the app's own [732].
+- A link in a workspace that leads to a network share is not opened, and
+  neither is one named by an SSH config import or a CA file; it is listed with
+  the reason [732].
+- An import or sync writes no hosts into a folder that is a link, a saved file
+  job does not follow a link that leads out of the workspace, and fetched
+  files go only to the folder shown when the job was planned [732].
+- A scheduled file job reads the file again right before it goes over one on a
+  device, and checks a copy sent over SFTP again before it takes its place, so
+  that only the reviewed content is put there [732].
+- Reviewing a schedule shows every line each host will be sent, and the file a
+  file job moves; the lines of a job and the plan of `enodix-cli` write out
+  control characters and invisible ones [732].
+- A device you forward the SSH agent to can list its keys and ask for
+  signatures, nothing else, over at most 32 connections at once; the agent is
+  told which device asks, so keys added for certain hosts only are used for
+  those only [732].
+- A file a device sends under a hidden name (`.profile`) is saved as
+  `_.profile` [732].
+- A proxy command starts in an empty folder, so give full paths; it is refused
+  when its program or a file named anywhere in its arguments lies in the
+  workspace [732].
+- Command Prompt tabs do not run a program from the workspace folder for a
+  bare command name; type `.\name` for that. Local shells opened from the
+  AppImage use the computer's own libraries [732].
+- In a system ssh tab, a line that begins with `~` goes to the device; it is
+  no command to the client. Locking the vault also drops the logins of its
+  jump hosts [732].
+- Text a script left on a console's line still counts for the command guard
+  after a reconnect, and a line of its that still waits is not sent once you
+  take the session back [732].
+- The hidden copy written beside a private file during a transfer is as
+  private as that file [732].
+- Imports and exports know more names of secrets, such as `pw`, `enablePass`
+  and `snmpCommunity`, and leave them out [732].
+
+### Changed
+
+- Large inventories: exporting the inventory, renaming or moving folders,
+  checking stored logins, adding thousands of files to a transfer and
+  following a big job take much less work [729].
+- Imports have limits far above normal use: 64 MB for a file, or for all files
+  of an SSH config, and 256 MB of memory for all hosts and values. Text of
+  several lines is put on one, names with hidden characters are refused, and
+  the preview of a Nornir import shows the port and platform a new folder
+  gets [732].
+- A dictionary in an INI inventory gives a custom field for each entry, and
+  its secrets are left out and listed [732].
+- Limits for what a workspace holds, each listed as a problem when passed:
+  200 platforms of its own with 100 other names each, 1,000 tags or web links
+  of a folder, 1,000 characters in a value of a filter, 1,000 patterns in a
+  snippet's steps. A snippet longer than 16 MB, or a web link longer than
+  16 KB, once filled in is not sent or opened [732].
+- A job's transfer of which less than 64 KB moves in 30 minutes is stopped, and
+  that host fails; a device that accepts SFTP and then says nothing is given
+  up after three connect timeouts [732].
+- The Logins view lists the same login given to the same program once, with
+  how many times [732].
+- What a device, a file or a workspace can take of this computer now has
+  limits, far above normal use, and what is over one is refused or left out
+  with the reason: login banners, transfers and temporary servers (16 MB of
+  the disk stay free), session logs (64 MB stay free), tables, templates,
+  highlight rules, YAML aliases, folder depth, forwards and tunnels [732].
+- One device cannot keep the others out of a temporary file server by asking
+  too often or by never logging in [732].
+- An SCP path with a semicolon is refused, with the reason [732].
+- The Files tab draws a very long folder 5,000 entries at a time, and a
+  running job shows the last part of a very long output [732].
+- The preview of a Nornir or Ansible import says which hosts are reached by
+  telnet [732].
+
+### Fixed
+
+- Closing a Files tab while it was still looking up the login no longer logs
+  in to the device [729].
+- A quiet time or longest command changed while a job was still being planned
+  is no longer ignored [729].
+- Giving a custom field a name that the host already has says so instead of
+  breaking the host's form [729].
+- A login or secret that finishes saving after you left its form no longer
+  closes the form you opened next [729].
+- Changing the first host in a job run's Compare no longer compares a host
+  with itself [729].
+- A permissions change that finishes after its dialog was closed names the
+  right file [729].
+- The Proxy box of a secret goes back when the change could not be saved
+  [729].
+- Overwrite in place and Try anyway can be pressed again when the first try
+  was refused [729].
+- The config history, Backups and Schedules lists no longer go back to older
+  entries, and a cleared neighbour list stays cleared [729].
+- Unsaved edits of a new host that took a renamed host's old name are no
+  longer lost on Save, and those of a deleted host no longer show up on a new
+  host of the same name [729].
+- The vault section of the settings no longer shows an old state when the
+  vault was locked as it opened [729].
+- Moving several hosts no longer changes what you selected while they were
+  moving [729].
+- On Linux, saved logins work again by themselves after the desktop's keyring
+  restarts; before, the app had to be restarted [729].
+- The list of workspaces, the saved tab layouts and the settings are no longer
+  lost when their file is damaged or cannot be read for a moment: a damaged
+  file is kept beside the new one [729].
+- One damaged line no longer hides the whole day in Today [729].
+- A secret that a password manager returns just as the vault locks is no
+  longer kept in memory [729].
+- On Windows, an old Python environment folder that is a junction is now
+  removed properly, and what it points to stays [729].
+- A paste that waits more than 30 minutes for a device's prompt goes on, even
+  if you paste elsewhere meanwhile [729].
+- A last workspace that is slow to open at the start no longer replaces the
+  one you opened meanwhile [729].
+- If the list of workspaces cannot be saved, the workspace still opens and
+  says so [729].
+- Keyboard shortcuts no longer stop working when a tab leaves the window while
+  you are asked about closing it [729].
+- The host you chose in the palette stays chosen when the workspace changes on
+  disk, so Enter no longer connects to another one [729].
+- Legacy crypto ticked for one device in Quick connect no longer stays on for
+  the next address from the palette [729].
+- If one session cannot leave when you dock all back, the others go on working
+  in their window, and the reason is shown [729].
+- A session still opening when its window closes no longer stays connected
+  unseen [729].
+- In session windows, shortcuts follow the letter on the key on Dvorak and
+  AZERTY keyboards, as in the main window [729].
+- On Linux, a schedule that systemd refuses no longer leaves unit files behind
+  that could run it later [729].
+- A download that cannot reopen its partial file when it resumes now keeps
+  offering to go on from it [729].
+- When renaming a job fails for one of its schedules, the others go back to
+  the old name too [729].
+- A configuration version that cannot be written no longer leaves an empty
+  version in the history, and a backup that was saved is no longer reported as
+  failed over a small note beside it [729].
+- On Windows, typing `C:` in the local pane opens the drive's root [729].
+- On Windows, removing a schedule now says so when Task Scheduler cannot be
+  asked, instead of reporting success while the task stays [729].
+- Fill in from devices works for many hundreds of hosts at once on Windows
+  [729].
+- In the Python package, an empty `hosts` list is now an error instead of
+  meaning every host, and the Nornir inventory accepts a generator as `hosts`
+  [729].
+- The Ansible import reads ranges with a step, such as `web[01:09:2]` [729].
+- Several `--tag` filters for NetBox or Nautobot now give the devices with any
+  of the tags, as the help says [729].
+- Saving a workspace file that is a symbolic link changes the file it leads to
+  and keeps the link, and a save keeps the file's permissions; a link to a
+  file outside the workspace is not written [729].
+- An import no longer writes jump hosts that form a loop through hosts already
+  in the workspace; those rows fail with the reason [729].
+- When two rows of an import are the same existing host, the second fails and
+  names the first instead of overwriting it [729].
+- The PuTTY import reads session names correctly when the registry key holds
+  letters such as İ [729].
+- A device that never answers when enodix asks for a second channel no longer
+  blocks backup on login and later channels: after the connect timeout it
+  counts as a refusal [729].
+- On Linux, a telnet device that stops reading for a while (a busy console, a
+  paused screen) no longer loses its session [729].
+- The terminal no longer shows a stray `OO` after a file is received with
+  ZMODEM [729].
+- The session log follows tab, column and saved cursor moves and a program's
+  second screen as the terminal does [732].
+- Configuration checks, tables and very large workspaces stay quick with very
+  long lines and patterns [732].
+- The text log starts new lines where the terminal does [732].
+- Workspaces with very long snippets or very many custom fields open without
+  delay, and a configuration that starts with very many blank lines is read at
+  once [732].
+
+### For contributors
+
+- The installer check in Windows Sandbox works with an older release from 0.9.0
+  on: such a release already keeps its data under the current name, and the
+  check now compares the files it put there before and after the update, instead
+  of reporting a move that never had to happen [724].
+- CodeQL looks for security faults in the code that ships, on every pull
+  request and every Monday. It leaves out the tests, whose made-up passwords
+  it reported as critical by the hundred [728].
+
 ## 0.10.0
 
 This release is about everyday work on many devices at once, and about
