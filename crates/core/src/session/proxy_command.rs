@@ -672,8 +672,9 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
             let at = start + at;
             // A drive letter's `:` (Windows only): one letter, alone at the
             // piece's start or after an option's dashes and one glued
-            // letter (`C:\x`, `-FC:\x`), then a separator. `--config:/x`
-            // and `host:/x` are cut there.
+            // letter (`C:\x`, `-FC:\x`), then a separator. A blank starts
+            // anew, for a command line (`C:\a.exe C:\x`, [`named_paths`]).
+            // `--config:/x` and `host:/x` are cut there.
             let drive_colon = cfg!(windows)
                 && c == ':'
                 && at > start
@@ -681,6 +682,7 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
                 && is_sep(at + 1)
                 && {
                     let before = &arg[start..at - 1];
+                    let before = before.rsplit(char::is_whitespace).next().unwrap_or(before);
                     let option = before.trim_start_matches('-');
                     option.is_empty()
                         || (option.len() < before.len()
@@ -1800,7 +1802,12 @@ mod tests {
         let refused = [workspace];
         let covers = |arg: String| fingerprint(&program, &[arg], &refused);
 
-        let (program_path, at) = (program.display(), real.display());
+        // As a user writes it: Windows gives real paths with a prefix.
+        let written = |path: &Path| {
+            let text = path.display().to_string();
+            text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+        };
+        let (program_path, at) = (written(&program), written(&real));
         for arg in [
             format!("ProxyCommand={program_path} ~/ws/relay.sh"),
             format!("ProxyCommand={program_path} {at}/./ws/relay.sh"),
@@ -1816,13 +1823,13 @@ mod tests {
         assert_eq!(
             files(format!(
                 "ProxyCommand={program_path} {} bastion",
-                plain.display()
+                written(&plain)
             )),
             [program.clone(), plain]
         );
-        assert_eq!(files(format!("-F{}", script.display())), [script]);
+        assert_eq!(files(format!("-F{}", written(&script))), [script]);
         // Not there yet, as a socket or a log may be.
-        assert!(files(format!("-S{}", spaced.join("new").display())).is_empty());
+        assert!(files(format!("-S{}", written(&spaced.join("new")))).is_empty());
         assert!(files("ProxyCommand=ssh -W 10.0.0.7:22 bastion".into()).is_empty());
     }
 
