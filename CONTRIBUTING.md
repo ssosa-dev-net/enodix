@@ -52,7 +52,10 @@ screenshots in the documentation come from.
    also pass `cargo deny check` (known vulnerabilities, licences and
    sources, set in `deny.toml`), `npm audit --omit=dev` and, for the Python
    libraries of `python/constraints.txt`, `pip-audit`; CI runs them
-   (`.github/workflows/dependencies.yml`), and again every week. An npm
+   (`.github/workflows/dependencies.yml`), and again every week. CodeQL
+   looks for security faults in the code that ships
+   (`.github/workflows/codeql.yml`); `.github/codeql/config.yml` names the
+   tests it leaves out. An npm
    package that is built into the app goes in `dependencies`, not
    `devDependencies`, or it is neither audited nor in the third-party
    notices.

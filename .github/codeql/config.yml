@@ -1,0 +1,25 @@
+# What CodeQL looks at (.github/workflows/codeql.yml): the code that ships
+# and the scripts that build it. Tests are left out: they are full of made-up
+# passwords, each of which CodeQL reports as a critical "hard-coded
+# cryptographic value". Tests inside a Rust file (`#[cfg(test)]`) are left
+# out by the workflow.
+name: Enodix
+
+paths-ignore:
+  # The tests of the core, the headless binary, the shell and the Python
+  # bridge, with their harnesses.
+  - "**/tests/**"
+  - crates/core/examples/**
+  # Compiled for tests and fuzzing only.
+  - "**/fuzzed.rs"
+  - crates/core/src/fuzzing.rs
+  - fuzz/**
+  # The interface's tests and the scripts' own.
+  - "**/*.test.ts"
+  - "**/*.test.mjs"
+  - src/test/**
+  # The scripts that drive the built app.
+  - scripts/smoke/**
+  - scripts/linux-desktop-check.mjs
+  - scripts/linux-desktop-session.mjs
+  - scripts/update-path-drive.mjs
