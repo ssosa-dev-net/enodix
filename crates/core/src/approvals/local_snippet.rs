@@ -13,7 +13,8 @@ use crate::workspace::{Snippet, Workspace};
 /// and whatever it is called there, as it runs the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedLocalSnippet {
-    /// Its name and lines then, for the user reading the list.
+    /// Its name and text then (of one with steps, what they do), for the
+    /// user reading the list.
     pub name: String,
     pub text: String,
     /// The SHA-256 of its text and steps: what counts.
@@ -28,11 +29,26 @@ impl ApprovedLocalSnippet {
         Self {
             name: snippet.name.clone(),
             text: match &snippet.steps {
-                Some(steps) => steps.text(),
+                Some(steps) => steps.described().join("\n"),
                 None => snippet.text.clone(),
             },
             sha256: crate::logging::hex(Sha256::digest(held.as_bytes())),
         }
+    }
+
+    /// Its text line by line, as it is sent ([`Snippet::expand`]), with every
+    /// hidden character but the tab written out.
+    pub(super) fn lines(&self) -> impl Iterator<Item = String> {
+        let text = self.text.replace("\r\n", "\n");
+        let lines: Vec<String> = text
+            .trim_end_matches('\n')
+            .split(['\n', '\r'])
+            .map(|line| {
+                let parts: Vec<String> = line.split('\t').map(super::list::inert).collect();
+                parts.join("\t")
+            })
+            .collect();
+        lines.into_iter()
     }
 }
 
@@ -41,7 +57,7 @@ impl ApprovedLocalSnippet {
 pub struct LocalSnippetQuestion {
     pub name: String,
     /// Its lines, the variables unfilled, hidden characters written out; of
-    /// one with steps, the lines it sends and the patterns it waits for.
+    /// one with steps, all that they do.
     pub lines: Vec<String>,
     /// What identifies it as shown, for the yes to come back with.
     pub digest: String,
@@ -61,14 +77,7 @@ impl Approvals {
             return None;
         }
         Some(LocalSnippetQuestion {
-            // As they are sent ([`Snippet::expand`]).
-            lines: snippet
-                .text
-                .replace("\r\n", "\n")
-                .trim_end_matches('\n')
-                .split(['\n', '\r'])
-                .map(super::list::inert)
-                .collect(),
+            lines: snippet.lines().collect(),
             name: snippet.name,
             digest: snippet.sha256,
         })

@@ -41,6 +41,7 @@ const SETTINGS = {
   answer_login: standard(false),
   enter_enable: standard(false),
   backup_on_login: standard(false),
+  serial: { port: from("lab", "COM3") },
   forwards: [from("lab", { name: "web", forward: "L 8080:\u202Edb:80" })],
 };
 
@@ -72,6 +73,7 @@ test("the new host's dialog says what the host takes from its folder", async () 
     line.textContent!.replace(/\s+/g, " ").trim(),
   );
   expect(lines).toEqual([
+    "Serial port: COM3 from lab",
     "Credential profile: ops from lab",
     "Jump host: cannot be read, so nothing connects from lab",
     "Proxy: socks5://10.0.0.9:1080 from workspace",
@@ -87,6 +89,7 @@ test("a folder that gives nothing shows nothing, one that cannot be read says so
     unusable_jump_host: null,
     proxy: null,
     legacy_crypto: standard(false),
+    serial: { port: null },
     forwards: [],
   };
   expect(await shownFor(() => nothing)).toBeNull();

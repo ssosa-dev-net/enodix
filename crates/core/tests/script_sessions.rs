@@ -1461,6 +1461,12 @@ async fn a_command_after_a_key_that_a_pager_takes_asks() {
     let question = asked(&mut lab, &task).await.expect("it asks");
     lab.scripts.answer_question(question.id, false, &[]);
     assert!(refusal(task.await.unwrap()).contains("said no"));
+    // With more sends than are looked at, any line asks at its Enter.
+    let (scripts, sending) = (lab.scripts.clone(), run.clone());
+    let task = tokio::spawn(async move { scripts.send(&sending, r1, " x", true).await });
+    let question = asked(&mut lab, &task).await.expect("it asks");
+    lab.scripts.answer_question(question.id, false, &[]);
+    assert!(refusal(task.await.unwrap()).contains("said no"));
     // An ordinary line typed in two sends does not.
     let mut lab = Lab::new();
     let (r1, _) = lab.open("r1", Some(Environment::Lab)).await;

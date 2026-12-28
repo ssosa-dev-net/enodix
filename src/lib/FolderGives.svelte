@@ -66,6 +66,7 @@
     const s = settings;
     setting("Protocol", s.protocol);
     setting("Port", s.port);
+    setting("Serial port", s.serial.port);
     setting("Credential profile", s.credential_profile);
     setting("Jump host", s.jump_host);
     if (s.unusable_jump_host)
@@ -100,7 +101,7 @@
   <div class="gives" data-folder-gives={folder}>
     <p class="note">
       {several
-        ? "From this folder the hosts take, unless they set their own:"
+        ? "From this folder the hosts take, unless they or a folder below it set their own:"
         : "From this folder the host takes:"}
     </p>
     <ul>

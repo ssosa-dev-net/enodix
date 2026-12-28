@@ -25,6 +25,7 @@ use enodix_core::session::{
     AgentApprovals, AgentForwardingKey, AntiIdleText, RemoteForwardApprovals, RemoteForwardKey,
     X11Approvals,
 };
+use enodix_core::steps::{Answer, Step, Steps};
 use enodix_core::workspace::{SavedJob, Snippet, Workspace};
 use serde_json::{json, Value};
 use support::jobs::{folder, host, snippet, Lab};
@@ -894,6 +895,32 @@ fn a_snippet_asks_once_before_it_runs_on_this_computer() {
     approvals
         .approve_local_snippet(&workspace, "Reach", &again.digest)
         .unwrap();
+
+    // Of one with steps, every line that it may send is shown.
+    let steps = Steps {
+        steps: vec![Step::send("echo ready"), Step::wait_for("done")],
+        answers: vec![Answer {
+            when: "ready".into(),
+            send: "whoami".into(),
+        }],
+        stops: vec!["error".into()],
+        timeout_secs: 30,
+    };
+    workspace
+        .save_snippet(None, &Snippet::with_steps("Steps", steps))
+        .unwrap();
+    let asked = approvals
+        .local_snippet_question(&workspace, "Steps")
+        .unwrap();
+    assert_eq!(
+        asked.lines,
+        [
+            "Whenever \u{201c}ready\u{201d} shows: answer \u{201c}whoami\u{201d}",
+            "Whenever \u{201c}error\u{201d} shows: stop",
+            "1. Send \u{201c}echo ready\u{201d}, wait for the prompt",
+            "2. Wait for \u{201c}done\u{201d}",
+        ]
+    );
 
     // Taken back, it asks again.
     let listed = list(data.path());

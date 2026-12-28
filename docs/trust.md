@@ -1041,7 +1041,8 @@ A script the app runs as a job can ask to drive sessions you have open
   without. Both look at the whole line the device runs, with what the
   script typed on it before without Enter, so a command split over several
   sends is still caught at its Enter, also when the device took one of the
-  sends as a key (at `--More--`). Your paste settings apply; a line
+  sends as a key (at `--More--`); a line typed in more than 256 sends asks
+  whatever it says. Your paste settings apply; a line
   with a control character is refused; a session in the multi-send group
   takes nothing; it never reaches another session, nor one another run
   holds. It reads what the session shows (the text, at most 1 MiB held

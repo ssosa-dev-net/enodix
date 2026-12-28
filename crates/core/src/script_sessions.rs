@@ -674,8 +674,10 @@ struct OpenLine {
     /// The connection it was typed on.
     connection: Option<u64>,
     text: String,
-    /// Where in `text` each send begins.
+    /// Where in `text` each send begins, the last ones.
     sends: Vec<usize>,
+    /// There were more: what one of them began is not looked at.
+    dropped: bool,
 }
 
 impl OpenLine {
@@ -687,6 +689,7 @@ impl OpenLine {
         if last.is_none_or(|last| !last.trim().is_empty()) {
             if self.sends.len() >= MAX_SENDS_IN_A_LINE {
                 self.sends.remove(0);
+                self.dropped = true;
             }
             self.sends.push(self.text.len());
         }
@@ -1705,6 +1708,8 @@ impl ScriptSessions {
             let mut line_plan = planned(&format!("{}{whole}", open_line.text));
             // Or a key took some of it, and less of it is on the line.
             let first = whole.split_inclusive('\n').next().unwrap_or_default();
+            // What may begin at a send no longer known is the user's to read.
+            line_plan.confirm |= open_line.dropped && first.ends_with('\n');
             let mut left = open_line.may_be_left(first);
             while line_plan.guarded.is_empty() {
                 let Some(left) = left.next() else {

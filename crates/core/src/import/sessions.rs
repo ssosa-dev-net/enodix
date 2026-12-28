@@ -532,10 +532,14 @@ pub(crate) fn source_of(folders: &[String], name: &str) -> String {
         .join("/")
 }
 
+/// Where a session logs in: the host, the port and, if it counts, the
+/// username (`Some(None)`: nobody named).
+type Endpoint = (String, u16, Option<Option<String>>);
+
 /// The SSH sessions of a file by where they log in, to find the one that
 /// another goes through: the sessions of each host and port, and of each
 /// username there (`Some`), as how many and the key of the first.
-pub(crate) struct Endpoints(HashMap<(String, u16, Option<Option<String>>), (usize, String)>);
+pub(crate) struct Endpoints(HashMap<Endpoint, (usize, String)>);
 
 impl Endpoints {
     pub(crate) fn of(sessions: &[Session]) -> Self {

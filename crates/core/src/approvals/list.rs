@@ -821,7 +821,10 @@ fn local_snippet(key: &ApprovedLocalSnippet) -> Told {
             .into(),
         covers: vec![
             covered("Snippet", &key.name),
-            covered("Text", &key.text),
+            Covered {
+                label: "Text",
+                value: key.lines().collect::<Vec<_>>().join("\n"),
+            },
             covered("Snippet (SHA-256)", &key.sha256),
         ],
         note: None,

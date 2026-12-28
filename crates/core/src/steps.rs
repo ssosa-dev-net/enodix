@@ -592,6 +592,49 @@ impl Steps {
         each_once(names)
     }
 
+    /// What the steps do, one line each, as written: everything they may send
+    /// and what for, the variables unfilled ([`StepsPlan::preview`] shows them
+    /// filled).
+    pub fn described(&self) -> Vec<String> {
+        let answers = self.answers.iter().map(|answer| {
+            let (when, send) = (quoted(&answer.when), answered(&answer.send));
+            format!("Whenever {when} shows: answer {send}")
+        });
+        let stops = self.stops.iter();
+        let stops = stops.map(|stop| format!("Whenever {} shows: stop", quoted(stop)));
+        let steps = self.steps.iter().enumerate().map(|(index, step)| {
+            let wait = match &step.wait {
+                Wait::Prompt => Some("the prompt".to_string()),
+                Wait::For(pattern) => Some(quoted(pattern)),
+                Wait::Nothing => None,
+            };
+            let does = match (&step.send, wait) {
+                (Some(line), Some(wait)) => format!("Send {}, wait for {wait}", quoted(line)),
+                (Some(line), None) => format!("Send {}", quoted(line)),
+                (None, wait) => format!("Wait for {}", wait.unwrap_or("nothing".into())),
+            };
+            let does = match &step.condition {
+                Some(Condition::If(pattern)) => format!(
+                    "Only if the last output showed {}: {}",
+                    quoted(pattern),
+                    lower(&does)
+                ),
+                Some(Condition::Unless(pattern)) => format!(
+                    "Unless the last output showed {}: {}",
+                    quoted(pattern),
+                    lower(&does)
+                ),
+                None => does,
+            };
+            let kept = step.capture.iter().map(|capture| {
+                let (name, pattern) = (&capture.name, quoted(&capture.pattern));
+                format!("; then keep {{{{{name}}}}} from {pattern}")
+            });
+            format!("{}. {does}{}", index + 1, kept.collect::<String>())
+        });
+        answers.chain(stops).chain(steps).collect()
+    }
+
     /// Every word of the steps, for search.
     pub(crate) fn text(&self) -> String {
         let mut text = String::new();
