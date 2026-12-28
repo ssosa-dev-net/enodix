@@ -5,7 +5,7 @@ import type { Channel } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import FilesTab from "./FilesTab.svelte";
 import { profiles } from "./profiles.svelte";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 import type { BrowserEvent, Permissions } from "./files";
 
 let target: HTMLElement;
@@ -171,4 +171,45 @@ test("Keep file times is on, and switching it off tells the browser", async () =
     id: 1,
     keep: false,
   });
+});
+
+test("a change answered after its dialog was left names its own file and leaves the next dialog open", async () => {
+  const entries = ["a.cfg", "b.cfg"].map((name) => ({
+    ...LISTING.entries[0],
+    name,
+  }));
+  const listing = { ...LISTING, entries };
+  const now: Permissions = {
+    mode: 0o644,
+    text: "rw-r--r--",
+    octal: "0644",
+    owner: null,
+    group: null,
+    kind: "file",
+  } as Permissions;
+  const set = pending<Permissions>();
+  shell.answer("files_permissions", () => now);
+  shell.answer("files_set_permissions", () => set.promise);
+  shell.answer("files_list", () => listing);
+  await show();
+  await send({ kind: "connected", notice: null, listing, kept: false });
+  const open = (name: string) =>
+    click(`[data-files-entry='${name}'] [data-files-entry-action=permissions]`);
+  await open("a.cfg");
+  const octal = target.querySelector<HTMLInputElement>(
+    "[data-files-permissions-octal]",
+  )!;
+  octal.value = "0600";
+  octal.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  await click("[data-files-permissions-action=apply]");
+  await click("[data-files-permissions-action=cancel]");
+  await open("b.cfg");
+  set.resolve({ ...now, mode: 0o600, text: "rw-------", octal: "0600" });
+  await settle();
+  flushSync();
+  expect(target.querySelector("[data-files-notice]")!.textContent).toContain(
+    "The permissions of a.cfg are now",
+  );
+  expect(target.querySelector("[data-files-permissions]")).not.toBeNull();
 });

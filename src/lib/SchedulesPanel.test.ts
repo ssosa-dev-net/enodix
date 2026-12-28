@@ -11,6 +11,7 @@ import type { JobPlan, StoredRun } from "./jobs";
 import type { WorkspaceView } from "./workspace";
 import { inventory } from "./inventory.svelte";
 import { openForms, unsavedForms } from "./leftBehind.svelte";
+import { scheduleNotice } from "./scheduleNotice.svelte";
 import {
   lastOutcome,
   nextDueText,
@@ -18,7 +19,13 @@ import {
   type SchedulePlan,
   type SchedulesView,
 } from "./schedules";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import {
+  fakeShell,
+  pending,
+  settle,
+  type FakeShell,
+  type Pending,
+} from "../test/shell";
 import { rootAt } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
@@ -516,4 +523,31 @@ test("a schedule whose saved job is gone says so (#532)", async () => {
   const last = document.querySelector("[data-schedule-last]")!;
   expect(last.getAttribute("data-schedule-last")).toBe("notRun");
   expect(last.textContent).toContain('no saved job "Greet"');
+});
+
+test("an older list that answers last is dropped, and one after the workspace closed", async () => {
+  await show(listed());
+  const answers: Pending<SchedulesView>[] = [];
+  shell.answer("schedules_list", () => {
+    answers.push(pending<SchedulesView>());
+    return answers[answers.length - 1].promise;
+  });
+  const shown = () => document.body.textContent!.includes("Nightly");
+  scheduleNotice.revision += 1;
+  await settle();
+  scheduleNotice.revision += 1;
+  await settle();
+  answers[1].resolve(listed({ schedules: [nightly()] }));
+  await settle();
+  answers[0].resolve(listed());
+  await settle();
+  expect(shown()).toBe(true);
+
+  scheduleNotice.revision += 1;
+  await settle();
+  inventory.workspace = null;
+  await settle();
+  answers[2].resolve(listed({ schedules: [nightly()] }));
+  await settle();
+  expect(shown()).toBe(false);
 });

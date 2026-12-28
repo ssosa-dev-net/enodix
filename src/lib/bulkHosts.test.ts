@@ -8,7 +8,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import HostsView from "./HostsView.svelte";
 import Dialog from "./Dialog.svelte";
-import { inventory, setWorkspace } from "./inventory.svelte";
+import { inventory, select, setWorkspace } from "./inventory.svelte";
 import { fakeShell, pending, type FakeShell } from "../test/shell";
 import type { Folder, Host, WorkspaceView } from "./workspace";
 import { rootAt } from "../test/workspace";
@@ -522,6 +522,38 @@ describe("moving several hosts", () => {
       folder: "Paris",
     });
     expect(inventory.several).toEqual(["Paris/r1.yaml", "Paris/p1.yaml"]);
+  });
+
+  test("leaves what the user selected meanwhile", async () => {
+    const answer = pending<unknown>();
+    shell.answer("hosts_move", () => answer.promise);
+    show();
+    selectSeveral(["Madrid/r1.yaml", "Paris/p1.yaml"]);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("move");
+    const moving = dialog()!.onconfirm({ folder: "Paris" });
+    await settle();
+    select({ kind: "host", id: "Madrid/r2.yaml" });
+    answer.resolve({
+      workspace: view(
+        folder(
+          "",
+          [],
+          [
+            folder("Madrid", [host("Madrid", "r2")]),
+            folder("Paris", [host("Paris", "p1"), host("Paris", "r1")]),
+          ],
+        ),
+        2,
+      ),
+      result: [],
+      moved: [{ from: "Madrid/r1.yaml", to: "Paris/r1.yaml" }],
+      notRewritten: [],
+      left: [],
+    });
+    await moving;
+    expect(inventory.selected).toEqual({ kind: "host", id: "Madrid/r2.yaml" });
+    expect(inventory.several).toEqual([]);
   });
 
   test("shows the core's refusal in the dialog", async () => {

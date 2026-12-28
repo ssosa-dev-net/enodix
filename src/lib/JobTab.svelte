@@ -271,7 +271,10 @@
   });
   let error = $state<string | null>(null);
   let busy = $state(false);
-  /** A jump host was logged in to while something else was under way. */
+  /** The times the plan was made with. */
+  let plannedTimes = $state(untrack(() => [quiet, longest]));
+  /** A jump host was logged in to, or a time changed, while something else
+   * was under way. */
   let planOnceMore = false;
 
   /** The running (or finished) job, kept beyond this tab. */
@@ -412,16 +415,26 @@
   }
 
   /** Plans with the answers so far; asks for missing variables first. */
-  function preflight() {
+  async function preflight() {
     space.stop();
-    return attempt(async () => {
+    if (busy) {
+      planOnceMore = true;
+      return;
+    }
+    await attempt(async () => {
+      const times = [quiet, longest];
       const planned = await planJob(
         workspace,
         target,
         jobStep(),
         settings,
         initial?.savedJob,
-      );
+      ).catch((reason) => {
+        // The plan shown is not what was asked for now.
+        refused = true;
+        throw reason;
+      });
+      plannedTimes = times;
       // The plan shown before is forgotten by the shell.
       showPlan(subject, planned.id);
       // A number the user changed is kept when planning again.
@@ -444,11 +457,7 @@
 
   /** "Log in now" to a jump host of the plan (#125): then the hosts behind
    * it count. Given up once the pre-flight is left. */
-  const jumpLogin = new JumpLogin(() => {
-    // Made without it, maybe, by a planning under way: once more after it.
-    if (busy) planOnceMore = true;
-    else void preflight();
-  });
+  const jumpLogin = new JumpLogin(() => void preflight());
   onDestroy(() => jumpLogin.giveUp());
   $effect(() => {
     if (step !== "preflight") untrack(() => jumpLogin.giveUp());
@@ -613,6 +622,8 @@
       plan.unapprovedPlatforms.length === 0 &&
       parallelValid &&
       timesValid &&
+      plannedTimes[0] === quiet &&
+      plannedTimes[1] === longest &&
       scriptOff === null &&
       !notAllowed &&
       (plan.production.length === 0 || productionConfirmed) &&

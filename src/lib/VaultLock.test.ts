@@ -253,3 +253,17 @@ test("a change that comes before the first answer is not undone by it (#355)", a
   flushSync();
   expect(watchNote()!.dataset.computerWatch).toBe("none");
 });
+
+test("a change heard before the first answer is newer than it", async () => {
+  const first = pending<VaultStatus>();
+  shell.answer("vault_status", () => first.promise);
+  shell.answer("vault_keychain", () => true);
+  shown = mount(VaultSection, { target });
+  await settle();
+  await shell.emit("vault-changed", "locked");
+  await settle();
+  const said = target.textContent;
+  first.resolve("unlocked");
+  await settle();
+  expect(target.textContent).toBe(said);
+});

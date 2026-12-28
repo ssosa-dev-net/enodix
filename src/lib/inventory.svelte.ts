@@ -184,6 +184,22 @@ export function onHostsMoved(listener: HostsMovedListener): () => void {
   return () => hostsMovedListeners.delete(listener);
 }
 
+type HostsDeletedListener = (
+  gone: (id: string) => boolean,
+  root: WorkspaceRoot,
+) => void;
+const hostsDeletedListeners = new Set<HostsDeletedListener>();
+
+/**
+ * Calls `listener` after every delete made here, with whether a host id was
+ * among what went, and the workspace's root: a new host that takes the id is
+ * another one. Returns the unsubscribe function.
+ */
+export function onHostsDeleted(listener: HostsDeletedListener): () => void {
+  hostsDeletedListeners.add(listener);
+  return () => hostsDeletedListeners.delete(listener);
+}
+
 /**
  * Opens a job tab running a snippet on `target`, called `label`; at the
  * pre-flight of `planned` if given (whatever its step), planned in the
@@ -1496,14 +1512,15 @@ export function move(item: Item) {
   };
 }
 
-function afterDelete(path: string) {
+function afterDelete(workspace: WorkspaceRoot, path: string) {
+  const gone = (at: string) => at === path || at.startsWith(`${path}/`);
   const selected = inventory.selected;
-  if (
-    selected &&
-    (itemPath(selected) === path || itemPath(selected).startsWith(`${path}/`))
-  ) {
-    inventory.selected = null;
-  }
+  if (selected && gone(itemPath(selected))) inventory.selected = null;
+  tellDeleted(gone, workspace);
+}
+
+function tellDeleted(gone: (id: string) => boolean, workspace: WorkspaceRoot) {
+  for (const listener of hostsDeletedListeners) listener(gone, workspace);
 }
 
 /** Where what is deleted goes, said in each question before a delete. */
@@ -1539,7 +1556,7 @@ export function remove(item: Item) {
       onconfirm: () =>
         inDialogQueued(async () => {
           apply(await api.deleteHost(workspace, await shown));
-          afterDelete(item.id);
+          afterDelete(workspace, item.id);
         }),
     };
     return;
@@ -1556,7 +1573,7 @@ export function remove(item: Item) {
     const answer = await api.deleteFolder(workspace, await shown, confirmed);
     if (answer.kind === "deleted") {
       apply({ workspace: answer.workspace, result: null });
-      afterDelete(item.path);
+      afterDelete(workspace, item.path);
       return null;
     }
     // The window, being closed, stays open for what is said or asked now.
@@ -1852,7 +1869,7 @@ export function moveHostsOf(ids: string[]) {
     confirm: "Move",
     onconfirm: ({ folder }) =>
       inDialogQueued(async () => {
-        const selected = inventory.several;
+        const selected = selectedHostIds();
         const relocation = await api.moveHosts(workspace, ids, folder);
         apply(relocation);
         const root = relocation.workspace.root;
@@ -1863,7 +1880,11 @@ export function moveHostsOf(ids: string[]) {
           const to = new Map(
             relocation.moved.map((host) => [host.from, host.to]),
           );
-          selectHosts(selected.map((id) => to.get(id) ?? id));
+          // Unless the user selected something else meanwhile.
+          const others =
+            inventory.selected?.kind === "folder" ||
+            selectedHostIds().some((id) => !selected.includes(id));
+          if (!others) selectHosts(selected.map((id) => to.get(id) ?? id));
           for (const id of to.values()) reveal(id);
         }
         tellMoved(relocation);
@@ -1897,6 +1918,8 @@ export function removeHostsOf(ids: string[]) {
         const hosts = (await shown) ?? [];
         const answer = apply(await api.deleteHosts(workspace, hosts));
         clearSelection();
+        const deleted = new Set(answer.deleted);
+        tellDeleted((id) => deleted.has(id), workspace);
         reportFailures("The files could not be deleted", answer.failed);
       }),
   };

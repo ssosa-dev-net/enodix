@@ -13,6 +13,7 @@
 
 import {
   inventory,
+  onHostsDeleted,
   onHostsMoved,
   renameHostOrSay,
   saveHostOrSay,
@@ -100,17 +101,22 @@ function savedHost(id: string): Host | null {
 const movedTo = new Map<string, string>();
 
 // A host renamed or moved (its own rename, the tree, a folder's move)
-// keeps its edits under its new id. Listened to from the first edit: this
+// keeps its edits under its new id; one deleted loses them, as a new host of
+// that id is another device. Listened to from the first edit: this
 // module is loaded while inventory's is (they import each other).
 let listening = false;
-function followMoves() {
+function followHosts() {
   if (listening) return;
   listening = true;
   onHostsMoved((moves) => {
     for (const { from, to } of moves) {
+      if (from === to) continue;
+      // Whatever went from or was edited under `to` before was another host.
+      movedTo.delete(to);
+      delete drafts[to];
       movedTo.set(from, to);
       const draft = drafts[from];
-      if (!draft || from === to) continue;
+      if (!draft) continue;
       const copy = $state.snapshot(draft) as Draft;
       delete drafts[from];
       const saved = savedHost(to);
@@ -124,6 +130,11 @@ function followMoves() {
         error: copy.error,
         waits: copy.waits,
       };
+    }
+  });
+  onHostsDeleted((gone, root) => {
+    for (const [id, draft] of Object.entries(drafts)) {
+      if (gone(id) && draft.workspace === root) delete drafts[id];
     }
   });
 }
@@ -189,7 +200,7 @@ export function edit(
   host: Host,
   changes: Partial<Host> | ((current: Host) => Partial<Host>),
 ) {
-  followMoves();
+  followHosts();
   drafts[host.id] ??= {
     workspace: workspaceHere(),
     base: $state.snapshot(host) as Host,
@@ -197,6 +208,8 @@ export function edit(
     error: null,
     waits: false,
   };
+  // A host is here again: one that went from this id was another one.
+  movedTo.delete(host.id);
   // Read back through the state, so that changes to it are seen.
   const draft = drafts[host.id];
   const { base, edited: current } = onTopOf(

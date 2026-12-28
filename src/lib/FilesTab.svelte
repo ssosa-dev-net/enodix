@@ -447,14 +447,18 @@
   async function start(folder: string | null) {
     startIn = folder;
     if (kept) return open(null, folder);
+    // The tab closed meanwhile connects to nothing.
+    const mine = generation;
     phase = { kind: "starting" };
     // A raw TCP port speaks neither SFTP nor SCP (#133): say so at once,
     // rather than ask for a login that cannot be used.
     try {
-      if (
-        (await resolveSettings(workspace, { kind: "host", id: host })).protocol
-          .value === "raw"
-      ) {
+      const { protocol } = await resolveSettings(workspace, {
+        kind: "host",
+        id: host,
+      });
+      if (mine !== generation) return;
+      if (protocol.value === "raw") {
         phase = { kind: "failed", reason: RAW_FILES_REASON };
         return;
       }
@@ -465,9 +469,11 @@
     try {
       asked = await loginToType(workspace, host);
     } catch (reason) {
-      phase = { kind: "failed", reason: String(reason) };
+      if (mine === generation)
+        phase = { kind: "failed", reason: String(reason) };
       return;
     }
+    if (mine !== generation) return;
     if (asked) phase = { kind: "credentials", why: asked.why };
     else void open(null, folder);
   }
@@ -1161,16 +1167,26 @@
     void cancelTransfer(row.added.id);
   }
 
+  /** Sends `row` again as `add` does; refused, its button comes back. */
+  function sendAgain(row: Row, add: () => Promise<Added>) {
+    row.retried = true;
+    void startTransfers(async () => {
+      try {
+        return [await add()];
+      } catch (reason) {
+        row.retried = false;
+        throw reason;
+      }
+    });
+  }
+
   /** Sends again a file the device could only take by overwriting it in
    * place, which the user now allows (#168). */
   function overwriteInPlace(row: Row) {
     const id = browser;
     if (id === null || row.state.kind !== "failed") return;
-    row.retried = true;
     const { local, remote } = row.added;
-    void startTransfers(async () => [
-      await sendFileInPlace(id, local, remote, track),
-    ]);
+    sendAgain(row, () => sendFileInPlace(id, local, remote, track));
   }
 
   /** Sends again an upload the device said it has no room for, which the
@@ -1178,17 +1194,14 @@
   function sendAnyway(row: Row) {
     const id = browser;
     if (id === null || row.state.kind !== "failed") return;
-    row.retried = true;
-    if (row.state.resumable) {
-      // The kept part already takes room: go on from it, not from scratch.
-      const was = row.added.id;
-      void startTransfers(async () => [await resumeTransferAnyway(was, track)]);
-      return;
-    }
-    const { local, remote } = row.added;
-    void startTransfers(async () => [
-      await sendFileAnyway(id, local, remote, track),
-    ]);
+    const { id: was, local, remote } = row.added;
+    // A kept part already takes room: go on from it, not from scratch.
+    const goesOn = row.state.resumable;
+    sendAgain(row, () =>
+      goesOn
+        ? resumeTransferAnyway(was, track)
+        : sendFileAnyway(id, local, remote, track),
+    );
   }
 
   /** Goes on from the part a failed or cancelled transfer kept, once it
@@ -2492,10 +2505,8 @@
       entry={permissioning.name}
       {name}
       {production}
-      onchanged={(changed: Permissions) => {
-        const was = permissioning?.name;
-        permissioning = null;
-        notice = `The permissions of ${was} are now ${changed.text} (${changed.octal}).`;
+      onchanged={(entry: string, changed: Permissions) => {
+        notice = `The permissions of ${entry} are now ${changed.text} (${changed.octal}).`;
         void refreshListing();
       }}
       onclose={() => (permissioning = null)}

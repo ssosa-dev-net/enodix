@@ -305,17 +305,25 @@
     return choices;
   });
 
+  // The other output is not offered any more: chosen again.
+  $effect(() => {
+    if (!compareChoices.some(({ value }) => value === compareNew))
+      compareNew = "";
+  });
+
   function compare() {
     if (!run || !compareOld || !compareNew) return;
     const [otherRun, otherHost] = compareNew.split("|");
     const id = run.id;
+    const [old, other] = [compareOld, compareNew];
     return attempt(async () => {
       const lines = await compareOutputs(
         workspace,
         { run: id, host: compareOld },
         { run: otherRun, host: otherHost },
       );
-      if (selected === id) diff = lines;
+      if (selected === id && old === compareOld && other === compareNew)
+        diff = lines;
     });
   }
 
@@ -762,7 +770,11 @@
       <div class="row">
         <label>
           Compare
-          <select name="compare-old" bind:value={compareOld}>
+          <select
+            name="compare-old"
+            bind:value={compareOld}
+            onchange={() => (diff = null)}
+          >
             {#each run.hosts as entry (entry.id)}
               <option value={entry.id}>{entry.name}</option>
             {/each}
@@ -770,7 +782,11 @@
         </label>
         <label>
           with
-          <select name="compare-new" bind:value={compareNew}>
+          <select
+            name="compare-new"
+            bind:value={compareNew}
+            onchange={() => (diff = null)}
+          >
             <option value="" disabled>Choose…</option>
             {#each compareChoices as choice (choice.value)}
               <option value={choice.value}>{choice.label}</option>

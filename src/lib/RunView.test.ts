@@ -435,3 +435,32 @@ test("a snippet's run shows its table and a host's text again (#712)", async () 
       ?.getAttribute("data-run-output"),
   ).toBe("r1.yaml");
 });
+
+test("a host compared with itself is not offered: the other output is chosen again", async () => {
+  const host = (name: string) =>
+    ({
+      id: `${name}.yaml`,
+      name,
+      address: "192.0.2.1",
+      state: { kind: "done" },
+      file: `output/${name}.txt`,
+    }) as StoredRun["hosts"][number];
+  await show(kept({ hosts: [host("r1"), host("r2")] }));
+  shell.answer("job_compare", () => [{ kind: "same", old: 1, text: "x" }]);
+  const choose = async (name: string, value: string) => {
+    const select = document.querySelector<HTMLSelectElement>(`[name=${name}]`)!;
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+  };
+  const compare = () =>
+    document.querySelector<HTMLButtonElement>("[data-run-action=compare]")!;
+  await choose("compare-new", `${kept().id}|r2.yaml`);
+  compare().click();
+  await settle();
+  expect(document.querySelector("[data-diff]")).not.toBeNull();
+  await choose("compare-old", "r2.yaml");
+  expect(compare().disabled).toBe(true);
+  // What it shows was of the other pair.
+  expect(document.querySelector("[data-diff]")).toBeNull();
+});

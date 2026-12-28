@@ -36,13 +36,18 @@
       hosts = null;
       return;
     }
+    let left = false;
     backedUpHosts().then(
       (list) => {
+        if (left) return;
         hosts = list;
         error = null;
       },
-      (reason) => (error = String(reason)),
+      (reason) => {
+        if (!left) error = String(reason);
+      },
     );
+    return () => (left = true);
   });
 
   const LAST = {

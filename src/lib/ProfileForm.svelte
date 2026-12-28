@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { WorkspaceRoot } from "./madeFor";
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import {
     listAgentKeys,
     pickKeyFile,
@@ -46,6 +46,9 @@
     onpicked,
     oncancel,
   }: Props = $props();
+
+  let closed = false;
+  onDestroy(() => (closed = true));
 
   // The form's own copy, filled from the profile once.
   const initial = untrack(() => profile);
@@ -313,7 +316,7 @@
       managed(),
     );
     busy = false;
-    if (error === null) onsaved(name.trim());
+    if (error === null && !closed) onsaved(name.trim());
   }
 
   // Escape goes back to the form (TurnOnVaultForm's own Escape goes back

@@ -4,7 +4,7 @@
   // SFTP's setstat. Owner and group are shown, never changed. A production
   // host asks once more before the change is made. It only renders: the
   // device's answer (and its refusal, shown here) is the core's.
-  import { onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import {
     filePermissions,
     setFilePermissions,
@@ -21,7 +21,7 @@
     name: string;
     production: boolean;
     /** The change went through: the mode the device holds now. */
-    onchanged: (permissions: Permissions) => void;
+    onchanged: (entry: string, permissions: Permissions) => void;
     onclose: () => void;
   }
 
@@ -41,6 +41,8 @@
   let typed = $state("");
   let busy = $state(true);
   let saving = $state(false);
+  let closed = false;
+  onDestroy(() => (closed = true));
   let asking = $state(false);
   let error = $state<string | null>(null);
   let cancelButton = $state<HTMLButtonElement>();
@@ -103,8 +105,12 @@
     saving = true;
     error = null;
     asking = false;
+    // The tab may show the dialog of another entry by the time it is done.
+    const changed = entry;
     try {
-      onchanged(await setFilePermissions(id, folder, entry, next));
+      const now = await setFilePermissions(id, folder, changed, next);
+      if (!closed) onclose();
+      onchanged(changed, now);
     } catch (reason) {
       error = String(reason);
     } finally {

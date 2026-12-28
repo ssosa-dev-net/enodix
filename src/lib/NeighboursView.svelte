@@ -200,7 +200,10 @@
     clearing = false;
     try {
       await clearNeighbours(workspace);
-      list = await neighbourList(workspace);
+      // A list asked for before is of the devices that are gone.
+      const mine = ++latest;
+      const left = await neighbourList(workspace);
+      if (mine === latest) list = left;
       ticked = {};
       error = null;
     } catch (reason) {

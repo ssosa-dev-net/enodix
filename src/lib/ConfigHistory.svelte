@@ -114,10 +114,10 @@
   // Refetched when a backup kept or checked a configuration.
   $effect(() => {
     void liveJobs.configs;
-    const id = host;
-    configVersions(workspace, id).then(
+    let left = false;
+    configVersions(workspace, host).then(
       (list) => {
-        if (host !== id) return;
+        if (left) return;
         untrack(() => {
           const newest = list[0]?.id ?? "";
           // A new version (or the first list): show it, and compare it
@@ -134,8 +134,11 @@
           versions = list;
         });
       },
-      (reason) => (error = String(reason)),
+      (reason) => {
+        if (!left) error = String(reason);
+      },
     );
+    return () => (left = true);
   });
 
   // Opened at a line (a finding of a check): its version's text, marked there.

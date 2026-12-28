@@ -80,12 +80,17 @@
     () => form && typed,
   );
 
+  /** Only the newest answer counts. */
+  let latest = 0;
   async function refresh() {
+    const mine = ++latest;
     try {
-      view = await listSchedules();
+      const listed = await listSchedules();
+      if (mine !== latest) return;
+      view = listed;
       error = null;
     } catch (reason) {
-      error = String(reason);
+      if (mine === latest) error = String(reason);
     }
   }
 
@@ -95,6 +100,7 @@
     void profiles.vault;
     void onlyTheVault();
     if (!inventory.workspace?.root) {
+      latest += 1;
       view = null;
       return;
     }

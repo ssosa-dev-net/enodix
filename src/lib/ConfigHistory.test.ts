@@ -7,7 +7,14 @@ import ConfigHistory from "./ConfigHistory.svelte";
 import ConfigSearchPanel from "./ConfigSearchPanel.svelte";
 import type { ConfigSearchResults } from "./jobs";
 import { inventory } from "./inventory.svelte";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { liveJobs } from "./jobs.svelte";
+import {
+  fakeShell,
+  pending,
+  settle,
+  type FakeShell,
+  type Pending,
+} from "../test/shell";
 import { workspaceView } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
@@ -306,4 +313,29 @@ test("copying a version asks the core for its text to leave the app", async () =
     host: "r1.yaml",
     version: "2026-05-01_10-00-00Z",
   });
+});
+
+test("an older list of versions that answers last is dropped", async () => {
+  const answers: Pending<unknown>[] = [];
+  shell.answer("config_versions", () => {
+    answers.push(pending());
+    return answers[answers.length - 1].promise;
+  });
+  shell.answer("config_version", () => "hostname r1");
+  shell.answer("config_backed_up", () => []);
+  shell.answer("config_diff", () => []);
+  component = mount(ConfigHistory, {
+    target: document.body,
+    props: { host: "r1.yaml" },
+  });
+  await settle();
+  liveJobs.configs += 1;
+  await settle();
+  const older = { id: "2026-05-01_10-00-00Z", lines: 1 };
+  const newest = { id: "2026-05-02_10-00-00Z", lines: 2 };
+  answers[1].resolve([newest, older]);
+  await settle();
+  answers[0].resolve([older]);
+  await settle();
+  expect(document.querySelectorAll("[name=config-new] option")).toHaveLength(2);
 });

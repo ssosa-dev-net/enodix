@@ -6,7 +6,7 @@ import type { Channel } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import FilesTab from "./FilesTab.svelte";
 import { profiles } from "./profiles.svelte";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 import type { BrowserEvent } from "./files";
 
 let target: HTMLElement;
@@ -90,4 +90,19 @@ test("over SCP a transfer's own login says it too", async () => {
   expect(waits()!.textContent).toContain("Touch your security key");
   await send({ kind: "waiting", text: null });
   expect(waits()).toBeNull();
+});
+
+test("a tab closed while its login is looked up connects to nothing", async () => {
+  unmount(shown!);
+  shell.calls.length = 0;
+  const login = pending<unknown>();
+  shell.answer("host_login", () => login.promise);
+  shown = mount(FilesTab, { target, props: { host: "r1" } });
+  await settle();
+  expect(shell.called("host_login")).toHaveLength(1);
+  unmount(shown);
+  shown = null;
+  login.resolve({ kind: "profile", profile: "lab", username: "admin" });
+  await settle();
+  expect(shell.called("files_open")).toEqual([]);
 });

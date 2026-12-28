@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import FilesTab from "./FilesTab.svelte";
 import { profiles } from "./profiles.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
-import type { BrowserEvent } from "./files";
+import type { BrowserEvent, TransferUpdate } from "./files";
 
 let target: HTMLElement;
 let shown: ReturnType<typeof mount> | null = null;
@@ -151,4 +151,63 @@ test("what a login says of two hosts stays, one after the other (#497)", async (
   );
   await send({ kind: "notice", text: "The device does not take that many" });
   expect(said()).toBe("The device does not take that many");
+});
+
+test("an overwrite in place that is refused can be asked for again", async () => {
+  await show();
+  await send({
+    kind: "connected",
+    notice: null,
+    listing: LISTING,
+    kept: false,
+  });
+  shell.answer("plugin:dialog|open", () => ["/tmp/a.cfg"]);
+  shell.answer("files_present", () => []);
+  let updates!: Channel<TransferUpdate>;
+  shell.answer("files_upload", (args) => {
+    updates = args.onUpdate as Channel<TransferUpdate>;
+    return [
+      {
+        id: 1,
+        direction: "upload",
+        name: "a.cfg",
+        remote: "/flash/a.cfg",
+        local: "/tmp/a.cfg",
+        savedAs: null,
+        resumeNote: null,
+      },
+    ];
+  });
+  shell.answer("files_send_in_place", () => {
+    throw "the connection is closed";
+  });
+  target
+    .querySelector<HTMLButtonElement>("[data-files-action=upload]")!
+    .click();
+  await settle();
+  updates.onmessage({
+    id: 1,
+    state: {
+      kind: "failed",
+      reason: "the device cannot rename",
+      hint: null,
+      partial: "",
+      inPlaceOnly: true,
+      notEnoughSpace: null,
+      resumable: false,
+      checksum: null,
+    } as unknown as TransferUpdate["state"],
+  });
+  await settle();
+  flushSync();
+  const again = () =>
+    target.querySelector<HTMLButtonElement>(
+      "[data-transfer-action=overwrite-in-place]",
+    );
+  again()!.click();
+  await settle();
+  flushSync();
+  expect(shell.called("files_send_in_place")).toHaveLength(1);
+  expect(target.textContent).toContain("the connection is closed");
+  expect(again()).not.toBeNull();
 });

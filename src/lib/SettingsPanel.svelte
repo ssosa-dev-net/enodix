@@ -1157,15 +1157,15 @@
 
   function addLink(event: SubmitEvent) {
     event.preventDefault();
-    const link = { name: newLinkName, url: newLinkUrl };
+    const link = { name: newLinkName.trim(), url: newLinkUrl };
     onchange((current) => ({
       ...current,
       web_links: [
-        ...current.web_links.filter((l) => l.name !== link.name.trim()),
+        ...current.web_links.filter((l) => l.name !== link.name),
         link,
       ],
     })).then(() => {
-      if (settings.web_links.some((saved) => saved.name === link.name.trim())) {
+      if (settings.web_links.some((saved) => saved.name === link.name)) {
         newLinkName = "";
         newLinkUrl = "";
       }
