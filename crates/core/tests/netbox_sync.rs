@@ -168,6 +168,35 @@ async fn filters_are_sent_as_the_system_names_them() {
 }
 
 #[tokio::test]
+async fn devices_with_any_of_several_tags_are_asked_for_tag_by_tag_and_given_once() {
+    for (flavor, name) in [(Flavor::NetBox, "tag"), (Flavor::Nautobot, "tags")] {
+        // The server answers every request with the same devices, so each
+        // comes once for each tag.
+        let server = netbox(vec![
+            device(1, "r1", "Site A", "10.0.0.1"),
+            device(2, "r2", "Site A", "10.0.0.2"),
+            device(3, "r3", "Site A", "10.0.0.3"),
+        ])
+        .await;
+        let mut query = NetBoxQuery::new(server.url(""), flavor);
+        query.filters.tags = vec!["edge".into(), "prod".into(), "edge".into()];
+        let devices = query.fetch(&token()).await.unwrap();
+        let ids: Vec<&Value> = devices.iter().map(|device| &device["id"]).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        let first: Vec<String> = server
+            .requests()
+            .into_iter()
+            .filter(|line| !line.contains("offset="))
+            .collect();
+        assert_eq!(first.len(), 2, "{first:?}");
+        for (line, (tag, other)) in first.iter().zip([("edge", "prod"), ("prod", "edge")]) {
+            assert!(line.contains(&format!("{name}={tag}")), "{line}");
+            assert!(!line.contains(&format!("{name}={other}")), "{line}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_device_becomes_a_host_with_its_fields_tags_and_custom_fields() {
     let server = netbox(vec![device(7, "edge-1", "Site A", "10.1.2.3")]).await;
     let devices = fetch(&server, Flavor::NetBox).await.unwrap();

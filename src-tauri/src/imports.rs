@@ -243,16 +243,11 @@ fn csv_import_run_now(
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
     let mut import = csv_import(&file, mapping, target, split_port, profiles)?;
-    let mut guard = shell.hold_workspace();
-    let workspace = workspace.among_mut(guard.as_mut())?;
-    import.existing_profiles = existing_profiles(&shell, workspace);
-    let report = import
-        .run(workspace, &replace)
-        .map_err(|error| error.to_string())?;
-    see_imported(&shell, workspace, &report);
-    Ok(Edited {
-        workspace: shell.view(workspace),
-        result: report,
+    run_import(&shell, workspace, |workspace| {
+        import.existing_profiles = existing_profiles(&shell, workspace);
+        import
+            .run(workspace, &replace)
+            .map_err(|error| error.to_string())
     })
 }
 
@@ -358,17 +353,13 @@ fn ssh_config_import_run_now(
         .kept()
         .ok_or("no SSH config file has been previewed")?;
     import.profiles = profiles;
-    let mut guard = shell.hold_workspace();
-    let workspace = workspace.among_mut(guard.as_mut())?;
-    import.existing_profiles = existing_profiles(&shell, workspace);
-    let mut report = import
-        .run(workspace, &replace)
-        .map_err(|error| error.to_string())?;
-    report.create_profiles(&shell.profiles(workspace));
-    see_imported(&shell, workspace, &report);
-    Ok(Edited {
-        workspace: shell.view(workspace),
-        result: report,
+    run_import(&shell, workspace, |workspace| {
+        import.existing_profiles = existing_profiles(&shell, workspace);
+        let mut report = import
+            .run(workspace, &replace)
+            .map_err(|error| error.to_string())?;
+        report.create_profiles(&shell.profiles(workspace));
+        Ok(report)
     })
 }
 
@@ -530,16 +521,11 @@ fn session_import_run_now(
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
     let mut import = session_import(&files, tool, target, profiles)?;
-    let mut guard = shell.hold_workspace();
-    let workspace = workspace.among_mut(guard.as_mut())?;
-    import.existing_profiles = existing_profiles(&shell, workspace);
-    let report = import
-        .run(workspace, &replace)
-        .map_err(|error| error.to_string())?;
-    see_imported(&shell, workspace, &report);
-    Ok(Edited {
-        workspace: shell.view(workspace),
-        result: report,
+    run_import(&shell, workspace, |workspace| {
+        import.existing_profiles = existing_profiles(&shell, workspace);
+        import
+            .run(workspace, &replace)
+            .map_err(|error| error.to_string())
     })
 }
 
@@ -641,12 +627,24 @@ pub(super) fn nornir_import_run(
         .0
         .kept()
         .ok_or("no Nornir inventory has been previewed")?;
+    run_import(&shell, &workspace, |workspace| {
+        import
+            .run(workspace, &replace)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Runs an import into the workspace it was made for, held meanwhile, and
+/// keeps the hosts it created as seen.
+fn run_import(
+    shell: &Shell,
+    workspace: &MadeFor,
+    import: impl FnOnce(&mut Workspace) -> Result<ImportReport, String>,
+) -> Result<Edited<ImportReport>, String> {
     let mut guard = shell.hold_workspace();
     let workspace = workspace.among_mut(guard.as_mut())?;
-    let report = import
-        .run(workspace, &replace)
-        .map_err(|error| error.to_string())?;
-    see_imported(&shell, workspace, &report);
+    let report = import(workspace)?;
+    see_imported(shell, workspace, &report);
     Ok(Edited {
         workspace: shell.view(workspace),
         result: report,

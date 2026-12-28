@@ -1180,7 +1180,6 @@ impl FileBrowsers {
     /// Keeps `transfer` under `key`: its browser's window (any, until named)
     /// and host.
     fn own(&self, key: (u64, String), transfer: TransferId) {
-        self.prune_owned();
         self.owned().entry(key).or_default().push(transfer);
     }
 
@@ -1188,11 +1187,10 @@ impl FileBrowsers {
     /// long-lived tab's list stays small.
     fn prune_owned(&self) {
         let mut owned = self.owned();
+        // A failed or cancelled one that can still be resumed keeps its tab.
+        let kept = self.transfers.kept();
         for ids in owned.values_mut() {
-            // A failed or cancelled one that can still be resumed keeps its tab.
-            ids.retain(|id| {
-                self.transfers.is_active(*id) || self.transfers.ended_transfer(*id).is_some()
-            });
+            ids.retain(|id| kept.contains(id));
         }
         owned.retain(|_, ids| !ids.is_empty());
     }
@@ -1352,6 +1350,8 @@ impl FileBrowsers {
             };
         // A link the engine dropped (an SCP connection that failed) is
         // given again: the browser still reaches the device that way.
+        // Once for all of them: it looks at every transfer still kept.
+        self.prune_owned();
         let host = host.lock();
         if !self.transfers.is_connected(&host) {
             self.transfers.connect(&host, link);

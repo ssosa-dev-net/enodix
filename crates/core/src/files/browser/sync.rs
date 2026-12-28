@@ -48,8 +48,8 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 
 use super::folder::{
-    is_link, is_under, make_local, make_remote, rel_join, FolderFailure, FolderStarted,
-    FolderSummary, PlannedFolder, Run, Walk, MAX_DEPTH,
+    count, is_link, is_under, make_local, make_remote, rel_join, FolderFailure, FolderStarted,
+    FolderSummary, PlannedFolder, Walk, MAX_DEPTH,
 };
 use super::{
     bad_name, join_path, local_path, BrowseError, BrowserId, FileBrowsers, NotEnoughSpace, PlanId,
@@ -497,6 +497,12 @@ impl Found {
         Ok(())
     }
 
+    /// Leaves out the folder `rel`, which is [`MAX_DEPTH`] folders down.
+    fn too_deep(&mut self, rel: String) {
+        self.walk
+            .skip(rel, format!("more than {MAX_DEPTH} folders deep"));
+    }
+
     fn folder(&mut self) -> Result<(), BrowseError> {
         self.folders += 1;
         if self.folders > FOLDER_MAX_FOLDERS {
@@ -643,6 +649,7 @@ impl FileBrowsers {
                     .or_default()
                     .push(name.clone());
             }
+            let too_deep = at.depth + 1 >= MAX_DEPTH;
             let mut subfolders = Vec::new();
             for (name, (l, r)) in names {
                 found.walk.look()?;
@@ -698,10 +705,8 @@ impl FileBrowsers {
                 match (l, r) {
                     (Some(l), Some(r)) => match (&l.kind, &r.kind) {
                         (Kind::Folder, Kind::Folder) => {
-                            if at.depth + 1 >= MAX_DEPTH {
-                                found
-                                    .walk
-                                    .skip(shown, format!("more than {MAX_DEPTH} folders deep"));
+                            if too_deep {
+                                found.too_deep(shown);
                             } else {
                                 found.folder()?;
                                 subfolders.push(child(true, true));
@@ -747,10 +752,8 @@ impl FileBrowsers {
                         let folder = matches!(entry.kind, Kind::Folder);
                         if goes_across(mode, Side::Local) {
                             if folder {
-                                if at.depth + 1 >= MAX_DEPTH {
-                                    found
-                                        .walk
-                                        .skip(shown, format!("more than {MAX_DEPTH} folders deep"));
+                                if too_deep {
+                                    found.too_deep(shown);
                                     continue;
                                 }
                                 found.folder()?;
@@ -773,10 +776,8 @@ impl FileBrowsers {
                             }
                         } else if delete {
                             if folder {
-                                if at.depth + 1 >= MAX_DEPTH {
-                                    found
-                                        .walk
-                                        .skip(shown, format!("more than {MAX_DEPTH} folders deep"));
+                                if too_deep {
+                                    found.too_deep(shown);
                                     continue;
                                 }
                                 subfolders.push(child(true, false));
@@ -800,10 +801,8 @@ impl FileBrowsers {
                             found.walk.skip(shown, note.why_left_alone());
                         } else if across {
                             if folder {
-                                if at.depth + 1 >= MAX_DEPTH {
-                                    found
-                                        .walk
-                                        .skip(shown, format!("more than {MAX_DEPTH} folders deep"));
+                                if too_deep {
+                                    found.too_deep(shown);
                                     continue;
                                 }
                                 found.folder()?;
@@ -826,10 +825,8 @@ impl FileBrowsers {
                             }
                         } else if delete {
                             if folder {
-                                if at.depth + 1 >= MAX_DEPTH {
-                                    found
-                                        .walk
-                                        .skip(shown, format!("more than {MAX_DEPTH} folders deep"));
+                                if too_deep {
+                                    found.too_deep(shown);
                                     continue;
                                 }
                                 subfolders.push(child(false, true));
@@ -1087,13 +1084,11 @@ impl FileBrowsers {
                 note.filter(|note| note.checking || copy.direction == Direction::Download)
             {
                 changed += 1;
-                skipped_count += 1;
-                if skipped.len() < SHOWN_MAX {
-                    skipped.push(Skipped {
-                        path: copy.rel,
-                        reason: note.why_left_alone().to_owned(),
-                    });
-                }
+                let left_out = Skipped {
+                    path: copy.rel,
+                    reason: note.why_left_alone().to_owned(),
+                };
+                count(&mut skipped, &mut skipped_count, left_out);
                 continue;
             }
             // A damaged file is nothing to keep, nor is what a cut upload made
@@ -1106,13 +1101,11 @@ impl FileBrowsers {
                 Changed::No => {}
                 Changed::Yes => {
                     changed += 1;
-                    skipped_count += 1;
-                    if skipped.len() < SHOWN_MAX {
-                        skipped.push(Skipped {
-                            path: copy.rel,
-                            reason: CHANGED.to_owned(),
-                        });
-                    }
+                    let left_out = Skipped {
+                        path: copy.rel,
+                        reason: CHANGED.to_owned(),
+                    };
+                    count(&mut skipped, &mut skipped_count, left_out);
                     continue;
                 }
                 Changed::Refused(reason) => {
@@ -1139,47 +1132,23 @@ impl FileBrowsers {
             let transfer = transfer.in_place(over_damaged).keeping_time(true);
             transfers.push((copy.rel, transfer.ignore_space(anyway).expecting(expected)));
         }
-        let added = if transfers.is_empty() {
-            Vec::new()
-        } else {
-            self.add_keeping(stored.browser, transfers, false)?
+        let run = SyncRun {
+            browser: stored.browser,
+            deletes: if delete { stored.deletes } else { Vec::new() },
+            local_root: stored.local_root,
+            remote_root: stored.remote_root,
+            remote_root_kind: stored.remote_root_kind,
+            locks: stored.locks,
+            changed,
         };
-        let run = super::FolderRunId(self.next_id());
-        let (added, watches): (Vec<_>, Vec<_>) = added.into_iter().unzip();
-        let failure_count = failures.len();
-        self.runs.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            run.0,
-            Run {
-                watches: added
-                    .iter()
-                    .map(|added| added.name.clone())
-                    .zip(watches.iter().cloned())
-                    .collect(),
-                ids: added.iter().map(|added| added.id).collect(),
-                failures: failures.clone(),
-                skipped,
-                skipped_count,
-                sync: Some(SyncRun {
-                    browser: stored.browser,
-                    deletes: if delete { stored.deletes } else { Vec::new() },
-                    local_root: stored.local_root.clone(),
-                    remote_root: stored.remote_root.clone(),
-                    remote_root_kind: stored.remote_root_kind,
-                    locks: stored.locks,
-                    changed,
-                }),
-            },
-        );
-        failures.truncate(SHOWN_MAX);
-        Ok((
-            FolderStarted {
-                run,
-                added,
-                failures,
-                failure_count,
-            },
-            watches,
-        ))
+        self.start_run(
+            run.browser,
+            transfers,
+            failures,
+            skipped,
+            skipped_count,
+            Some(run),
+        )
     }
 
     /// Makes the deletions the user said yes to, once every copy went
@@ -1260,13 +1229,9 @@ impl FileBrowsers {
             {
                 Ok(()) => summary.deleted += 1,
                 Err(reason) => {
-                    summary.failed_count += 1;
-                    if summary.failed.len() < SHOWN_MAX {
-                        summary.failed.push(FolderFailure {
-                            path: delete.rel.clone(),
-                            reason,
-                        });
-                    }
+                    let path = delete.rel.clone();
+                    let failed = FolderFailure { path, reason };
+                    count(&mut summary.failed, &mut summary.failed_count, failed);
                 }
             }
         }
@@ -1319,7 +1284,8 @@ async fn root_kind(sftp: &crate::files::sftp::Sftp, root: &str) -> Option<EntryK
         .map(|entry| entry.kind)
 }
 
-type RemoteCache = HashMap<String, Vec<crate::files::sftp::RemoteEntry>>;
+/// The device's folders listed so far, each one's entries by name.
+type RemoteCache = HashMap<String, HashMap<String, crate::files::sftp::RemoteEntry>>;
 
 struct Way<'a> {
     local_root: &'a Path,
@@ -1339,12 +1305,14 @@ async fn remote_find(
             .list(folder)
             .await
             .map_err(|error| format!("{folder} cannot be listed: {error}"))?;
-        cache.insert(folder.to_owned(), entries);
+        let mut by_name = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            // Should a device list a name twice, the first counts.
+            by_name.entry(entry.name.clone()).or_insert(entry);
+        }
+        cache.insert(folder.to_owned(), by_name);
     }
-    Ok(cache[folder]
-        .iter()
-        .find(|entry| entry.name == name)
-        .cloned())
+    Ok(cache[folder].get(name).cloned())
 }
 
 /// The device entry at `rel` under `root`, found part by part so that a

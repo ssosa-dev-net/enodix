@@ -49,7 +49,8 @@ A profile has a name, a username and one way to log in:
   that key alone, or first; scrapli gets it alone with **Only this key**.
   With **Only this key** and a key the agent does not hold, those hosts get
   no login, as in the app, and so do the libraries that cannot be held to
-  one key (NAPALM drivers that do not go through Netmiko, such as Junos).
+  one key (in scripts, NAPALM drivers that do not go through Netmiko, such as
+  Junos).
   Scripts are given the key itself, never a certificate the agent holds
   for it, and a key named by a certificate's comment alone is not found
   there.

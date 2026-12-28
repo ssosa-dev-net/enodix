@@ -68,20 +68,7 @@ fn launch(command: &mut Command) -> io::Result<Option<io::Error>> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `setsid` is async-signal-safe and touches no memory of
-        // the parent.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    crate::process::own_session(command);
     let mut child = command.spawn()?;
     let started = Instant::now();
     loop {

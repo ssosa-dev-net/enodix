@@ -435,6 +435,22 @@ impl Approvals {
         })
     }
 
+    /// Adds `key` to `list`, unless it is `there` already: then nothing
+    /// changes, its date neither.
+    fn add_once(
+        &self,
+        list: &str,
+        key: &impl Serialize,
+        there: impl FnOnce(&Kept) -> bool,
+    ) -> io::Result<()> {
+        self.update(|kept, document| {
+            if there(kept) {
+                return Ok(());
+            }
+            document.add(list, key)
+        })
+    }
+
     /// Whether `platform` may be used for what is sent out of sight: it is
     /// built in, or the user approved this very definition (its digest,
     /// worked out again from the definition itself).
@@ -481,18 +497,12 @@ impl Approvals {
 
     /// Approves `definition` as it is now: a change to it asks again.
     pub fn approve_platform(&self, definition: &PlatformDefinition) -> io::Result<()> {
-        let digest = definition.digest();
-        self.update(|kept, document| {
-            if kept.platforms.iter().any(|p| p.digest == digest) {
-                return Ok(());
-            }
-            document.add(
-                PLATFORMS,
-                &ApprovedPlatform {
-                    digest,
-                    name: definition.name.clone(),
-                },
-            )
+        let key = ApprovedPlatform {
+            digest: definition.digest(),
+            name: definition.name.clone(),
+        };
+        self.add_once(PLATFORMS, &key, |kept| {
+            kept.platforms.iter().any(|p| p.digest == key.digest)
         })
     }
 
@@ -597,12 +607,7 @@ impl Approvals {
 
     /// Approves logs going to `key`'s folder from now on.
     pub fn approve_log_folder(&self, key: LogFolderKey) -> io::Result<()> {
-        self.update(|kept, document| {
-            if kept.log_folders.contains(&key) {
-                return Ok(());
-            }
-            document.add(LOG_FOLDERS, &key)
-        })
+        self.add_once(LOG_FOLDERS, &key, |kept| kept.log_folders.contains(&key))
     }
 
     /// Whether config backups may be committed from `key`'s folder into the
@@ -613,12 +618,7 @@ impl Approvals {
 
     /// Approves commits from `key`'s folder into its repository from now on.
     pub fn approve_git_folder(&self, key: GitFolderKey) -> io::Result<()> {
-        self.update(|kept, document| {
-            if kept.git_folders.contains(&key) {
-                return Ok(());
-            }
-            document.add(GIT_FOLDERS, &key)
-        })
+        self.add_once(GIT_FOLDERS, &key, |kept| kept.git_folders.contains(&key))
     }
 
     /// Whether the CA file `key` names, with its contents then, is approved
@@ -643,11 +643,8 @@ impl Approvals {
 
     /// Approves the proxy command `key` from now on.
     pub fn approve_proxy_command(&self, key: ProxyCommandKey) -> io::Result<()> {
-        self.update(|kept, document| {
-            if kept.proxy_commands.contains(&key) {
-                return Ok(());
-            }
-            document.add(PROXY_COMMANDS, &key)
+        self.add_once(PROXY_COMMANDS, &key, |kept| {
+            kept.proxy_commands.contains(&key)
         })
     }
 
@@ -665,22 +662,14 @@ impl Approvals {
     /// every time ([`crate::session::AntiIdleText::why_asked_every_time`])
     /// is never looked up, so approving one changes nothing.
     pub fn approve_anti_idle_text(&self, text: &str) -> io::Result<()> {
-        let sha256 = crate::session::AntiIdleText::new(text).digest();
-        self.update(|kept, document| {
-            if kept
-                .anti_idle_texts
+        let key = ApprovedAntiIdleText {
+            sha256: crate::session::AntiIdleText::new(text).digest(),
+            text: text.to_owned(),
+        };
+        self.add_once(ANTI_IDLE_TEXTS, &key, |kept| {
+            kept.anti_idle_texts
                 .iter()
-                .any(|kept| kept.sha256 == sha256)
-            {
-                return Ok(());
-            }
-            document.add(
-                ANTI_IDLE_TEXTS,
-                &ApprovedAntiIdleText {
-                    sha256,
-                    text: text.to_owned(),
-                },
-            )
+                .any(|kept| kept.sha256 == key.sha256)
         })
     }
 
@@ -698,22 +687,14 @@ impl Approvals {
     /// ([`crate::session::AntiIdleText::why_asked_every_time`]) is never
     /// looked up, so approving it changes nothing.
     pub fn approve_break_sequence(&self, text: &str) -> io::Result<()> {
-        let sha256 = crate::session::AntiIdleText::new(text).digest();
-        self.update(|kept, document| {
-            if kept
-                .break_sequences
+        let key = ApprovedBreakSequence {
+            sha256: crate::session::AntiIdleText::new(text).digest(),
+            text: text.to_owned(),
+        };
+        self.add_once(BREAK_SEQUENCES, &key, |kept| {
+            kept.break_sequences
                 .iter()
-                .any(|kept| kept.sha256 == sha256)
-            {
-                return Ok(());
-            }
-            document.add(
-                BREAK_SEQUENCES,
-                &ApprovedBreakSequence {
-                    sha256,
-                    text: text.to_owned(),
-                },
-            )
+                .any(|kept| kept.sha256 == key.sha256)
         })
     }
 
@@ -784,11 +765,8 @@ impl Approvals {
 
     /// Approves backups on login of `key`'s host from now on.
     pub fn approve_login_backup(&self, key: LoginBackupKey) -> io::Result<()> {
-        self.update(|kept, document| {
-            if kept.login_backups.contains(&key) {
-                return Ok(());
-            }
-            document.add(LOGIN_BACKUPS, &key)
+        self.add_once(LOGIN_BACKUPS, &key, |kept| {
+            kept.login_backups.contains(&key)
         })
     }
 
@@ -798,12 +776,7 @@ impl Approvals {
     }
 
     fn keep_file_job(&self, key: &FileJobKey) -> io::Result<()> {
-        self.update(|kept, document| {
-            if kept.file_jobs.contains(key) {
-                return Ok(());
-            }
-            document.add(FILE_JOBS, key)
-        })
+        self.add_once(FILE_JOBS, key, |kept| kept.file_jobs.contains(key))
     }
 
     /// Approves the saved file job called `name` of `workspace` as the user

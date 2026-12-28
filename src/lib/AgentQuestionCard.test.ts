@@ -14,7 +14,13 @@ import {
   type AgentDecision,
   type AgentQuestion,
 } from "./credentials";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import {
+  fakeShell,
+  pastCardHold,
+  pending,
+  settle,
+  type FakeShell,
+} from "../test/shell";
 
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
@@ -108,16 +114,24 @@ test("allowing and refusing reach the shell and take the card away", async () =>
     question({ id: 1 }),
     question({ id: 2, program: "/usr/bin/x", caller: "/usr/bin/x" }),
   ]);
-  (
-    document.querySelector(
-      '[data-agent-question="1"] [data-agent-question-allow]',
-    ) as HTMLButtonElement
-  ).click();
-  (
-    document.querySelector(
-      '[data-agent-question="2"] [data-agent-question-refuse]',
-    ) as HTMLButtonElement
-  ).click();
+  // One at a time, the oldest first: over each other, a click would answer
+  // one that was not read.
+  expect(cards()).toHaveLength(1);
+  expect(text("[data-agent-question-count]")).toBe("(1 of 2)");
+  const button = (id: number, answer: string) =>
+    document.querySelector<HTMLButtonElement>(
+      `[data-agent-question="${id}"] [data-agent-question-${answer}]`,
+    )!;
+  await pastCardHold();
+  button(1, "allow").click();
+  await settle();
+  flushSync();
+  // The second click of a double click lands on the next card.
+  expect(document.querySelector("[data-agent-question-count]")).toBeNull();
+  expect(button(2, "allow").disabled).toBe(true);
+  button(2, "allow").click();
+  await pastCardHold();
+  button(2, "refuse").click();
   await settle();
   flushSync();
   expect(cards()).toHaveLength(0);
@@ -125,6 +139,20 @@ test("allowing and refusing reach the shell and take the card away", async () =>
     { id: 1, allow: true },
     { id: 2, allow: false },
   ]);
+});
+
+test("a question asked while the window reads those waiting is kept", async () => {
+  shell = fakeShell();
+  const waiting = pending<AgentQuestion[]>();
+  shell.answer("credential_agent_questions", () => waiting.promise);
+  const target = document.body.appendChild(document.createElement("div"));
+  component = mount(AgentQuestionCard, { target });
+  await settle();
+  await shell.emit(AGENT_QUESTION_EVENT, question({ id: 9 }));
+  waiting.resolve([]);
+  await settle();
+  flushSync();
+  expect(cards()).toHaveLength(1);
 });
 
 test("a question that closed unanswered goes from the screen", async () => {

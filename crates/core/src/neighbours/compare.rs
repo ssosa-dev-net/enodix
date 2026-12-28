@@ -233,11 +233,7 @@ impl Gathered {
             hash.update(part.unwrap_or_default().as_bytes());
             hash.update([0]);
         }
-        hash.finalize()
-            .iter()
-            .take(8)
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::logging::hex(&hash.finalize()[..8])
     }
 }
 

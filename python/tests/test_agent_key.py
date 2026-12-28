@@ -208,19 +208,18 @@ class Choosing(unittest.TestCase):
             login_options({"kind": "agent"})["paramiko"], {"allow_agent": True}
         )
 
-    def test_enrichment_refuses_only_this_key_on_drivers_that_ignore_it(self) -> None:
+    def test_enrichment_holds_every_driver_to_only_this_key(self) -> None:
         host = {"address": "10.0.0.1", "settings": {"port": 22}}
         only = {"username": "u", "auth": {"kind": "agent", "key": "SHA256:x", "only_this_key": True}}
-        for driver in ("junos", "iosxr", "iosxr_netconf", "nxos"):
-            with self.subTest(driver=driver):
-                with self.assertRaises(AgentKeyRefused) as refused:
-                    enrich.driver_arguments(host, only, driver)
-                self.assertIn(driver, str(refused.exception))
-        # Without "only" they keep the whole agent.
-        first = {"username": "u", "auth": {"kind": "agent", "key": "SHA256:x"}}
         keys = AgentKeys()
         keys._keys = []
-        optional = enrich.driver_arguments(host, first, "junos", agent_keys=keys)["optional_args"]
+        for driver in enrich.CHECKING_DRIVERS:
+            with self.subTest(driver=driver):
+                with self.assertRaises(AgentKeyRefused):
+                    enrich.driver_arguments(host, only, driver, agent_keys=keys)
+        # Without "only" they keep the whole agent.
+        first = {"username": "u", "auth": {"kind": "agent", "key": "SHA256:x"}}
+        optional = enrich.driver_arguments(host, first, "ios", agent_keys=keys)["optional_args"]
         self.assertTrue(optional["allow_agent"])
 
     def test_only_a_key_not_held_is_refused_and_otherwise_the_whole_agent(self) -> None:

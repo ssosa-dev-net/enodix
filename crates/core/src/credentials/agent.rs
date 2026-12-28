@@ -98,7 +98,7 @@ impl AgentEndpoint {
             .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
             .collect();
         let digest = Sha256::digest(spelling.join("\\").as_bytes());
-        let id: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
+        let id = crate::logging::hex(&digest[..12]);
         Self {
             path: PathBuf::from(format!(r"\\.\pipe\enodix-agent-{id}")),
         }

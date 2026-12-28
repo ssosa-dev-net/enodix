@@ -264,11 +264,7 @@ impl FtpServer {
     /// (21 included) needs privileges: the error says so.
     pub async fn start(options: FtpOptions) -> Result<Self, FtpStartError> {
         let allowed = policy::in_force().temporary_servers()?;
-        let root = std::fs::canonicalize(&options.folder)
-            .map_err(|error| FtpStartError::Folder(error.to_string()))?;
-        if !root.is_dir() {
-            return Err(FtpStartError::Folder("it is not a folder".into()));
-        }
+        let root = super::served_folder(&options.folder).map_err(FtpStartError::Folder)?;
         let login = Login::new().map_err(FtpStartError::Login)?;
         let listener =
             listen(options.address, &allowed).map_err(|error| FtpStartError::Listen {
@@ -285,12 +281,7 @@ impl FtpServer {
                 address: options.address,
                 reason: error.to_string(),
             })?;
-        let looking = root.clone();
-        let partials_left = tokio::task::spawn_blocking(move || {
-            names::find_partials(&looking, super::MAX_PARTIALS_LISTED)
-        })
-        .await
-        .unwrap_or_default();
+        let partials_left = super::partials_left(&root).await;
         let life = Life::new(options.time_limit.min(MAX_TIME_LIMIT));
         let shared = Arc::new(Shared {
             allowed,
@@ -421,11 +412,7 @@ async fn serve(listener: TcpListener, shared: Arc<Shared>) {
     })
     .await;
     shared.life.ended(end);
-    shared.closing.send_replace(Some(match end {
-        ServerEnd::TimeUp => "the server's time limit was reached",
-        ServerEnd::NotAllowed => "the server is not allowed any more",
-        _ => "the server was stopped",
-    }));
+    shared.closing.send_replace(Some(super::stop_text(end)));
     let deadline = tokio::time::Instant::now() + STOP_WAIT;
     end_connections(&mut connections, deadline).await;
     // The uploads going on, which their connections remove as they end too.

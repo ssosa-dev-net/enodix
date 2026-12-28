@@ -720,6 +720,46 @@ fn sudo_and_the_other_wrappers_lose_their_options_before_matching() {
     }
 }
 
+// A line is matched in lower case, so `-H` (no value) reads as `-h` (a host
+// follows): in doubt both readings are looked at, and one of them asks.
+#[test]
+fn an_option_that_may_take_a_value_never_hides_the_command() {
+    let guard = CommandGuard::everywhere();
+    for line in [
+        "sudo -H reboot -f",
+        "sudo -P reboot now",
+        "sudo -A reboot -f",
+        "sudo -nH reboot -f",
+        "sudo -Hu root reboot -f",
+        "sudo -uroot reboot -f",
+        "sudo -U root -T 5 -R / reboot -f",
+        "sudo --user root reboot -f",
+        "sudo --user=root --set-home reboot -f",
+        "sudo --set-home reboot -f",
+        "sudo -H -u root -- reboot -f",
+        "sudo LANG=C reboot -f",
+        "env -u NAME reboot -f",
+        "env -iu NAME reboot -f",
+        "env --unset NAME reboot -f",
+        "env -C /tmp LANG=C reboot -f",
+        "env -S reboot -f",
+        "exec -a name reboot -f",
+        "bash -o posix -c reboot -f",
+        "sudo -H env -u NAME nohup /sbin/reboot -f",
+    ] {
+        assert!(matched(&guard, line).is_some(), "{line:?} passed");
+    }
+    for line in [
+        "sudo -u reboot -H ls /tmp",
+        "sudo -n ls reboot",
+        "sudo -uroot man reboot",
+        "env -u reboot ls /tmp",
+        "sudo -H reload cancel",
+    ] {
+        assert_eq!(matched(&guard, line), None, "{line:?} was guarded");
+    }
+}
+
 #[test]
 fn a_backslash_before_the_command_is_dropped() {
     let guard = CommandGuard::everywhere();
@@ -1660,6 +1700,11 @@ fn many_tabs_in_a_line_do_not_hold_the_window() {
     // The same after a command that is left alone.
     let left_alone = format!("reload cancel{}! done", "\t".repeat(100_000));
     assert_eq!(asked_about(&guard, &left_alone), None);
+    // Every option may take the word after it, or not.
+    for option in ["-h x ", "-h systemctl ", "-h clear "] {
+        let options = format!("sudo {}re{}load", option.repeat(20_000), "\t".repeat(100));
+        assert!(asked_about(&guard, &options).is_some());
+    }
     let many_lines = format!("{}re\tload\n", "env \t".repeat(198)).repeat(200);
     assert_eq!(guard.check(many_lines.lines()).len(), 200);
     let took = started.elapsed();

@@ -250,13 +250,18 @@ impl Walk {
     }
 
     pub(super) fn skip(&mut self, path: String, reason: impl Into<String>) {
-        self.skipped_count += 1;
-        if self.skipped.len() < SHOWN_MAX {
-            self.skipped.push(Skipped {
-                path,
-                reason: reason.into(),
-            });
-        }
+        let reason = reason.into();
+        let skipped = Skipped { path, reason };
+        count(&mut self.skipped, &mut self.skipped_count, skipped);
+    }
+}
+
+/// Counts `item` in `counted`, and keeps it in `shown` if that holds fewer than
+/// [`SHOWN_MAX`].
+pub(super) fn count<T>(shown: &mut Vec<T>, counted: &mut usize, item: T) {
+    *counted += 1;
+    if shown.len() < SHOWN_MAX {
+        shown.push(item);
     }
 }
 
@@ -595,13 +600,9 @@ impl FileBrowsers {
             keep
         });
         for path in left_out {
-            stored.skipped_count += 1;
-            if stored.skipped.len() < SHOWN_MAX {
-                stored.skipped.push(Skipped {
-                    path,
-                    reason: reason.to_owned(),
-                });
-            }
+            let reason = reason.to_owned();
+            let skipped = Skipped { path, reason };
+            count(&mut stored.skipped, &mut stored.skipped_count, skipped);
         }
         Some(PlanContents {
             folders: stored.folders.iter().map(|each| each.rel.clone()).collect(),
@@ -754,13 +755,34 @@ impl FileBrowsers {
             .await
             .map_err(|error| bad_name(&error.to_string()))?;
         }
+        self.start_run(
+            stored.browser,
+            transfers,
+            failures,
+            stored.skipped,
+            stored.skipped_count,
+            None,
+        )
+    }
+
+    /// Adds the `transfers` of a folder or a synchronisation, and keeps the
+    /// run for [`Self::folder_summary`].
+    pub(super) fn start_run(
+        &self,
+        browser: BrowserId,
+        transfers: Vec<(String, Transfer)>,
+        mut failures: Vec<FolderFailure>,
+        skipped: Vec<Skipped>,
+        skipped_count: usize,
+        sync: Option<super::sync::SyncRun>,
+    ) -> Result<(FolderStarted, Vec<TransferWatch>), BrowseError> {
         let added = if transfers.is_empty() {
             Vec::new()
         } else {
             // A file of a folder keeps no part: a failed or cancelled one
             // leaves nothing hidden on the device, and does not push the
             // tab's own resumable parts out of the engine's memory.
-            self.add_keeping(stored.browser, transfers, false)?
+            self.add_keeping(browser, transfers, false)?
         };
         let run = FolderRunId(self.next_id());
         let (added, watches): (Vec<_>, Vec<_>) = added.into_iter().unzip();
@@ -775,9 +797,9 @@ impl FileBrowsers {
                     .collect(),
                 ids: added.iter().map(|added| added.id).collect(),
                 failures: failures.clone(),
-                skipped: stored.skipped,
-                skipped_count: stored.skipped_count,
-                sync: None,
+                skipped,
+                skipped_count,
+                sync,
             },
         );
         failures.truncate(SHOWN_MAX);
@@ -851,10 +873,8 @@ impl FileBrowsers {
                     if let (Placed::SavedAs { .. }, Some(reason)) =
                         (&done.placed, done.placed.note())
                     {
-                        summary.renamed_count += 1;
-                        if summary.renamed.len() < SHOWN_MAX {
-                            summary.renamed.push(Skipped { path, reason });
-                        }
+                        let renamed = Skipped { path, reason };
+                        count(&mut summary.renamed, &mut summary.renamed_count, renamed);
                     }
                 }
                 // A synchronisation's copy whose target changed since the
@@ -867,26 +887,18 @@ impl FileBrowsers {
                     ..
                 } => {
                     changed += 1;
-                    summary.skipped_count += 1;
-                    if summary.skipped.len() < SHOWN_MAX {
-                        summary.skipped.push(Skipped {
-                            path,
-                            reason: match error {
-                                TransferError::UploadUnproven { reason } => reason,
-                                _ => super::sync::CHANGED,
-                            }
-                            .to_owned(),
-                        });
+                    let reason = match error {
+                        TransferError::UploadUnproven { reason } => reason,
+                        _ => super::sync::CHANGED,
                     }
+                    .to_owned();
+                    let skipped = Skipped { path, reason };
+                    count(&mut summary.skipped, &mut summary.skipped_count, skipped);
                 }
                 Outcome::Failed { error, .. } => {
-                    summary.failed_count += 1;
-                    if summary.failed.len() < SHOWN_MAX {
-                        summary.failed.push(FolderFailure {
-                            path,
-                            reason: error.to_string(),
-                        });
-                    }
+                    let reason = error.to_string();
+                    let failed = FolderFailure { path, reason };
+                    count(&mut summary.failed, &mut summary.failed_count, failed);
                 }
                 Outcome::Cancelled { .. } => summary.cancelled += 1,
             }

@@ -548,19 +548,10 @@ impl client::Handler for Client {
             HostKeyStatus::Changed { stored } => stored,
         };
         let question = HostKeyQuestion {
-            id: QuestionId::default(),
-            host: self.host.clone(),
-            port: self.port,
-            key: HostKey::of(key),
             stored,
             certificate,
-            moved: None,
-            unvouched: false,
             cannot_remember: crate::known_hosts::not_rememberable(&self.host).map(Into::into),
-            ca_file: None,
-            tls: None,
-            proxy_command: None,
-            anti_idle: None,
+            ..HostKeyQuestion::about(&self.host, self.port, HostKey::of(key))
         };
         let changed = question.changed();
         let asker = self
@@ -779,7 +770,7 @@ pub(super) async fn run(
 
     link.algorithms(algorithms);
     let opened = OpenedChannel {
-        channel,
+        channel: Unclaimed::new(channel),
         early_output,
     };
     // The forwards (#21) listen while the shell runs, over its connection.
@@ -790,13 +781,13 @@ pub(super) async fn run(
         connection: connection.clone(),
         timeout: target.connect_timeout,
     };
-    link.start_forwards(device).await;
+    link.start_forwards(device.clone()).await;
     let x11 = link.x11.clone();
     let ended = pump(
         link,
         opened,
         requested_size,
-        Some(connection.as_ref()),
+        Some(&device),
         target.terminal_type,
         Asks {
             agent: target.agent_forwarding,
@@ -850,17 +841,25 @@ impl DeviceConnection {
     /// connect timeout or because this was dropped, is closed
     /// ([`Unclaimed`]).
     pub(super) async fn session(&self) -> Result<Unclaimed, russh::ChannelOpenFailure> {
+        match self.open_session().await {
+            Some(Ok(channel)) => Ok(channel),
+            Some(Err(russh::Error::ChannelOpenFailure(reason))) => Err(reason),
+            _ => Err(russh::ChannelOpenFailure::ConnectFailed),
+        }
+    }
+
+    /// [`Self::session`]; `None` when the device did not answer in time.
+    async fn open_session(&self) -> Option<Result<Unclaimed, russh::Error>> {
         let connection = self.connection.clone();
         let (answer, answered) = oneshot::channel();
         tokio::spawn(async move {
             let opened = connection.channel_open_session().await;
             let _ = answer.send(opened.map(Unclaimed::new));
         });
-        match tokio::time::timeout(self.timeout, answered).await {
-            Ok(Ok(Ok(channel))) => Ok(channel),
-            Ok(Ok(Err(russh::Error::ChannelOpenFailure(reason)))) => Err(reason),
-            _ => Err(russh::ChannelOpenFailure::ConnectFailed),
-        }
+        tokio::time::timeout(self.timeout, answered)
+            .await
+            .ok()?
+            .ok()
     }
 
     /// The device's connect timeout.
@@ -1016,15 +1015,7 @@ pub(super) async fn run_channel(
     }
     let opened = tokio::select! {
         opened = opened => opened,
-        () = async {
-            loop {
-                match link.command().await {
-                    Command::Close => return,
-                    Command::Resize(size) => link.size = size,
-                    _ => {}
-                }
-            }
-        } => return CloseReason::ClosedLocally,
+        () = link.closed_while_waiting() => return CloseReason::ClosedLocally,
     };
     let opened = match opened {
         Ok(Ok(opened)) => opened,
@@ -1053,9 +1044,10 @@ pub(super) async fn run_channel(
     }
 }
 
-/// A shell channel just started, and what it printed meanwhile.
+/// A shell channel just started, and what it printed meanwhile. The tab it
+/// is for may be closed by the time it starts.
 pub(super) struct OpenedChannel {
-    channel: Channel<client::Msg>,
+    channel: Unclaimed,
     early_output: Vec<u8>,
 }
 
@@ -1087,7 +1079,7 @@ async fn pump(
     link: &mut Link,
     opened: OpenedChannel,
     requested_size: TerminalSize,
-    connection: Option<&Handle<Client>>,
+    connection: Option<&DeviceConnection>,
     terminal_type: TerminalType,
     forwards: Asks<'_>,
     anti_idle: Option<&AntiIdle>,
@@ -1096,7 +1088,7 @@ async fn pump(
         channel,
         early_output,
     } = opened;
-    let (mut incoming, outgoing) = channel.split();
+    let (mut incoming, outgoing) = channel.take().split();
     let second = connection.is_none();
 
     link.state(SessionState::Connected);
@@ -1188,7 +1180,7 @@ async fn pump(
                             // `want_reply: false` still queues a pending
                             // global request in russh 0.65.4: no public
                             // call avoids it.
-                            if connection.send_keepalive(false).await.is_err() {
+                            if connection.connection.send_keepalive(false).await.is_err() {
                                 break Ended::There(CloseReason::ConnectionLost);
                             }
                         }
@@ -1307,7 +1299,7 @@ async fn pump(
             // the cancel lost with it.
             if let Some(connection) = connection {
                 tokio::select! {
-                    _ = connection.send_ping() => {}
+                    _ = connection.connection.send_ping() => {}
                     () = async { while incoming.wait().await.is_some() {} } => {}
                 }
             }
@@ -1623,18 +1615,11 @@ async fn authenticate(
                 partial_success: false,
             }
         }
-        // Asked for above; were it not, keyboard-interactive would ask the
-        // user instead.
-        Login::Ask => {
-            ask_after_refusal = true;
-            AuthResult::Failure {
-                remaining_methods: offered,
-                partial_success: false,
-            }
-        }
-        // The server takes no key (else it was asked for above): as a key
-        // it refused, keyboard-interactive may still log in.
-        Login::Passphrase(..) => {
+        // A login to ask for was asked for above; were it not,
+        // keyboard-interactive would ask the user instead. A passphrase left
+        // here means that the server takes no key: as after a key it
+        // refused, keyboard-interactive may still log in.
+        Login::Ask | Login::Passphrase(..) => {
             ask_after_refusal = true;
             AuthResult::Failure {
                 remaining_methods: offered,
@@ -1828,18 +1813,14 @@ async fn password_goes(
 /// Asks the user for the password a server wants after a key.
 async fn ask_password(prompter: &mut Prompter) -> Result<String, OpenError> {
     let mut answers = prompter
-        .ask(LoginPrompt {
-            id: QuestionId::default(),
-            name: String::new(),
-            instructions: String::new(),
-            questions: vec![LoginQuestion {
+        .ask(LoginPrompt::asking(
+            "",
+            "",
+            vec![LoginQuestion {
                 text: "Password: ".into(),
                 echo: false,
             }],
-            passphrase: None,
-            device: None,
-            sent_to: None,
-        })
+        ))
         .await
         .ok_or(OpenError::AuthenticationFailed)?;
     Ok(answers.pop().unwrap_or_default())
@@ -2186,23 +2167,15 @@ async fn keyboard_interactive(
                     }
                     prompter.refused_password();
                 }
-                let prompt = LoginPrompt {
-                    id: QuestionId::default(),
-                    name,
-                    instructions,
-                    questions: prompts
-                        .into_iter()
-                        .map(|prompt| LoginQuestion {
-                            text: prompt.prompt,
-                            echo: prompt.echo,
-                        })
-                        .collect(),
-                    passphrase: None,
-                    device: None,
-                    sent_to: None,
-                };
+                let questions = prompts
+                    .into_iter()
+                    .map(|prompt| LoginQuestion {
+                        text: prompt.prompt,
+                        echo: prompt.echo,
+                    })
+                    .collect();
                 prompter
-                    .ask_for_device(prompt)
+                    .ask_for_device(LoginPrompt::asking(name, instructions, questions))
                     .await
                     .ok_or(OpenError::AuthenticationFailed)?
             }
@@ -3132,7 +3105,7 @@ async fn start_shell(
     asks: Asks<'_>,
     progress: &Progress,
 ) -> Result<(Channel<client::Msg>, Vec<u8>), OpenError> {
-    let channel = connection
+    let mut channel = connection
         .channel_open_session()
         .await
         .map_err(|error| match error {
@@ -3141,39 +3114,50 @@ async fn start_shell(
             error => protocol(error),
         })?;
     progress.set(Step::At(ConnectStage::Shell));
-    shell_on(channel, size, terminal_type, asks)
+    let early_output = shell_on(&mut channel, size, terminal_type, asks)
         .await
         .map_err(|refusal| match refusal {
             ShellRefusal::Refused(reason) => OpenError::Protocol(reason),
             ShellRefusal::Failed(error) => error,
-        })
+        })?;
+    Ok((channel, early_output))
 }
 
 /// [`start_shell`] for a second channel on `connection`: a device that
 /// will not open one, or will not start a shell on it, refused it
-/// ([`OpenError::ChannelRefused`]).
+/// ([`OpenError::ChannelRefused`]), and so did one that does not answer
+/// within the connect timeout.
 async fn start_second_shell(
-    connection: &Handle<Client>,
+    connection: &DeviceConnection,
     size: TerminalSize,
     terminal_type: TerminalType,
     asks: Asks<'_>,
 ) -> Result<OpenedChannel, OpenError> {
-    let channel = match connection.channel_open_session().await {
-        Ok(channel) => channel,
-        Err(russh::Error::ChannelOpenFailure(reason)) => {
+    let no_answer = || OpenError::ChannelRefused {
+        reason: format!(
+            "it did not answer within {} s",
+            connection.timeout.as_secs_f64()
+        ),
+    };
+    let mut channel = match connection.open_session().await {
+        Some(Ok(channel)) => channel,
+        Some(Err(russh::Error::ChannelOpenFailure(reason))) => {
             return Err(OpenError::ChannelRefused {
                 reason: format!("it answered {reason:?}"),
             })
         }
-        Err(error) => return Err(protocol(error)),
+        Some(Err(error)) => return Err(protocol(error)),
+        None => return Err(no_answer()),
     };
-    match shell_on(channel, size, terminal_type, asks).await {
-        Ok((channel, early_output)) => Ok(OpenedChannel {
+    let shell = shell_on(channel.channel(), size, terminal_type, asks);
+    match tokio::time::timeout(connection.timeout, shell).await {
+        Ok(Ok(early_output)) => Ok(OpenedChannel {
             channel,
             early_output,
         }),
-        Err(ShellRefusal::Refused(reason)) => Err(OpenError::ChannelRefused { reason }),
-        Err(ShellRefusal::Failed(error)) => Err(error),
+        Ok(Err(ShellRefusal::Refused(reason))) => Err(OpenError::ChannelRefused { reason }),
+        Ok(Err(ShellRefusal::Failed(error))) => Err(error),
+        Err(_) => Err(no_answer()),
     }
 }
 
@@ -3209,11 +3193,11 @@ struct Asks<'a> {
 /// Asks for a pty and a shell on `channel` and waits for the server to
 /// confirm the shell, keeping anything it prints in the meantime.
 async fn shell_on(
-    mut channel: Channel<client::Msg>,
+    channel: &mut Channel<client::Msg>,
     size: TerminalSize,
     terminal_type: TerminalType,
     asks: Asks<'_>,
-) -> Result<(Channel<client::Msg>, Vec<u8>), ShellRefusal> {
+) -> Result<Vec<u8>, ShellRefusal> {
     let failed = |error| ShellRefusal::Failed(protocol(error));
     channel
         .request_pty(
@@ -3285,7 +3269,7 @@ async fn shell_on(
                         x11::Answer::No
                     });
                 }
-                return Ok((channel, early_output));
+                return Ok(early_output);
             }
             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                 // Kept whole until the shell is confirmed, so bounded (#98).
@@ -3937,15 +3921,7 @@ async fn ask_login(username: &str, prompter: &mut Prompter) -> Result<(String, S
         echo: false,
     });
     let mut answers = prompter
-        .ask(LoginPrompt {
-            id: QuestionId::default(),
-            name: String::new(),
-            instructions: String::new(),
-            questions,
-            passphrase: None,
-            device: None,
-            sent_to: None,
-        })
+        .ask(LoginPrompt::asking("", "", questions))
         .await
         .ok_or(OpenError::AuthenticationFailed)?;
     let password = answers.pop().unwrap_or_default();

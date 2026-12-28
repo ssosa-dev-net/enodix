@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
-use super::file::or_cancelled;
+use super::file::{cancelled, failed, or_cancelled};
 use super::script::{self, Leave, ScriptOptions};
 use super::HOST_VAULT_LOCKED;
 use super::{
@@ -326,6 +326,24 @@ pub struct HostResult {
     pub login_warnings: Vec<String>,
 }
 
+impl HostResult {
+    /// The host ended as `state`, with nothing else to tell of it.
+    pub(super) fn ended(id: HostId, name: String, state: HostState) -> Self {
+        Self {
+            id,
+            name,
+            state,
+            output: String::new(),
+            backup: None,
+            exit_status: None,
+            facts: None,
+            bytes: None,
+            fetched: None,
+            login_warnings: Vec::new(),
+        }
+    }
+}
+
 /// The file a fetch job brought from a host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchedFile {
@@ -575,14 +593,6 @@ fn start_once_recorded(
     }
 }
 
-/// Returns once the job is cancelled.
-async fn cancelled(cancel: &mut watch::Receiver<bool>) {
-    // An error means the job's handle is gone: it runs to the end.
-    if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
-        std::future::pending::<()>().await;
-    }
-}
-
 /// What a job reports that ends before it did anything, each of its `hosts` as
 /// `state`.
 fn ended_before_it_began(hosts: Vec<(HostId, String)>, state: &HostState) -> Vec<JobEvent> {
@@ -592,24 +602,39 @@ fn ended_before_it_began(hosts: Vec<(HostId, String)>, state: &HostState) -> Vec
             state: state.clone(),
         })
         .collect();
-    let hosts = hosts.into_iter().map(|(id, name)| HostResult {
-        id,
-        name,
-        state: state.clone(),
-        output: String::new(),
-        backup: None,
-        exit_status: None,
-        facts: None,
-        bytes: None,
-        fetched: None,
-        login_warnings: Vec::new(),
-    });
+    let hosts = hosts
+        .into_iter()
+        .map(|(id, name)| HostResult::ended(id, name, state.clone()));
     events.push(JobEvent::Finished(JobReport {
         hosts: hosts.collect(),
         file: None,
         logins: Vec::new(),
     }));
     events
+}
+
+/// One host's task of a job: its place in the plan, its id and name.
+pub(super) type HostTask = (usize, (HostId, String), tokio::task::JoinHandle<HostResult>);
+
+/// What each of `tasks` did, in their order, once all have ended.
+pub(super) async fn results_of(
+    tasks: Vec<HostTask>,
+    events: &mpsc::UnboundedSender<JobEvent>,
+) -> Vec<HostResult> {
+    let mut hosts = Vec::with_capacity(tasks.len());
+    for (_, (id, name), task) in tasks {
+        // A host whose task failed still gets its final state.
+        let result = task.await.unwrap_or_else(|error| {
+            let state = failed(format!("the job stopped on this host: {error}"));
+            let _ = events.send(JobEvent::State {
+                host: id.clone(),
+                state: state.clone(),
+            });
+            HostResult::ended(id, name, state)
+        });
+        hosts.push(result);
+    }
+    hosts
 }
 
 /// [`start`], once it may.
@@ -755,30 +780,7 @@ fn start_now(
         .collect();
     tasks.sort_by_key(|(index, ..)| *index);
     tokio::spawn(async move {
-        let mut hosts = Vec::with_capacity(tasks.len());
-        for (_, (id, name), task) in tasks {
-            // A host whose task failed still gets its final state.
-            let result = task.await.unwrap_or_else(|error| {
-                let state = failed(format!("the job stopped on this host: {error}"));
-                let _ = events_tx.send(JobEvent::State {
-                    host: id.clone(),
-                    state: state.clone(),
-                });
-                HostResult {
-                    id,
-                    name,
-                    state,
-                    output: String::new(),
-                    backup: None,
-                    exit_status: None,
-                    facts: None,
-                    bytes: None,
-                    fetched: None,
-                    login_warnings: Vec::new(),
-                }
-            });
-            hosts.push(result);
-        }
+        let hosts = results_of(tasks, &events_tx).await;
         if let Some((store, workspace)) = git_store {
             let backed_up: Vec<(HostId, MaskRules)> = hosts
                 .iter()
@@ -1316,12 +1318,7 @@ impl HostRunner {
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
         let job_cancel = cancel.clone();
-        let cancelled = async move {
-            // An error means the job's handle is gone: run to the end.
-            if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        };
+        let cancelled = async move { cancelled(&mut cancel).await };
         // Held until the session has closed, so that no more than
         // `parallel` connections are ever open.
         let mut permit = None;
@@ -3050,10 +3047,6 @@ fn refused_line(line: &str, shown: &str, found: &str, number: usize, count: usiz
         "the device refused {} (line {number} of {count}): it printed {found:?}; {rest}. Stopped at the first line the platform's error patterns match (the job's \"carry on after errors\" option turns this off)",
         quoted(shown),
     )
-}
-
-fn failed(reason: String) -> HostState {
-    HostState::Failed { reason }
 }
 
 /// The line that ends a host's kept output once it reached `limit` bytes

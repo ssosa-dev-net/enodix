@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
-use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, QuestionId, SessionId};
+use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, SessionId};
 use crate::approvals::Approvals;
 use crate::guard::{CommandGuard, Pieces};
 use crate::known_hosts::HostKey;
@@ -334,10 +334,7 @@ impl AntiIdleText {
     /// an approval covers.
     pub fn digest(&self) -> String {
         use sha2::{Digest, Sha256};
-        Sha256::digest(self.text.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::logging::hex(Sha256::digest(self.text.as_bytes()))
     }
 
     /// Why the text is asked about in every tab rather than approved for
@@ -431,28 +428,19 @@ pub(super) async fn settle(
     if let Some(send) = answered {
         return send;
     }
+    let shown = HostKey {
+        algorithm: ANTI_IDLE_TEXT_ALGORITHM.into(),
+        fingerprint: digest.clone(),
+    };
     let question = HostKeyQuestion {
-        id: QuestionId::default(),
-        host: host.to_owned(),
-        port,
-        key: HostKey {
-            algorithm: ANTI_IDLE_TEXT_ALGORITHM.into(),
-            fingerprint: digest.clone(),
-        },
-        stored: Vec::new(),
-        certificate: None,
-        moved: None,
-        unvouched: false,
         cannot_remember: once_only.map(Box::from),
-        ca_file: None,
-        tls: None,
-        proxy_command: None,
         anti_idle: Some(Box::new(AntiIdleQuestion {
             shown: text.shown(),
             bytes: text.text.len(),
             every_secs: plan.every.as_secs(),
             production: text.production,
         })),
+        ..HostKeyQuestion::about(host, port, shown)
     };
     let send = match asker.ask(question).await {
         Some(HostKeyDecision::TrustAndRemember) if once_only.is_none() => {

@@ -25,6 +25,7 @@
 //! on. The host folder is made only once the host is reached, and removed
 //! again if the fetch left nothing in it that was not there before.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ use super::file::{
 };
 use super::gated::Place;
 use super::held::JobLogins;
+use super::run::results_of;
 use super::{FetchedFile, HostResult, HostState, JobEvent, JobPlan, JobReport, PlanError};
 use super::{PlannedHost, HOST_VAULT_LOCKED};
 use crate::files::{hash_file, Outcome, Partial, Transfer, Transfers};
@@ -85,7 +87,7 @@ pub fn folder_name(name: &str) -> String {
 
 /// Gives each of the planned `hosts` its own folder in `folder`.
 pub(super) fn assign_folders(folder: &Path, hosts: &mut [PlannedHost]) {
-    let mut taken: Vec<String> = Vec::new();
+    let mut taken: HashSet<String> = HashSet::new();
     for host in hosts {
         let base = folder_name(&host.name);
         let mut dir = base.clone();
@@ -94,7 +96,7 @@ pub(super) fn assign_folders(folder: &Path, hosts: &mut [PlannedHost]) {
             count += 1;
             dir = format!("{base} ({count})");
         }
-        taken.push(crate::names::folded(&dir));
+        taken.insert(crate::names::folded(&dir));
         host.fetch_into = Some(folder.join(&dir).display().to_string());
         if let Some(work) = &mut host.work.fetch {
             work.dir = dir;
@@ -295,29 +297,7 @@ pub(super) fn spawn(
         .collect();
     tasks.sort_by_key(|(index, ..)| *index);
     tokio::spawn(async move {
-        let mut hosts = Vec::with_capacity(tasks.len());
-        for (_, (id, name), task) in tasks {
-            let result = task.await.unwrap_or_else(|error| {
-                let state = failed(format!("the job stopped on this host: {error}"));
-                let _ = events.send(JobEvent::State {
-                    host: id.clone(),
-                    state: state.clone(),
-                });
-                HostResult {
-                    id,
-                    name,
-                    state,
-                    output: String::new(),
-                    backup: None,
-                    exit_status: None,
-                    facts: None,
-                    bytes: None,
-                    fetched: None,
-                    login_warnings: Vec::new(),
-                }
-            });
-            hosts.push(result);
-        }
+        let hosts = results_of(tasks, &events).await;
         let _ = events.send(JobEvent::Finished(JobReport {
             hosts,
             file: None,
@@ -536,16 +516,11 @@ impl Fetcher {
         }
         self.state(state.clone());
         HostResult {
-            id: host.id,
-            name: host.name,
-            state,
             output: self.output,
-            backup: None,
-            exit_status: None,
-            facts: None,
             bytes: fetched.as_ref().map(|fetched| fetched.size),
             fetched,
             login_warnings: self.login_warnings,
+            ..HostResult::ended(host.id, host.name, state)
         }
     }
 

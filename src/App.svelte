@@ -1788,7 +1788,9 @@
 
   // A session that ends while its closing waits needs no confirmation.
   $effect(() => {
-    if (closing !== null && tabState(closing) === "disconnected")
+    // It can also leave this window, or its workspace, meanwhile.
+    if (closing !== null && !placement.has(closing)) closing = null;
+    else if (closing !== null && tabState(closing) === "disconnected")
       confirmClose();
   });
 
@@ -2450,9 +2452,18 @@
   let reopenAfterUnlock = true;
 
   function reopenWorkspace() {
-    restoreWorkspace().then(setWorkspace, (error) => {
-      inventory.openError = `Could not reopen the last workspace: ${error}`;
-    });
+    const before = inventory.workspace?.root;
+    /** Whether the user opened another one while this was read. */
+    const another = () => inventory.workspace?.root !== before;
+    restoreWorkspace().then(
+      (last) => {
+        if (!another()) setWorkspace(last);
+      },
+      (error) => {
+        if (!another())
+          inventory.openError = `Could not reopen the last workspace: ${error}`;
+      },
+    );
   }
 
   // Lock and unlock, in any window, show in the status line (#96); the
@@ -2800,7 +2811,7 @@
   function windowQuestionOf(tab: TabId): string | null {
     if (asking?.tab === tab)
       return "Not while the snippet's variables are asked";
-    if (groupPasteQuestion?.tab === tab)
+    if (groupPasteQuestion?.tab === tab || closing === tab)
       return "Not while a question about the session is open";
     return null;
   }

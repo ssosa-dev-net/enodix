@@ -43,10 +43,13 @@
 //! Before matching, a line is cut at `;`, `&` and `|` (each part is checked:
 //! `show clock; reload`) and loses the words that run another command
 //! (`do` in IOS configuration mode, `run` in Junos configuration mode,
-//! `sudo` and its options, `env` and its `NAME=value` words, `exec`,
-//! `nohup`, `command`, `bash`), a leading `\` and the path of its first
+//! `sudo` and `env` with their `NAME=value` words, `exec`, `nohup`,
+//! `command`, `bash`) with their options, a leading `\` and the path of its first
 //! word (`\reboot` and `/sbin/reboot` are `reboot`; `/tools` is SR Linux's
-//! absolute path), and `systemctl`'s options (`systemctl -i reboot`).
+//! absolute path), and `systemctl`'s options (`systemctl -i reboot`). Where
+//! nobody can say whether an option takes the next word as its value, the
+//! line is read both ways: in lower case, `sudo -H` (no value) is `sudo -h`
+//! (a host).
 //!
 //! A line with a `?` in it is also read without it (#446). IOS shows help
 //! at a `?` as it comes and leaves the line as it was before it, so
@@ -186,7 +189,7 @@ pub const NO_PLATFORM_SHORTEST: &[&str] = &["form[at]"];
 const NOT_GUARDED: &[&str] = &["rel[oad] can[cel]"];
 
 /// Words that run the command after them: dropped before matching, with
-/// the options that follow them (see [`command_words`]).
+/// the options that follow them (see [`commands_in`]).
 const RUNS_ANOTHER: &[&str] = &[
     "do", "ru[n]", "sudo", "bash", "env", "exec", "nohup", "command",
 ];
@@ -209,10 +212,6 @@ const REPLACES_VLANS: &str =
     "This replaces the list of allowed VLANs. To add VLANs to it, write add before the number.";
 
 const REMOVES_VLANS: &str = "This removes every VLAN from the trunk.";
-
-/// The options of `sudo` that take the next word as their value (lower
-/// case: a line is matched in lower case).
-const SUDO_VALUES: &[&str] = &["-u", "-g", "-h", "-p", "-c", "-d"];
 
 /// Where a guarded command comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -568,7 +567,7 @@ impl CommandGuard {
         parts(&line).into_iter().find_map(|(part, piped)| {
             // Most parts end here, before anything is allocated for them.
             let first = bare(part.split_whitespace().next()?);
-            if !runs_another(first)
+            if wrapper(first).is_none()
                 && !self
                     .commands
                     .iter()
@@ -576,15 +575,16 @@ impl CommandGuard {
             {
                 return None;
             }
-            let words = command_words(part)?;
-            let mut matching = self
-                .commands
-                .iter()
-                .filter(|command| command.matches(&words, part))
-                .peekable();
-            matching.peek()?;
-            let left_alone = left_alone(&words, piped);
-            matching.find(|command| command.source == GuardSource::Workspace || !left_alone)
+            commands_in(part, &mut |words| {
+                let mut matching = self
+                    .commands
+                    .iter()
+                    .filter(|command| command.matches(words, part))
+                    .peekable();
+                matching.peek()?;
+                let left_alone = left_alone(words, piped);
+                matching.find(|command| command.source == GuardSource::Workspace || !left_alone)
+            })
         })
     }
 
@@ -715,13 +715,19 @@ fn without_tabs(line: &str) -> String {
     joined
 }
 
-/// Whether the last command in `line` is left alone ([`left_alone`]).
+/// Whether the last command in `line` is left alone ([`left_alone`]),
+/// whichever way it is read.
 fn ends_left_alone(line: &str) -> bool {
     let line = line.to_lowercase();
-    parts(&line)
-        .pop()
-        .and_then(|(part, piped)| Some(left_alone(&command_words(part)?, piped)))
-        .unwrap_or(false)
+    let Some((part, piped)) = parts(&line).pop() else {
+        return false;
+    };
+    let mut any = false;
+    let asks = commands_in(part, &mut |words| {
+        any = true;
+        (!left_alone(words, piped)).then_some(())
+    });
+    any && asks.is_none()
 }
 
 /// What `read` makes of the first of the ways a device may read `line` for
@@ -922,47 +928,149 @@ fn bare(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-/// Whether `word`, [`bare`], runs the command after it.
-fn runs_another(word: &str) -> bool {
-    RUNS_ANOTHER.iter().any(|wrapper| takes(wrapper, word))
+/// Which of [`RUNS_ANOTHER`] `word`, [`bare`], is.
+fn wrapper(word: &str) -> Option<usize> {
+    RUNS_ANOTHER.iter().position(|wrapper| takes(wrapper, word))
 }
 
-/// The words of the command `part` (lower case) runs: see the module for
-/// what is dropped. `None` when it has none.
-fn command_words(part: &str) -> Option<Vec<&str>> {
-    let mut words: Vec<&str> = part.split_whitespace().collect();
-    // Where the command begins: nothing is taken out of `words` until the
-    // end, as a line can hold any number of words that run another.
-    let mut start = 0;
-    loop {
-        let first = bare(words.get(start)?);
-        if first.is_empty() {
-            // `/` alone: no command to find.
-            break;
-        }
-        words[start] = first;
-        if !runs_another(first) || start + 1 == words.len() {
-            break;
-        }
-        start += 1;
-        // The wrapper's own options and settings, never its last word.
-        while start + 1 < words.len() {
-            let next = words[start];
-            if first == "sudo" && SUDO_VALUES.contains(&next) {
-                start = (start + 2).min(words.len() - 1);
-            } else if next.starts_with('-') || (first == "env" && next.contains('=')) {
-                start += 1;
+/// What a word after one of [`RUNS_ANOTHER`] may be: an option or a setting
+/// on its own (`alone`), or one whose value is the next word (`value`).
+/// Neither: the command begins at it. Both when nobody can say, as a line
+/// is read in lower case (`sudo -H` has no value, `sudo -h` has one) and
+/// systems differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Opt {
+    alone: bool,
+    value: bool,
+}
+
+impl Opt {
+    const COMMAND: Self = Self::new(false, false);
+    const ALONE: Self = Self::new(true, false);
+    const VALUE: Self = Self::new(false, true);
+    const EITHER: Self = Self::new(true, true);
+
+    const fn new(alone: bool, value: bool) -> Self {
+        Self { alone, value }
+    }
+
+    /// What `word` is after `wrapper`.
+    fn read(wrapper: &str, word: &str) -> Self {
+        // The letters that take a value in either case, and those that take
+        // none in either.
+        let (values, flags) = match wrapper {
+            "sudo" => ("ugrt", "beiklnsv"),
+            "env" => ("uc", "i0v"),
+            "exec" => ("a", "cl"),
+            "bash" => ("o", "abcefhiklmnprstuvx"),
+            // The others have no option with a value.
+            _ if word.starts_with('-') => return Self::ALONE,
+            _ => return Self::COMMAND,
+        };
+        let Some(option) = word.strip_prefix('-') else {
+            let setting = matches!(wrapper, "sudo" | "env") && word.contains('=');
+            return if setting { Self::ALONE } else { Self::COMMAND };
+        };
+        if let Some(long) = option.strip_prefix('-') {
+            return if long.is_empty() || long.contains('=') {
+                Self::ALONE
             } else {
-                break;
+                Self::EITHER
+            };
+        }
+        // Letters in one word: the first that takes a value has the rest of
+        // the word as its value, or the next word if it is the last.
+        let mut letters = option.chars().peekable();
+        while let Some(letter) = letters.next() {
+            let last = letters.peek().is_none();
+            if values.contains(letter) {
+                return if last { Self::VALUE } else { Self::ALONE };
+            }
+            if last && !flags.contains(letter) {
+                return Self::EITHER;
             }
         }
+        Self::ALONE
     }
-    words.drain(..start);
-    if words[0] == "systemctl" {
-        let mut first = true;
-        words.retain(|word| std::mem::take(&mut first) || !word.starts_with('-'));
+}
+
+/// What `look` makes of the first command that `part` (lower case) may run
+/// for which it gives something: the words from the command on, without what
+/// the module says is dropped. There is more than one where an option may or
+/// may not take the word after it ([`Opt`]).
+///
+/// All the ways to read the options are followed at once, word by word, as
+/// a line can hold any number of words that run another.
+fn commands_in<T>(part: &str, look: &mut dyn FnMut(&[&str]) -> Option<T>) -> Option<T> {
+    // What a word may be, a bit each: an option of the wrapper with that
+    // place in the list, or a command.
+    const COMMAND: u16 = 1 << RUNS_ANOTHER.len();
+    let mut words: Vec<&str> = part.split_whitespace().collect();
+    let (mut now, mut next) = (COMMAND, 0);
+    for at in 0..words.len() {
+        let mut after = 0;
+        let last = at + 1 == words.len();
+        if last && now | next != 0 {
+            // A wrapper's last word is never its option.
+            now = COMMAND;
+        }
+        let word = words[at];
+        for (place, wrapper) in RUNS_ANOTHER.iter().enumerate() {
+            let options = 1 << place;
+            if now & options == 0 {
+                continue;
+            }
+            let option = Opt::read(wrapper, word);
+            if option == Opt::COMMAND {
+                now |= COMMAND;
+            }
+            if option.alone {
+                next |= options;
+            }
+            if option.value {
+                after |= options;
+            }
+        }
+        if now & COMMAND != 0 {
+            let first = bare(word);
+            match wrapper(first).filter(|_| !last) {
+                Some(place) => next |= 1 << place,
+                // `/` alone: no command to find.
+                None if first.is_empty() => {}
+                None => {
+                    words[at] = first;
+                    let found = if first == "systemctl" {
+                        look(&without_options(&words[at..]))
+                    } else {
+                        look(&words[at..])
+                    };
+                    if found.is_some() {
+                        return found;
+                    }
+                    // It may be an option in another reading.
+                    words[at] = word;
+                }
+            }
+        }
+        (now, next) = (next, after);
     }
-    Some(words)
+    None
+}
+
+/// How many words of a command are looked at: more than a guarded command
+/// has ([`MAX_GUARDED_COMMAND_BYTES`]). A line may be read from many of its
+/// words, and is not gone through whole from each.
+const WORDS_LOOKED_AT: usize = 256;
+
+/// The first words of a `systemctl` command without its options.
+fn without_options<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let mut first = true;
+    words
+        .iter()
+        .copied()
+        .filter(|word| std::mem::take(&mut first) || !word.starts_with('-'))
+        .take(WORDS_LOOKED_AT)
+        .collect()
 }
 
 /// Whether `words` begin as one of the app's guarded commands but do not
@@ -974,6 +1082,7 @@ fn left_alone(words: &[&str], piped: bool) -> bool {
     let soft_reset = || {
         words
             .windows(2)
+            .take(WORDS_LOOKED_AT)
             .any(|pair| pair[1] == "soft" && pair[0] != "vrf")
     };
     (piped && takes("form[at]", first))

@@ -15,6 +15,11 @@ impl Unclaimed {
         Self(Some(channel))
     }
 
+    /// The channel, still closed when this is dropped.
+    pub(super) fn channel(&mut self) -> &mut Channel<Msg> {
+        self.0.as_mut().expect("it is there until it is taken")
+    }
+
     /// The channel, which whoever takes it closes from now on.
     pub(super) fn take(mut self) -> Channel<Msg> {
         self.0.take().expect("it is taken once, by value")

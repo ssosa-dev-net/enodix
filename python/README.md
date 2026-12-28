@@ -599,23 +599,23 @@ job with the Python chosen in Settings; it needs
 [NAPALM](https://napalm.readthedocs.io/) in that Python (`pip install
 napalm`, or tick NAPALM in the app's Python setup). Pre-flight keeps the
 hosts reached over SSH with a stored credential profile whose platform
-definition answers to a NAPALM driver (hosts behind jump hosts too, through
-the tunnels above, unless a jump host has no stored profile or the chain is
-broken) (`ios`, `eos`,
-`junos`, `nxos_ssh`, `nxos`, `iosxr`, `iosxr_netconf`; NX-OS prefers
-`nxos_ssh`). Each device is asked with its own login, on the host's SSH
-port (EOS over SSH, not eAPI; Junos over NETCONF on that port), at most 10
-at once. A host whose key the app has not trusted yet is not logged in to
-(its password would go to whoever answered): pre-flight says so, and the
-host's result says to connect to it once in the app; with `ios`, `eos` and
-`nxos_ssh` the key a device presents is then checked against the app's,
-directly or through a tunnel. The script writes what it found to the file `ENODIX_FACTS_FILE`
+definition answers to a NAPALM driver that checks the device's host key:
+`ios`, `eos`, `nxos_ssh` (also for a platform named `nxos`) and `iosxr`.
+Hosts behind jump hosts are kept too, through the tunnels above, unless a
+jump host has no stored profile or the chain is broken. A host on NAPALM's
+`junos` or `iosxr_netconf` driver is left out with the reason: those drivers
+do not check the key, so they get no login. Each device is asked with its
+own login, on the host's SSH port (EOS over SSH, not eAPI), at most 10 at
+once. A host whose key the app has not trusted yet is not logged in to:
+pre-flight says so, and the host's result says to connect to it once in the
+app. The key a device presents is then checked against the app's, directly
+or through a tunnel. The script writes what it found to the file `ENODIX_FACTS_FILE`
 names; nothing is written to the workspace until you review it in the app
 and apply: empty fields are filled, typed values are replaced only on the
 hosts you tick. The OS version goes to the custom field `os_version`.
 
-Verified with NAPALM 5.2 against cEOS 4.36, IOS-XE 17.3 (CSR 1000v) and
-cJunos Evolved 25.4.
+Verified with NAPALM 5.2 against cEOS 4.36 and IOS-XE 17.3 (CSR 1000v). Not
+verified against an IOS XR or NX-OS device.
 
 ## Without Nornir
 

@@ -108,10 +108,7 @@ impl Names {
         let mut hash = Sha256::new();
         hash.update(self.id.as_bytes());
         hash.update(keychain.as_bytes());
-        hash.finalize()[..8]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::logging::hex(&hash.finalize()[..8])
     }
 
     /// Whether `keychain` has got the logins these names start with.
@@ -398,9 +395,10 @@ impl FolderKeychain {
             Err(_) if self.vault_is_on() => None,
             Err(error) => {
                 return Err(StoreError(format!(
-                    "cannot tell which workspaces were used in the data folder {}, whose logins are to be copied to its own names in the keychain: its {} cannot be read: {error}",
+                    "cannot tell which workspaces were used in the data folder {}, whose logins are to be copied to its own names in the keychain: its {} or {} cannot be read: {error}",
                     self.folder.display(),
                     super::places::FILE_NAME,
+                    crate::app_state::FILE_NAME,
                 )))
             }
         };
@@ -422,7 +420,7 @@ impl FolderKeychain {
     /// `None` for none.
     fn used_until_now(&self) -> io::Result<Option<StartWith>> {
         let scopes = LoginPlaces::in_data_folder(&self.folder).workspaces()?;
-        let workspaces: Vec<String> = AppState::load(&self.folder)
+        let workspaces: Vec<String> = AppState::try_load(&self.folder)?
             .workspaces
             .iter()
             .map(|path| path.display().to_string())

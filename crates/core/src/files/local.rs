@@ -114,6 +114,12 @@ fn resolve(current: &Path, typed: &str) -> PathBuf {
     for part in joined.components() {
         match part {
             Component::CurDir => {}
+            // Windows takes `C:` and `C:x` from the folder this program is
+            // in on that drive: here they are from its root.
+            Component::Prefix(_) if !joined.has_root() => {
+                path.push(part.as_os_str());
+                path.push(std::path::MAIN_SEPARATOR_STR);
+            }
             Component::ParentDir => {
                 // Never above a root.
                 if matches!(path.components().next_back(), Some(Component::Normal(_))) {

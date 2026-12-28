@@ -523,6 +523,26 @@ pub struct Held {
     pub at_most: Option<u32>,
 }
 
+impl Held {
+    /// A workspace's switch that the policy has `on` (required) or off (not
+    /// allowed); the note says so where the workspace has it the other way.
+    fn switch(field: &'static str, setting: Setting, on: bool, overrides: bool) -> Self {
+        let note = match (overrides, on) {
+            (false, _) => SET_BY_ORGANISATION,
+            (true, true) => "This workspace turns it off; your organisation requires it",
+            (true, false) => "This workspace turns it on; your organisation does not allow it",
+        };
+        Self {
+            field,
+            setting,
+            value: HeldValue::Switch(on),
+            overrides,
+            note: note.into(),
+            at_most: None,
+        }
+    }
+}
+
 /// What a policy makes of one of the user's own settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
@@ -747,64 +767,40 @@ impl Policy {
         let mut held = Vec::new();
         if self.rule(Setting::LegacyCrypto).is_some() {
             let overrides = *legacy_crypto == Some(true);
-            held.push(Held {
-                field: "legacy_crypto",
-                setting: Setting::LegacyCrypto,
-                value: HeldValue::Switch(false),
+            held.push(Held::switch(
+                "legacy_crypto",
+                Setting::LegacyCrypto,
+                false,
                 overrides,
-                note: if overrides {
-                    "This workspace turns it on; your organisation does not allow it".into()
-                } else {
-                    SET_BY_ORGANISATION.into()
-                },
-                at_most: None,
-            });
+            ));
         }
         if self.session_logs().are_required() {
             let overrides = *logging == Some(false);
-            held.push(Held {
-                field: "logging",
-                setting: Setting::SessionLogs,
-                value: HeldValue::Switch(true),
+            held.push(Held::switch(
+                "logging",
+                Setting::SessionLogs,
+                true,
                 overrides,
-                note: if overrides {
-                    "This workspace turns it off; your organisation requires it".into()
-                } else {
-                    SET_BY_ORGANISATION.into()
-                },
-                at_most: None,
-            });
+            ));
         }
         if self.rule(Setting::AgentForwarding).is_some() {
             let overrides = *agent_forwarding == Some(true);
-            held.push(Held {
-                field: "agent_forwarding",
-                setting: Setting::AgentForwarding,
-                value: HeldValue::Switch(false),
+            held.push(Held::switch(
+                "agent_forwarding",
+                Setting::AgentForwarding,
+                false,
                 overrides,
-                note: if overrides {
-                    "This workspace turns it on; your organisation does not allow it".into()
-                } else {
-                    SET_BY_ORGANISATION.into()
-                },
-                at_most: None,
-            });
+            ));
         }
         // Not for full alone: which of the others it is stays the user's.
         if self.rule(Setting::X11Forwarding).is_some() {
             let overrides = x11_forwarding.is_some_and(|chosen| chosen != X11Forwarding::Off);
-            held.push(Held {
-                field: "x11_forwarding",
-                setting: Setting::X11Forwarding,
-                value: HeldValue::Switch(false),
+            held.push(Held::switch(
+                "x11_forwarding",
+                Setting::X11Forwarding,
+                false,
                 overrides,
-                note: if overrides {
-                    "This workspace turns it on; your organisation does not allow it".into()
-                } else {
-                    SET_BY_ORGANISATION.into()
-                },
-                at_most: None,
-            });
+            ));
         }
         if self.rule(Setting::PortForwards).is_some() {
             held.push(Held {

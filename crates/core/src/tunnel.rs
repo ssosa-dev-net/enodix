@@ -182,6 +182,21 @@ impl Planned {
             Self::Refused { host, .. } | Self::Direct { host, .. } => host,
         }
     }
+
+    /// The tunnel to open, or the status of a host that gets none.
+    fn into_request(self) -> Result<Box<TunnelRequest>, Box<TunnelStatus>> {
+        let (host, state) = match self {
+            Self::Ready(request) => return Ok(request),
+            Self::Refused { host, reason } => (host, TunnelState::Refused { reason }),
+            Self::Direct { host, reason } => (
+                host,
+                TunnelState::Direct {
+                    legacy_login_error: reason,
+                },
+            ),
+        };
+        Err(Box::new(TunnelStatus { host, state }))
+    }
 }
 
 /// The hosts behind jump hosts among those asked for, in the order asked.
@@ -791,24 +806,12 @@ impl Tunnels {
         plan.hosts
             .sort_by_key(|planned| direct.contains(planned.host()));
         for planned in plan.hosts {
-            let request = match planned {
-                Planned::Refused { host, reason } => {
-                    status.push(TunnelStatus {
-                        host,
-                        state: TunnelState::Refused { reason },
-                    });
+            let request = match planned.into_request() {
+                Ok(request) => request,
+                Err(not_opened) => {
+                    status.push(*not_opened);
                     continue;
                 }
-                Planned::Direct { host, reason } => {
-                    status.push(TunnelStatus {
-                        host,
-                        state: TunnelState::Direct {
-                            legacy_login_error: reason,
-                        },
-                    });
-                    continue;
-                }
-                Planned::Ready(request) => request,
             };
             let key = &keys[&request.host];
             if let Some(Some(reason)) = failures.get(key) {
@@ -921,21 +924,15 @@ impl Tunnels {
     /// None open, as the policy allows none: a host refused already keeps
     /// its own reason.
     fn refused(plan: TunnelPlan, forbidden: Forbidden) -> Self {
-        let status = plan.hosts.into_iter().map(|planned| {
-            let planned = match planned {
-                Planned::Ready(request) => request.not_opened(forbidden.to_string()),
-                refused => refused,
-            };
-            let host = planned.host().clone();
-            let state = match planned {
-                Planned::Direct { reason, .. } => TunnelState::Direct {
-                    legacy_login_error: reason,
-                },
-                Planned::Refused { reason, .. } => TunnelState::Refused { reason },
-                Planned::Ready(_) => unreachable!("refused above"),
-            };
-            TunnelStatus { host, state }
-        });
+        let not_opened = |planned| match planned {
+            Planned::Ready(request) => request.not_opened(forbidden.to_string()),
+            refused => refused,
+        };
+        let status = plan
+            .hosts
+            .into_iter()
+            .map(not_opened)
+            .filter_map(|planned| planned.into_request().err().map(|status| *status));
         Self {
             status: status.collect(),
             tasks: Vec::new(),

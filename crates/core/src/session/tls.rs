@@ -56,7 +56,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
     CaAuthority, CaFileQuestion, ConnectStage, HostKeyAsker, HostKeyDecision, HostKeyQuestion,
-    OpenError, QuestionId, TelnetTls,
+    OpenError, TelnetTls,
 };
 use crate::approvals::{Approvals, CaFileKey};
 use crate::known_hosts::{CertificateFingerprint, HostKey, KnownHosts};
@@ -132,26 +132,16 @@ impl Trust {
             sha256: digest.to_string(),
         };
         if !approvals.ca_file_approved(&key) {
+            let shown = HostKey {
+                algorithm: CA_FILE_ALGORITHM.into(),
+                fingerprint: digest.to_string(),
+            };
             let question = HostKeyQuestion {
-                id: QuestionId::default(),
-                host: host.to_owned(),
-                port,
-                key: HostKey {
-                    algorithm: CA_FILE_ALGORITHM.into(),
-                    fingerprint: digest.to_string(),
-                },
-                stored: Vec::new(),
-                certificate: None,
-                moved: None,
-                unvouched: false,
-                cannot_remember: None,
                 ca_file: Some(Box::new(CaFileQuestion {
                     path: key.path.clone(),
                     authorities,
                 })),
-                tls: None,
-                proxy_command: None,
-                anti_idle: None,
+                ..HostKeyQuestion::about(host, port, shown)
             };
             let decision = asker.lock().await.ask(question).await;
             match decision {
@@ -658,23 +648,14 @@ fn judge(refused: Refused, host: &str, port: u16, trust: &Trust) -> Failure {
             ". This computer's list of trusted certificate authorities {problem}, so no certificate could be checked against it"
         );
     }
+    let shown = HostKey {
+        algorithm: CERTIFICATE_ALGORITHM.into(),
+        fingerprint: presented.to_string(),
+    };
     Failure::Untrusted(Box::new(HostKeyQuestion {
-        id: QuestionId::default(),
-        host: host.to_owned(),
-        port,
-        key: HostKey {
-            algorithm: CERTIFICATE_ALGORITHM.into(),
-            fingerprint: presented.to_string(),
-        },
-        stored: Vec::new(),
-        certificate: None,
-        moved: None,
-        unvouched: false,
         cannot_remember: crate::known_hosts::not_rememberable(host).map(Into::into),
-        ca_file: None,
         tls: Some(why.into_boxed_str()),
-        proxy_command: None,
-        anti_idle: None,
+        ..HostKeyQuestion::about(host, port, shown)
     }))
 }
 

@@ -30,7 +30,10 @@ use crate::credentials::{
     data_folder, has_terminal, open_store_here, open_workspace, refuse_while_the_app_runs,
     seen_by_someone,
 };
-use crate::{option_and_value, option_value, print, unknown_option, Failure, END_OF_OPTIONS, NAME};
+use crate::{
+    option_and_value, option_value, print, print_pretty, set_once, unknown_option, Failure,
+    END_OF_OPTIONS, NAME,
+};
 
 /// `logins list|accept ...`.
 pub fn logins(args: &[String]) -> Result<(), Failure> {
@@ -102,9 +105,7 @@ fn options<'a>(args: &'a [String], allowed: Allowed) -> Result<Options<'a>, Fail
             "--profile" if allowed.filters => found.profiles.push(value()?),
             "--proxy-login" if allowed.filters => found.proxy_logins.push(value()?),
             "--expect-digest" if allowed.digest => {
-                if found.digest.replace(value()?).is_some() {
-                    return Err(Failure::Usage("--expect-digest given twice".into()));
-                }
+                set_once(&mut found.digest, "--expect-digest", value()?)?;
             }
             "--json" if allowed.json && attached.is_none() => found.json = true,
             "--yes" if allowed.yes && attached.is_none() => found.yes = true,
@@ -218,10 +219,7 @@ fn list_logins(args: &[String]) -> Result<(), Failure> {
             waiting: changes.iter().map(Waiting::of).collect(),
             digest: &digest,
         };
-        let mut json = serde_json::to_string_pretty(&listing)
-            .map_err(|error| Failure::Error(format!("cannot write the listing: {error}")))?;
-        json.push('\n');
-        return print(&json);
+        return print_pretty(&listing, "listing");
     }
     print(&format!("{}digest: {digest}\n", listing_text(&changes)))
 }
@@ -388,13 +386,8 @@ fn list_proxy_logins(args: &[String]) -> Result<(), Failure> {
         })
         .collect();
     if given.json {
-        let mut json = serde_json::to_string_pretty(&serde_json::json!({
-            "format": 1,
-            "secrets": entries,
-        }))
-        .map_err(|error| Failure::Error(format!("cannot write the list: {error}")))?;
-        json.push('\n');
-        return print(&json);
+        let list = serde_json::json!({ "format": 1, "secrets": entries });
+        return print_pretty(&list, "list");
     }
     let mut text = String::new();
     if entries.is_empty() {

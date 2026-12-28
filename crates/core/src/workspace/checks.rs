@@ -34,7 +34,7 @@ use std::collections::HashSet;
 
 use serde_norway::{Mapping, Value};
 
-use super::{plain, scalar_text, HostId};
+use super::{entries, plain, scalar_text, HostId};
 use crate::checks::{CheckException, CheckPart, CheckRule, CheckScope};
 
 /// The file at the workspace root holding its configuration checks.
@@ -379,33 +379,7 @@ pub(super) fn write(
     previous: Option<&str>,
     rule: &CheckRule,
 ) -> Result<(), String> {
-    // An entry of that name that is not the one replaced (one defined badly,
-    // so not loaded) is never written over.
-    let taken = document.keys().any(|key| {
-        same_key(key, &rule.name) && previous.is_none_or(|previous| !same_key(key, previous))
-    });
-    if taken {
-        return Err(rule.name.clone());
-    }
-    let name = Value::from(rule.name.as_str());
-    let definition = to_value(rule);
-    let Some(previous) =
-        previous.filter(|previous| document.keys().any(|key| same_key(key, previous)))
-    else {
-        document.insert(name, definition);
-        return Ok(());
-    };
-    *document = std::mem::take(document)
-        .into_iter()
-        .map(|(key, value)| {
-            if same_key(&key, previous) {
-                (name.clone(), definition.clone())
-            } else {
-                (key, value)
-            }
-        })
-        .collect();
-    Ok(())
+    entries::write(document, previous, &rule.name, to_value(rule))
 }
 
 /// The rule called `name` in the checks file's `document`, as [`load`] lists
@@ -415,16 +389,7 @@ pub(super) fn find(document: &Mapping, name: &str) -> Result<Option<CheckRule>, 
         .0
         .into_iter()
         .find(|rule| same(&rule.name, name));
-    match rule {
-        None if document.keys().any(|key| same_key(key, name)) => Err(()),
-        found => Ok(found),
-    }
-}
-
-/// Removes the entry called `name` (ignoring case); false if there is none.
-pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
-    let key = document.keys().find(|key| same_key(key, name)).cloned();
-    key.is_some_and(|key| document.shift_remove(&key).is_some())
+    entries::find(document, name, rule)
 }
 
 /// Points the rules of the checks file's `document` at the new path of what
@@ -461,10 +426,6 @@ pub(super) fn retarget(
         }
     }
     changed
-}
-
-fn same_key(key: &Value, name: &str) -> bool {
-    scalar_text(key).is_some_and(|key| same(&key, name))
 }
 
 /// Rule names are the same ignoring case and surrounding blanks.

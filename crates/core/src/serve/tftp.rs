@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::io::{self, Read};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,7 +40,7 @@ use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use super::life::{now_millis, Life};
-use super::names::{self, NameRefusal};
+use super::names::{self, blocking, read_up_to, NameRefusal};
 use super::quota::Quota;
 use super::rates::{Rate, Rates};
 use super::{AllowedPeers, Peers, ServerEnd, ServerWatch};
@@ -320,23 +320,12 @@ impl TftpServer {
     /// (69 included) needs privileges: the error says so.
     pub async fn start(options: TftpOptions) -> Result<Self, TftpStartError> {
         let allowed = policy::in_force().temporary_servers()?;
-        let root = std::fs::canonicalize(&options.folder)
-            .map_err(|error| TftpStartError::Folder(error.to_string()))?;
-        if !root.is_dir() {
-            return Err(TftpStartError::Folder("it is not a folder".into()));
-        }
+        let root = super::served_folder(&options.folder).map_err(TftpStartError::Folder)?;
         let socket = bind(options.address, &allowed).map_err(|error| TftpStartError::Listen {
             address: options.address,
             reason: super::listen_reason(&error, options.address.port(), "another TFTP server?"),
         })?;
-        // Partial uploads left by a run that was killed: only said, as a
-        // file of the user's may end the same way.
-        let looking = root.clone();
-        let partials_left = tokio::task::spawn_blocking(move || {
-            names::find_partials(&looking, MAX_PARTIALS_LISTED)
-        })
-        .await
-        .unwrap_or_default();
+        let partials_left = super::partials_left(&root).await;
         let address = socket
             .local_addr()
             .map_err(|error| TftpStartError::Listen {
@@ -1196,9 +1185,10 @@ async fn send_file(
 ) -> TftpOutcome {
     let root = shared.root.clone();
     let name = request.file.clone();
-    let opened = tokio::task::spawn_blocking(move || names::open_for_reading(&root, &name))
-        .await
-        .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be opened".into())));
+    let opened = blocking("the file could not be opened", move || {
+        names::open_for_reading(&root, &name)
+    })
+    .await;
     let (file, size) = match opened {
         Ok(opened) => opened,
         Err(refusal) => {
@@ -1240,7 +1230,7 @@ async fn send_file(
         let reader = file.clone();
         let data = tokio::task::spawn_blocking(move || {
             let mut file = reader.lock().unwrap_or_else(PoisonError::into_inner);
-            read_block(&mut *file, blksize)
+            read_up_to(&mut *file, blksize)
         })
         .await
         .unwrap_or_else(|_| Err(std::io::Error::other("the read failed")));
@@ -1279,20 +1269,6 @@ async fn send_file(
         // expect.
         block = block.wrapping_add(1);
     }
-}
-
-/// Reads up to `size` bytes (fewer only at the end of the file).
-fn read_block(file: &mut impl Read, size: usize) -> std::io::Result<Vec<u8>> {
-    let mut data = vec![0u8; size];
-    let mut filled = 0;
-    while filled < size {
-        match file.read(&mut data[filled..])? {
-            0 => break,
-            read => filled += read,
-        }
-    }
-    data.truncate(filled);
-    Ok(data)
 }
 
 /// Tells the device why its upload is refused, before anything was taken.
@@ -1339,10 +1315,10 @@ async fn receive_file(
         .min(left)
         .saturating_add(FREE_SPACE_MARGIN);
     let partials = shared.partials.clone();
-    let begun =
-        tokio::task::spawn_blocking(move || names::begin_upload(&root, &name, needed, &partials))
-            .await
-            .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be created".into())));
+    let begun = blocking("the file could not be created", move || {
+        names::begin_upload(&root, &name, needed, &partials)
+    })
+    .await;
     let mut upload = match begun {
         Ok(upload) => upload,
         Err(refusal) => {
@@ -1444,9 +1420,8 @@ async fn receive_file(
         reply = ack_packet(block);
         if last {
             let root = shared.root.clone();
-            let finished = tokio::task::spawn_blocking(move || upload.finish(&root))
-                .await
-                .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be named".into())));
+            let finished =
+                blocking("the file could not be named", move || upload.finish(&root)).await;
             let saved_as = match finished {
                 Ok(saved_as) => saved_as,
                 Err(refusal) => {

@@ -654,7 +654,9 @@ impl Preferences {
     /// folder if needed. The file is replaced whole, never left half written.
     /// An own shell in it that cannot be read (a slip made by hand) is not
     /// among these preferences, so it is carried over as it is. So is a key
-    /// this version does not know: a newer one wrote it.
+    /// this version does not know: a newer one wrote it. A damaged file is
+    /// first moved aside (`preferences.yaml.damaged-` and a suffix of its
+    /// own); one that cannot be read is an error, and nothing is written.
     pub fn save(&self, data_folder: &Path) -> io::Result<()> {
         let preferences = self.clone().normalized();
         let mut mapping = Mapping::new();
@@ -722,7 +724,10 @@ impl Preferences {
         put("left_panel_hidden", preferences.left_panel_hidden.into());
         put("button_bar_hidden", preferences.button_bar_hidden.into());
         put("local_shell", Value::String(preferences.local_shell));
-        let file = read_file(data_folder);
+        let file: Mapping = crate::settings_file::read(data_folder, FILE_NAME, |text| {
+            serde_norway::from_str(text).ok()
+        })?
+        .unwrap_or_default();
         let mut own_shells = Vec::new();
         for shell in preferences.own_shells {
             own_shells.push(serde_norway::to_value(shell).map_err(io::Error::other)?);

@@ -424,6 +424,13 @@ jump_host: plain.yaml
         ],
         "its own setting, its folder's, a jump host, a jump host of a jump host"
     );
+    for id in workspace.tree().host_ids() {
+        assert_eq!(
+            workspace.touches_production(&id),
+            workspace.production_hosts().contains(&id),
+            "{id}"
+        );
+    }
 }
 
 #[test]
@@ -724,6 +731,34 @@ fn a_damaged_file_starts_afresh_and_every_copy_is_kept_aside() {
         .collect();
     assert!(texts.contains(&"{ not json".to_string()));
     assert!(texts.contains(&"[1, 2".to_string()));
+}
+
+/// A file that is there but cannot be read (here a link to itself) is not
+/// taken for no layouts.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_now_is_not_replaced() {
+    let folder = TempDir::new().unwrap();
+    let store = LayoutStore::new(folder.path());
+    store.save_named("ws-1", "Kept", &three_panes()).unwrap();
+    store.remember("ws-1", &three_panes()).unwrap();
+    let file = folder.path().join("layouts.json");
+    let away = folder.path().join("away");
+    std::fs::rename(&file, &away).unwrap();
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+
+    let store = LayoutStore::new(folder.path());
+    assert!(store.offer("ws-1").is_none());
+    assert!(store.names("ws-1").is_empty());
+    assert!(store.save_named("ws-1", "New", &three_panes()).is_err());
+    assert!(store.remember("ws-1", &three_panes()).is_err());
+    assert!(store.delete_named("ws-1", "Kept").is_err());
+    assert!(files_starting(folder.path(), "layouts.json.").is_empty());
+
+    // Readable again: everything is there, the offer too.
+    std::fs::rename(&away, &file).unwrap();
+    assert_eq!(store.names("ws-1"), vec!["Kept"]);
+    assert!(store.offer("ws-1").is_some());
 }
 
 #[test]

@@ -542,6 +542,9 @@ pub struct ServerQuirks {
     /// backspaces) instead of with an escape sequence.
     ios_erase: AtomicBool,
     print_before_shell_without_end: AtomicBool,
+    /// What a connection's second session channel gets no answer to.
+    second_channel_unanswered: AtomicBool,
+    second_shell_unanswered: AtomicBool,
     /// Login attempts by the password method, and keyboard-interactive
     /// logins started, over all connections.
     password_attempts: AtomicUsize,
@@ -784,6 +787,18 @@ impl ServerQuirks {
     pub fn print_before_shell_without_end(&self) {
         self.print_before_shell_without_end
             .store(true, Ordering::SeqCst);
+    }
+
+    /// From now on, session channels after a connection's first are neither
+    /// opened nor refused.
+    pub fn ignore_second_channel(&self) {
+        self.second_channel_unanswered.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on, session channels after a connection's first open, but
+    /// their shell is neither started nor refused.
+    pub fn ignore_second_shell(&self) {
+        self.second_shell_unanswered.store(true, Ordering::SeqCst);
     }
 
     /// From now on, the server takes `delay` over every piece of input it
@@ -3216,6 +3231,12 @@ impl Handler for ScriptedShell {
     ) -> Result<(), Self::Error> {
         self.quirks.at(Stage::ChannelOpen).await?;
         self.session_channels += 1;
+        if self.session_channels > 1 && self.quirks.second_channel_unanswered.load(Ordering::SeqCst)
+        {
+            // Dropped, it would refuse.
+            std::mem::forget(reply);
+            return Ok(());
+        }
         if self.session_channels > 1 && self.one_channel.load(Ordering::SeqCst) {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
@@ -3424,6 +3445,9 @@ impl Handler for ScriptedShell {
     ) -> Result<(), Self::Error> {
         self.quirks.at(Stage::ShellRequest).await?;
         self.unclaimed.remove(&channel);
+        if self.session_channels > 1 && self.quirks.second_shell_unanswered.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         self.shells.fetch_add(1, Ordering::SeqCst);
         if self
             .quirks

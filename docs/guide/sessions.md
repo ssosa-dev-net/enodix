@@ -805,7 +805,9 @@ another command: `do reload` (IOS configuration mode), `run request system
 reboot` (Junos), `sudo reboot` (with its options, as `sudo -u root
 reboot`), `env`, `exec`, `nohup`, `command` and `bash` before it, options of
 `systemctl` (`systemctl --force poweroff`), and a command after `;`, `&&` or
-`|` on the same line. Left alone, though they begin the same: `reload
+`|` on the same line. Where an option of `sudo`, `env` or `bash` may or may
+not take the word after it, the guard asks if either way runs a guarded
+command. Left alone, though they begin the same: `reload
 cancel`, a soft BGP reset (`clear ip bgp * soft in`, the word `soft` in
 full, not a VRF named soft) and `format` as an output filter (`show run |
 format ...`); a command your workspace adds is matched as written, even

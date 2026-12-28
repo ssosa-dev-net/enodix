@@ -56,11 +56,7 @@ struct SyncRecord {
 /// The short hash a record keeps of a value.
 fn value_hash(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(text.trim().as_bytes())
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::logging::hex(&Sha256::digest(text.trim().as_bytes())[..8])
 }
 
 impl SyncRecord {
@@ -220,22 +216,14 @@ impl Host {
     }
 
     /// The value of the built-in text field `key` (`serial_number`).
-    fn text_value(&self, key: &str) -> Option<String> {
-        use super::*;
-        match key {
-            VENDOR => self.vendor.clone(),
-            PLATFORM => self.settings.platform.clone(),
-            MODEL => self.model.clone(),
-            SERIAL_NUMBER => self.serial_number.clone(),
-            SITE => self.site.clone(),
-            BUILDING => self.building.clone(),
-            ROOM => self.room.clone(),
-            RACK => self.rack.clone(),
-            RACK_UNIT => self.rack_unit.clone(),
-            ROLE => self.role.clone(),
-            DESCRIPTION => self.description.clone(),
-            _ => None,
+    pub(crate) fn text_value(&self, key: &str) -> Option<String> {
+        if key == super::PLATFORM {
+            return self.settings.platform.clone();
         }
+        self.text_fields()
+            .into_iter()
+            .find(|(field, _)| *field == key)
+            .and_then(|(_, value)| value.clone())
     }
 }
 

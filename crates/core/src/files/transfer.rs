@@ -50,7 +50,7 @@
 //! A file is never held in memory: it goes through a buffer of
 //! [`BUFFER_SIZE`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -74,6 +74,7 @@ use super::{
     FileConnection, FileError, Files, Lost, NoSftp, Protocol, RemoteEntry, Scp, ScpError, Sftp,
     Space,
 };
+use crate::logging::hex;
 
 /// How much of a file is read (or written) at a time, locally.
 const BUFFER_SIZE: usize = 256 * 1024;
@@ -234,12 +235,11 @@ pub(crate) enum Expected {
 }
 
 impl Transfer {
-    /// Sends the local file `local` to `remote`, replacing a file there.
-    pub fn upload(local: impl Into<PathBuf>, remote: impl Into<String>) -> Self {
+    fn new(direction: Direction, local: PathBuf, remote: String) -> Self {
         Self {
-            direction: Direction::Upload,
-            local: local.into(),
-            remote: remote.into(),
+            direction,
+            local,
+            remote,
             in_place: false,
             write_in_place: false,
             ignore_space: false,
@@ -253,6 +253,11 @@ impl Transfer {
             landing: None,
             edited: false,
         }
+    }
+
+    /// Sends the local file `local` to `remote`, replacing a file there.
+    pub fn upload(local: impl Into<PathBuf>, remote: impl Into<String>) -> Self {
+        Self::new(Direction::Upload, local.into(), remote.into())
     }
 
     /// Checks the upload on the device once it is sent, as `check` says
@@ -318,23 +323,7 @@ impl Transfer {
     /// Fetches `remote` into the local file `local`, replacing a file
     /// there.
     pub fn download(remote: impl Into<String>, local: impl Into<PathBuf>) -> Self {
-        Self {
-            direction: Direction::Download,
-            local: local.into(),
-            remote: remote.into(),
-            in_place: false,
-            write_in_place: false,
-            ignore_space: false,
-            keep_part: false,
-            check: UploadCheck::Off,
-            keep_time: false,
-            resume: None,
-            source: None,
-            expect: None,
-            through: None,
-            landing: None,
-            edited: false,
-        }
+        Self::new(Direction::Download, local.into(), remote.into())
     }
 
     /// The download replaces nothing without a yes (#524). `replace` is
@@ -1818,6 +1807,19 @@ impl Transfers {
         })
     }
 
+    /// Every transfer still running or waiting, and every ended one that
+    /// can still be asked about.
+    pub(super) fn kept(&self) -> HashSet<TransferId> {
+        let state = self.state.lock().unwrap();
+        let queued = state.hosts.values().flat_map(|entry| {
+            let running = entry.running.iter().map(|running| running.id);
+            running.chain(entry.waiting.iter().map(|queued| queued.id))
+        });
+        queued
+            .chain(state.ended.iter().map(|(id, _)| *id))
+            .collect()
+    }
+
     /// Whether kept parts of `host`'s ended transfers are being removed
     /// (#167).
     pub fn discarding(&self, host: &str) -> bool {
@@ -2870,8 +2872,8 @@ impl Hasher {
 
     fn finish(self) -> Hashes {
         Hashes {
-            md5: hex(&self.md5.finalize().0),
-            sha256: hex(&self.sha256.finalize()),
+            md5: hex(self.md5.finalize().0),
+            sha256: hex(self.sha256.finalize()),
         }
     }
 }
@@ -2890,10 +2892,6 @@ pub(crate) fn hash_file(path: &std::path::Path) -> std::io::Result<Hashes> {
         }
         hasher.update(&buffer[..read]);
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// `operation`, failing as stalled when the device sends no byte for the
@@ -4099,7 +4097,16 @@ async fn sftp_download(
     };
     let mut file = match file {
         Ok(file) => file,
-        Err(error) => return failed(local_error("create", &part, error)),
+        Err(error) => {
+            return Outcome::Failed {
+                error: local_error(
+                    if resumed.is_some() { "open" } else { "create" },
+                    &part,
+                    error,
+                ),
+                partial: resumed.as_deref().map_or(Partial::Nothing, kept),
+            }
+        }
     };
     let got = std::sync::atomic::AtomicU64::new(0);
     let copying = async {
@@ -4494,7 +4501,7 @@ async fn scp_as_opened(
         () = cancelled(cancel) => None,
         fetched = fetching => Some(fetched),
     };
-    let contents = hex(&contents.hasher.finalize());
+    let contents = hex(contents.hasher.finalize());
     let read = match (fetched, size.get()) {
         (None, _) => None,
         (Some(_), Some(size)) if *size != opened.size => {

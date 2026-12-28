@@ -40,8 +40,6 @@ pub use read::read;
 pub(crate) use store::Outcome;
 pub use store::{Answered, FailedSearch, NeighbourError, NeighbourStore, SearchedHost, FOLDER};
 
-/// What a step of this kind is called, for the user.
-pub const NEIGHBOURS_TITLE: &str = "Find neighbours";
 /// What the runs of the refresh are called.
 pub const REFRESH_TITLE: &str = "Automatic neighbour refresh";
 /// At most so many neighbours of one host are kept.

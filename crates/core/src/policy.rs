@@ -671,8 +671,12 @@ impl Policy {
     }
 
     fn jump_logins_shared_within(&self) -> Option<u32> {
-        let rule = self.rule(Setting::SharedJumpLoginMinutes)?;
-        rule.value()?.parse().ok()
+        self.minutes(Setting::SharedJumpLoginMinutes)
+    }
+
+    /// The minutes the policy sets `setting` to.
+    fn minutes(&self, setting: Setting) -> Option<u32> {
+        self.rule(setting)?.value()?.parse().ok()
     }
 
     /// Asked by what opens a session ([`crate::session`]) and by what starts
@@ -720,8 +724,7 @@ impl Policy {
     }
 
     fn vault_locks_within(&self) -> Option<u32> {
-        let rule = self.rule(Setting::VaultLockMinutes)?;
-        rule.value()?.parse().ok()
+        self.minutes(Setting::VaultLockMinutes)
     }
 
     /// Whether the vault locks with the computer, where the user chose

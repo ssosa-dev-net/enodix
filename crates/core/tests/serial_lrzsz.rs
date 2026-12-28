@@ -32,7 +32,7 @@ use enodix_core::session::{
     SessionState, SessionTarget, TerminalSize, TransferAction, TransferRequest, TransferState,
     TransferTimeouts,
 };
-use support::{known_hosts, next_state, WAIT};
+use support::{known_hosts, next_state, output_ending_with, WAIT};
 
 /// The app's serial port and lrzsz's standard input and output, joined by a
 /// relay: the app opens a pseudo terminal (`/dev/pts/<n>`: it takes only a
@@ -324,6 +324,16 @@ async fn transfer_stopped(
             retries, 0,
             "{program} {args:?}: {last:?}; {program} said {said:?}"
         );
+        if program == "sz" {
+            // Its goodbye is part of the transfer: none of it is shown.
+            canceller.write_all(b"after").unwrap();
+            let shown = output_ending_with(&mut events, b"after").await;
+            assert!(
+                !shown.contains(&b'O'),
+                "{args:?}: the terminal shows {:?}",
+                String::from_utf8_lossy(&shown)
+            );
+        }
     } else {
         assert!(stopped, "the transfer ended before {program} was stopped");
         // The cancel bytes of the app can arrive while lrzsz reads the rest

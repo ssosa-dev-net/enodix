@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
-use super::{plain, scalar_text, HostId};
+use super::{entries, plain, scalar_text, HostId};
 use crate::job::{JobSettings, JobStep, JobTarget};
 
 /// The file at the workspace root holding the saved jobs.
@@ -610,42 +610,18 @@ pub(super) fn write(
     previous: Option<&str>,
     job: &SavedJob,
 ) -> Result<(), String> {
-    // An entry of that name that is not the one replaced (one defined badly,
-    // so not loaded) is never written over.
-    let taken = document.keys().any(|key| {
-        same_key(key, &job.name) && previous.is_none_or(|previous| !same_key(key, previous))
-    });
-    if taken {
-        return Err(job.name.clone());
-    }
-    let name = Value::from(job.name.as_str());
     let mut definition = to_value(job);
-    let Some(previous) =
-        previous.filter(|previous| document.keys().any(|key| same_key(key, previous)))
-    else {
-        document.insert(name, definition);
-        return Ok(());
-    };
     // The secret-looking answers the replaced entry holds (unused, #126)
     // stay as they were: the app never removes them silently; the user does.
-    if let Some(old) = document
-        .iter()
-        .find(|(key, _)| same_key(key, previous))
-        .map(|(_, value)| value)
-    {
+    let old = previous.and_then(|previous| {
+        document
+            .iter()
+            .find(|(key, _)| entries::same_key(key, previous))
+    });
+    if let Some((_, old)) = old {
         keep_ignored_answers(old, &mut definition);
     }
-    *document = std::mem::take(document)
-        .into_iter()
-        .map(|(key, value)| {
-            if same_key(&key, previous) {
-                (name.clone(), definition.clone())
-            } else {
-                (key, value)
-            }
-        })
-        .collect();
-    Ok(())
+    entries::write(document, previous, &job.name, definition)
 }
 
 /// Copies into the snippet entry `definition` the answers of the entry
@@ -682,20 +658,7 @@ pub(super) fn find(document: &Mapping, name: &str) -> Result<Option<SavedJob>, (
         .0
         .into_iter()
         .find(|job| same(&job.name, name));
-    match job {
-        None if document.keys().any(|key| same_key(key, name)) => Err(()),
-        found => Ok(found),
-    }
-}
-
-/// Removes the entry called `name` (ignoring case); false if there is none.
-pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
-    let key = document.keys().find(|key| same_key(key, name)).cloned();
-    key.is_some_and(|key| document.shift_remove(&key).is_some())
-}
-
-fn same_key(key: &Value, name: &str) -> bool {
-    scalar_text(key).is_some_and(|key| same(&key, name))
+    entries::find(document, name, job)
 }
 
 /// Saved job names are the same ignoring case and surrounding blanks.

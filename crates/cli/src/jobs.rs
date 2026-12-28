@@ -37,9 +37,6 @@
 //! [`SKIPPED_STATUS`] when hosts were left out (unless `--allow-skipped`),
 //! so that a scheduler never reads a partial run as a success.
 
-use std::path::Path;
-
-use enodix_core::app_state::resolved_path;
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use enodix_core::credentials::{LoginPlaces, Profiles};
@@ -59,11 +56,11 @@ use enodix_core::workspace::{HostId, Workspace, JOBS_FILE};
 use serde::Serialize;
 
 use crate::credentials::{
-    approval_to_print, data_folder, local_folder, open_store, open_store_unasked,
+    approval_to_print, data_folder, local_folder, open_store, open_store_unasked, open_workspace,
 };
 use crate::logs::Recording;
 use crate::{
-    arguments_and_limit, option_and_value, option_value, print, Failure, END_OF_OPTIONS, NAME,
+    arguments_and_limit, option_value, print, print_pretty, set_once, take_options, Failure, NAME,
 };
 
 /// The version of the JSON summary's format.
@@ -229,37 +226,24 @@ fn with_json_errors(
 /// `--confirm-guarded` without `--expect-digest` (outside a dry run), are
 /// usage errors.
 fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
-    let mut rest = Vec::with_capacity(args.len());
     let mut switches = Switches::default();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == END_OF_OPTIONS {
-            rest.push(arg.clone());
-            rest.extend(args.by_ref().cloned());
-            break;
-        }
-        let (option, attached) = option_and_value(arg);
+    let rest = take_options(args, |option, attached, args| {
         if option == EXPECT || option == SCHEDULED {
-            let value = option_value(option, attached, &mut args)?;
+            let value = option_value(option, attached, args)?;
             let slot = if option == EXPECT {
                 &mut switches.expect
             } else {
                 &mut switches.scheduled
             };
-            if slot.replace(value.trim().to_string()).is_some() {
-                return Err(Failure::Usage(format!("{option} given twice")));
-            }
-            continue;
+            set_once(slot, option, value.trim().to_string())?;
+            return Ok(true);
         }
         if option == DUE {
-            let value = option_value(option, attached, &mut args)?;
-            let due = value
+            let due = option_value(option, attached, args)?
                 .parse()
                 .map_err(|error: ScheduleError| Failure::Usage(format!("{DUE}: {error}")))?;
-            if switches.due.replace(due).is_some() {
-                return Err(Failure::Usage(format!("{option} given twice")));
-            }
-            continue;
+            set_once(&mut switches.due, option, due)?;
+            return Ok(true);
         }
         let slot = match option {
             PRODUCTION => &mut switches.production,
@@ -268,10 +252,7 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
             PLAN => &mut switches.plan,
             ALLOW_SKIPPED => &mut switches.allow_skipped,
             GO_ON_ANYWAY => &mut switches.go_on_anyway,
-            _ => {
-                rest.push(arg.clone());
-                continue;
-            }
+            _ => return Ok(false),
         };
         if attached.is_some() {
             return Err(Failure::Usage(format!("{option} takes no value")));
@@ -279,7 +260,8 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
         if std::mem::replace(slot, true) {
             return Err(Failure::Usage(format!("{option} given twice")));
         }
-    }
+        Ok(true)
+    })?;
     if switches.guarded && !switches.plan && switches.expect.is_none() {
         return Err(Failure::Usage(format!(
             "{GUARDED} needs {EXPECT} <digest>, the digest {PLAN} shows for the lines you looked at: \
@@ -500,8 +482,7 @@ fn unattended(
             "a script job cannot run jobs: run this from a terminal or a scheduler".into(),
         ));
     }
-    let workspace = Workspace::open(resolved_path(Path::new(root)))
-        .map_err(|error| Failure::Error(error.to_string()))?;
+    let workspace = open_workspace(root)?;
     for problem in workspace.problems() {
         eprintln!("{NAME}: warning: {problem}");
     }
@@ -911,10 +892,7 @@ fn report(done: Done, what: &str, switches: &Switches) -> Result<(), Failure> {
         Done::Run(summary) => *summary,
     };
     if switches.json {
-        let mut json = serde_json::to_string_pretty(&summary)
-            .map_err(|error| Failure::Error(format!("cannot write the summary: {error}")))?;
-        json.push('\n');
-        print(&json)?;
+        print_pretty(&summary, "summary")?;
     } else {
         print(&text(&summary, what))?;
     }
@@ -974,10 +952,7 @@ fn report(done: Done, what: &str, switches: &Switches) -> Result<(), Failure> {
 /// Prints a dry run's plan; fails only when `--expect-digest` differs.
 fn report_plan(plan: PlanShown, what: &str, switches: &Switches) -> Result<(), Failure> {
     if switches.json {
-        let mut json = serde_json::to_string_pretty(&plan)
-            .map_err(|error| Failure::Error(format!("cannot write the plan: {error}")))?;
-        json.push('\n');
-        print(&json)?;
+        print_pretty(&plan, "plan")?;
     } else {
         let mut out = format!(
             "Would run {what} on {} host{}, {} at a time (nothing was connected to):\n",

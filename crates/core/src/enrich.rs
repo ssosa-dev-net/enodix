@@ -4,11 +4,11 @@
 //! A [`crate::job::JobStep::Enrich`] job runs the script the app ships in
 //! its Python package (`python -m enodix.enrich`, [`ENRICH_MODULE`]) as a
 //! script job. Pre-flight keeps the hosts it can reach: SSH, a platform
-//! definition with a NAPALM driver ([`napalm_driver`]), a stored credential
-//! profile, no jump host. The script asks NAPALM for each host's facts
-//! with the host's own login and writes them to the file
-//! [`FACTS_VARIABLE`] names ([`FACTS_FORMAT`]); the job reads that file
-//! when the script ends and keeps the [`CollectedFacts`] with the run.
+//! definition with a NAPALM driver that checks the host key
+//! ([`napalm_driver`]), a stored credential profile, no jump host. The
+//! script asks NAPALM for each host's facts with the host's own login and
+//! writes them to the file [`FACTS_VARIABLE`] names ([`FACTS_FORMAT`]); the
+//! job reads that file when the script ends and keeps the [`CollectedFacts`] with the run.
 //!
 //! Nothing is written until the user applies a [`preview`]: per host, what
 //! the device reports that the host does not have yet ([`ChangeKind::New`])
@@ -18,7 +18,7 @@
 //! failed. Vendor, model and serial number are the host's built-in fields;
 //! the OS version goes to the custom field [`OS_VERSION_FIELD`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -42,27 +42,46 @@ pub const OS_VERSION_FIELD: &str = "os_version";
 /// What a step of this kind is called, for the user.
 pub const ENRICH_TITLE: &str = "Fill in from devices";
 
-/// NAPALM's own drivers, in the order they are preferred when a platform
-/// definition answers to several (`nxos_ssh` before `nxos`, which needs
-/// NX-API).
-pub const NAPALM_DRIVERS: &[&str] = &[
-    "ios",
-    "eos",
-    "junos",
-    "nxos_ssh",
-    "nxos",
-    "iosxr",
-    "iosxr_netconf",
+/// NAPALM's own drivers by the names a platform definition answers to, in
+/// the order they are preferred when it answers to several, each with the
+/// driver that is used: `nxos` over NX-API does not check the host key, and
+/// `nxos_ssh` asks the same devices over SSH.
+const NAPALM_DRIVERS: &[(&str, &str)] = &[
+    ("ios", "ios"),
+    ("eos", "eos"),
+    ("nxos_ssh", "nxos_ssh"),
+    ("nxos", "nxos_ssh"),
+    ("iosxr", "iosxr"),
+    ("junos", "junos"),
+    ("iosxr_netconf", "iosxr_netconf"),
 ];
 
-/// The NAPALM driver for hosts of `definition`: the first of
-/// [`NAPALM_DRIVERS`] that the definition is called or answers to (ignoring
-/// case). `None`: NAPALM cannot fetch its facts.
-pub fn napalm_driver(definition: &PlatformDefinition) -> Option<&'static str> {
-    NAPALM_DRIVERS
+/// Those that go through Netmiko, which checks the device's host key against
+/// the keys the app trusts. The script refuses the others too
+/// (`CHECKING_DRIVERS` in `python/enodix/enrich.py`).
+const CHECKING_DRIVERS: &[&str] = &["ios", "eos", "nxos_ssh", "iosxr"];
+
+/// Why NAPALM does not fetch the facts of a platform's hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoDriver {
+    /// NAPALM has no driver for it.
+    None,
+    /// This one does not check the device's host key, so it gets no login.
+    ChecksNoKey(&'static str),
+}
+
+/// The NAPALM driver for hosts of `definition`: the first that the
+/// definition is called or answers to (ignoring case).
+pub fn napalm_driver(definition: &PlatformDefinition) -> Result<&'static str, NoDriver> {
+    let (_, driver) = NAPALM_DRIVERS
         .iter()
-        .copied()
-        .find(|driver| definition.is_named(driver) || definition.answers_to(driver))
+        .find(|(name, _)| definition.is_named(name) || definition.answers_to(name))
+        .ok_or(NoDriver::None)?;
+    if CHECKING_DRIVERS.contains(driver) {
+        Ok(driver)
+    } else {
+        Err(NoDriver::ChecksNoKey(driver))
+    }
 }
 
 /// One of the fields enrichment fills.
@@ -478,6 +497,7 @@ pub fn apply(
         reason,
     };
 
+    let replace: HashSet<&HostId> = replace.iter().collect();
     let mut writes = Vec::new();
     // (preview host, fields written, fields kept), for the hosts written.
     let mut written = Vec::new();

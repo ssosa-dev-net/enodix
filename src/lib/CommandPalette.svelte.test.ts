@@ -200,3 +200,31 @@ test("the selected host's menu is in the palette, files only over SSH", () => {
   );
   expect(listed("telnet").map(({ id }) => id)).not.toContain("item-files");
 });
+
+test("the chosen host stays chosen when the workspace changes on disk", async () => {
+  const { shell, onconnect, press, close } = openPalette();
+  const hit = (id: string) => ({ id, name: id, address: "", matches: [] });
+  let found = ["a.yaml", "b.yaml", "c.yaml"];
+  shell.answer("workspace_search", () => ({
+    hits: found.map(hit),
+    total: found.length,
+  }));
+  const field = document.querySelector<HTMLInputElement>(
+    "[name=palette-query]",
+  )!;
+  field.value = "yaml";
+  field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  flushSync();
+  await settle();
+  await press("ArrowDown");
+  found = ["0.yaml", "a.yaml", "b.yaml", "c.yaml"];
+  inventory.workspace = workspaceView(
+    "/ws",
+    found.map((id) => ({ id })),
+  );
+  flushSync();
+  await settle();
+  await press("Enter");
+  expect(onconnect.mock.calls[0][0].id).toBe("b.yaml");
+  close();
+});

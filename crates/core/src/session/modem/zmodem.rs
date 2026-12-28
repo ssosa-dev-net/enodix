@@ -166,33 +166,11 @@ impl Crc {
     }
 }
 
-const fn crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut index = 0;
-    while index < 256 {
-        let mut crc = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        table[index] = crc;
-        index += 1;
-    }
-    table
-}
-
-static CRC32_TABLE: [u32; 256] = crc32_table();
-
 /// CRC-32 (IEEE 802.3), as ZMODEM's 32-bit frames carry it.
 pub(super) fn crc32(bytes: &[u8]) -> u32 {
-    !bytes.iter().fold(u32::MAX, |crc, &byte| {
-        CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8)
-    })
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    crc.sum()
 }
 
 // Writing frames.
@@ -978,15 +956,11 @@ impl Sender {
     /// Offers the first file left, or ends the batch.
     fn next_file(&mut self, transfer: &mut Transfer, now: Instant) {
         if let Some(file) = self.files.first() {
-            transfer.status.file = Some(file.name.clone());
-            transfer.status.file_size = Some(file.size);
-            transfer.status.file_bytes = 0;
+            transfer.now_at(Some(file.name.clone()), Some(file.size), 0);
             transfer.changed = true;
             self.offer_file(transfer, now);
         } else {
-            transfer.status.file = None;
-            transfer.status.file_size = None;
-            transfer.status.file_bytes = 0;
+            transfer.now_at(None, None, 0);
             transfer.changed = true;
             self.phase = SendPhase::Fin;
             transfer.send(&hex_header(Header::at(ZFIN, 0)));
@@ -1304,8 +1278,9 @@ enum ReceivePhase {
     /// Receiving a file: waiting for ZDATA at the position, its data, or
     /// ZEOF.
     File,
-    /// ZFIN answered; waiting for the sender's "OO".
-    Closing { said: u8 },
+    /// ZFIN answered; waiting for the sender's "OO", of which `said` came.
+    /// Before it comes the line end of its ZFIN, `skipped` so far.
+    Closing { said: u8, skipped: u8 },
     /// A file offered and held while the user is asked
     /// ([`TransferQuestion`]), since then: the device is kept offering it
     /// (ZRINIT, to which `sz` says its ZFILE again).
@@ -1399,17 +1374,26 @@ impl Receiver {
     }
 
     pub(super) fn byte(&mut self, transfer: &mut Transfer, byte: u8, now: Instant) {
-        if let ReceivePhase::Closing { said } = self.phase {
-            if byte == b'O' {
-                if said == 1 {
-                    return transfer.end(TransferState::Done);
+        if let ReceivePhase::Closing { said, skipped } = self.phase {
+            match byte {
+                b'O' if said == 1 => return transfer.end(TransferState::Done),
+                b'O' => self.phase = ReceivePhase::Closing { said: 1, skipped },
+                b'\r' | 0x8d | b'\n' | 0x8a | XON if said == 0 && skipped < 3 => {
+                    self.phase = ReceivePhase::Closing {
+                        said,
+                        skipped: skipped + 1,
+                    };
                 }
-                self.phase = ReceivePhase::Closing { said: said + 1 };
-                return;
+                // Not the sender's goodbye: the terminal's, from here on.
+                _ => {
+                    if said == 1 {
+                        transfer.leftover.push(b'O');
+                    }
+                    transfer.leftover.push(byte);
+                    transfer.end(TransferState::Done);
+                }
             }
-            // Not the sender's goodbye: the terminal's, from here on.
-            transfer.leftover.push(byte);
-            return transfer.end(TransferState::Done);
+            return;
         }
         match self.decoder.feed(byte) {
             Some(Event::Header(header)) => self.header(transfer, header, now),
@@ -1477,7 +1461,10 @@ impl Receiver {
                     transfer.changed = true;
                 }
                 transfer.send(&hex_header(Header::at(ZFIN, 0)));
-                self.phase = ReceivePhase::Closing { said: 0 };
+                self.phase = ReceivePhase::Closing {
+                    said: 0,
+                    skipped: 0,
+                };
                 transfer.deadline = now + OVER_AND_OUT.min(transfer.timeouts.reply);
             }
             ZCOMMAND => {
@@ -1623,9 +1610,7 @@ impl Receiver {
             }
         };
         transfer.running();
-        transfer.status.file = Some(name);
-        transfer.status.file_size = size;
-        transfer.status.file_bytes = incoming.written;
+        transfer.now_at(Some(name), size, incoming.written);
         transfer.changed = true;
         let position = incoming.written;
         self.current = Some(incoming);
@@ -1686,9 +1671,7 @@ impl Receiver {
             transfer.skip(format!(
                 "{name}: shorter than the device said ({written} of {size} bytes); {what}"
             ));
-            transfer.status.file = None;
-            transfer.status.file_size = None;
-            transfer.status.file_bytes = 0;
+            transfer.now_at(None, None, 0);
             self.phase = ReceivePhase::Init;
             self.asking_since = now;
             return self.ask(transfer, now);
@@ -1697,9 +1680,7 @@ impl Receiver {
             Ok(path) => {
                 transfer.status.saved.push(path);
                 transfer.status.files_done += 1;
-                transfer.status.file = None;
-                transfer.status.file_size = None;
-                transfer.status.file_bytes = 0;
+                transfer.now_at(None, None, 0);
                 transfer.changed = true;
             }
             Err(reason) => return transfer.fail(reason),

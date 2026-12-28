@@ -49,7 +49,7 @@ use super::local;
 use super::ssh::{open_jump_chain, JumpConnections};
 use super::{
     AgentKeyChoice, CloseReason, HostKeyDecision, HostKeyQuestion, JumpHost, Link, LocalTarget,
-    OpenError, QuestionId, Unread, UnreadLimits,
+    OpenError, Unread, UnreadLimits,
 };
 use crate::known_hosts::{HostKey, KnownHosts};
 
@@ -258,7 +258,7 @@ async fn query(program: &Path, what: &str, limit: Duration) -> Result<String, St
     #[cfg(windows)]
     {
         // No console window flashing up.
-        command.creation_flags(0x0800_0000);
+        command.creation_flags(crate::process::NO_WINDOW);
     }
     let output = match tokio::time::timeout(limit, command.output()).await {
         Ok(Ok(output)) => output,
@@ -1292,23 +1292,14 @@ async fn prepare(
                     return Err(revoked_message());
                 }
                 let question = HostKeyQuestion {
-                    id: QuestionId::default(),
-                    host: host.host.clone(),
-                    port: host.port,
-                    key: HostKey::of(&key),
-                    stored: Vec::new(),
                     // The fetch writes a certificate's key only when the
                     // authorities do not vouch for it; which of the two the
                     // device presented is not known here.
                     certificate: None,
-                    moved: None,
                     unvouched: !authorities.is_empty(),
                     cannot_remember: crate::known_hosts::not_rememberable(&host.host)
                         .map(Into::into),
-                    ca_file: None,
-                    tls: None,
-                    proxy_command: None,
-                    anti_idle: None,
+                    ..HostKeyQuestion::about(&host.host, host.port, HostKey::of(&key))
                 };
                 let decision = tokio::select! {
                     decision = asker.ask(question) => decision,
@@ -1396,7 +1387,7 @@ async fn scan(
     {
         use std::os::windows::process::CommandExt;
         // No console window flashing up.
-        process.creation_flags(0x0800_0000);
+        process.creation_flags(crate::process::NO_WINDOW);
     }
     let Ok(child) = process.spawn() else {
         return Scanned::Nothing;

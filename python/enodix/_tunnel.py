@@ -34,10 +34,10 @@ from ._cli import (
     CLI_NAME,
     END_OF_OPTIONS,
     FORMAT,
-    CliFailed,
     EnodixError,
     approval_line,
     compare_version,
+    failure,
     find_cli,
     in_a_job,
     keep_approval,
@@ -136,9 +136,7 @@ class Tunnels:
             status = self._process.wait()
             reader.join(10)
             reason = "\n".join(self._early or []).strip()
-            prefix = f"{CLI_NAME}: error: "
-            said = " ".join(part.removeprefix(prefix) for part in reason.splitlines())
-            raise CliFailed(said or f"it exited with status {status}", status, reason)
+            raise failure(reason, status)
         with self._early_lock:
             early, self._early = self._early or [], None
         for text in early:

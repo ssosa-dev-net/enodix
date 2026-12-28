@@ -49,6 +49,7 @@ import {
   showSideView,
   startApp,
   still,
+  typeKeys,
   until,
   workspace,
 } from "./helpers.mjs";
@@ -424,6 +425,10 @@ export async function vault({ app, devtools, evaluate, step }) {
   );
   if (!named.toLowerCase().includes("enodix-cli.exe"))
     fail(`the question names ${JSON.stringify(named)}`);
+  // Like every question card it takes no answer at first (#350).
+  await until("the question takes an answer", () =>
+    shown("[data-agent-question-allow]:not(:disabled)"),
+  );
   await mouseClick(again, "[data-agent-question-allow]");
   const unlocked = await asking;
   if (await shown("[data-agent-question]"))
@@ -578,20 +583,7 @@ export async function lockWhileRunning({ current, step }) {
     evaluate(
       `document.querySelector("${SHOWN_SESSION} [role=status]")?.textContent ?? ""`,
     );
-  const type = async (keys) => {
-    for (const char of keys) {
-      const key =
-        char === "\r"
-          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
-          : { key: char };
-      await devtools.send("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        text: char,
-        ...key,
-      });
-      await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    }
-  };
+  const type = (keys) => typeKeys(devtools, keys);
   const giveMaster = (card) =>
     evaluate(`(() => {
       const input = document.querySelector(${JSON.stringify(`${card} [name=vault-unlock-card-password]`)});
@@ -760,19 +752,9 @@ export async function lockWhileRunning({ current, step }) {
 
 const NEW_MASTER_PASSWORD = "smoke n3w master password";
 
-/**
- * Vault upkeep (#39), on the unlocked app `current`: the master password is
- * changed (a wrong current one refused), and after a restart only the new
- * one unlocks; the vault is turned off (the file goes) and the next start
- * has no unlock screen; then, turned on again and restarted, "start over"
- * from the unlock screen (its warning, Keep, then confirmed) deletes the
- * vault and the app opens with the keychain. Resolves to the last page.
- */
-export async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
-  let page = current;
-  const ev = (expression) => page.evaluate(expression);
-  // The page changes with each restart; the mouse follows it.
-  Object.defineProperty(ev, "devtools", { get: () => page.devtools });
+/** How the page `ev` evaluates in is asked, clicked and filled in; `ev` may
+ * go on to another page meanwhile. */
+function pageOf(ev) {
   const shown = (selector) =>
     ev(`!!document.querySelector(${JSON.stringify(selector)})`);
   const clickOn = (selector) => mouseClick(ev, selector);
@@ -792,6 +774,23 @@ export async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
       form.requestSubmit();
     })()`);
   const closeDialog = () => closePreferences(ev);
+  return { shown, clickOn, textOf, fillForm, closeDialog };
+}
+
+/**
+ * Vault upkeep (#39), on the unlocked app `current`: the master password is
+ * changed (a wrong current one refused), and after a restart only the new
+ * one unlocks; the vault is turned off (the file goes) and the next start
+ * has no unlock screen; then, turned on again and restarted, "start over"
+ * from the unlock screen (its warning, Keep, then confirmed) deletes the
+ * vault and the app opens with the keychain. Resolves to the last page.
+ */
+export async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
+  let page = current;
+  const ev = (expression) => page.evaluate(expression);
+  // The page changes with each restart; the mouse follows it.
+  Object.defineProperty(ev, "devtools", { get: () => page.devtools });
+  const { shown, clickOn, textOf, fillForm, closeDialog } = pageOf(ev);
   const openSecurity = async (status) => {
     await clickOn("[data-open-preferences]");
     await until(`the vault ${status} in Preferences`, () =>
@@ -1146,25 +1145,7 @@ export async function noKeychain({ current, vaultFile, step }) {
     ENODIX_CREDENTIAL_STORE: "none",
   });
   const ev = page.evaluate;
-  const shown = (selector) =>
-    ev(`!!document.querySelector(${JSON.stringify(selector)})`);
-  const clickOn = (selector) => mouseClick(ev, selector);
-  const textOf = (selector) =>
-    ev(
-      `document.querySelector(${JSON.stringify(selector)})?.textContent ?? ""`,
-    );
-  const fillForm = (fields, form) =>
-    ev(`(() => {
-      const fields = ${JSON.stringify(fields)};
-      const form = document.querySelector(${JSON.stringify(form)});
-      for (const [name, value] of Object.entries(fields)) {
-        const input = form.querySelector("[name=" + name + "]");
-        input.value = value;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-      form.requestSubmit();
-    })()`);
-  const closeDialog = () => closePreferences(ev);
+  const { shown, clickOn, textOf, fillForm, closeDialog } = pageOf(ev);
   const profilesDialog = CREDENTIALS;
 
   await until("the workspace without a keychain", () =>

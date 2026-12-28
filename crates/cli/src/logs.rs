@@ -28,7 +28,9 @@ use enodix_core::workspace::Workspace;
 use serde_json::json;
 
 use crate::credentials::{data_folder, local_folder, PRODUCT};
-use crate::{option_and_value, option_value, print, unknown_option, Failure, END_OF_OPTIONS, NAME};
+use crate::{
+    option_and_value, option_value, print, set_once, unknown_option, Failure, END_OF_OPTIONS, NAME,
+};
 
 const EXPECT: &str = "--expect";
 
@@ -186,9 +188,7 @@ fn check(args: &[String]) -> Result<(), Failure> {
                         "{EXPECT} takes the 64 hexadecimal digits of an entry's hash, not {hash:?}"
                     )));
                 }
-                if expect.replace(hash).is_some() {
-                    return Err(Failure::Usage(format!("{EXPECT} given twice")));
-                }
+                set_once(&mut expect, EXPECT, hash)?;
             }
             ("--json", None) => as_json = true,
             ("--copy", None) => copy = true,

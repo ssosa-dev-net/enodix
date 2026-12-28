@@ -347,6 +347,13 @@ def run(args: Sequence[str], stdin: Optional[bytes] = None) -> Any:
     return _run(args, stdin)
 
 
+def failure(reason: str, status: int) -> CliFailed:
+    """What the binary's ``reason`` and exit status are raised as."""
+    prefix = f"{CLI_NAME}: error: "
+    said = " ".join(line.removeprefix(prefix) for line in reason.splitlines())
+    return CliFailed(said or f"it exited with status {status}", status, reason)
+
+
 def _run(args: Sequence[str], stdin: Optional[bytes] = None) -> Any:
     cli = find_cli()
     compare_version(cli)
@@ -364,10 +371,7 @@ def _run(args: Sequence[str], stdin: Optional[bytes] = None) -> Any:
         raise EnodixError(f"cannot start {cli}: {error}") from error
     reason = done.stderr.decode("utf-8", errors="replace").strip()
     if done.returncode != 0:
-        prefix = f"{CLI_NAME}: error: "
-        lines = [line.removeprefix(prefix) for line in reason.splitlines()]
-        said = " ".join(lines) or f"it exited with status {done.returncode}"
-        raise CliFailed(said, done.returncode, reason)
+        raise failure(reason, done.returncode)
     try:
         answer = json.loads(done.stdout.decode("utf-8"))
     except ValueError as error:

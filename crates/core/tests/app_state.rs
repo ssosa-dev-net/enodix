@@ -215,10 +215,34 @@ fn a_damaged_state_file_is_kept_aside_rather_than_written_over() {
     state.remember(Path::new("/srv/acme"));
     state.save(data.path()).unwrap();
 
-    assert_eq!(
-        fs::read_to_string(data.path().join("state.yaml.damaged")).unwrap(),
-        "workspaces: [\n"
-    );
+    let kept: Vec<PathBuf> = fs::read_dir(data.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("state.yaml.damaged-")
+        })
+        .collect();
+    let [kept] = &kept[..] else {
+        panic!("{kept:?}");
+    };
+    assert_eq!(fs::read_to_string(kept).unwrap(), "workspaces: [\n");
+}
+
+/// A file that is there but cannot be read (here a link to itself) is not
+/// taken for an empty list by whoever saves it again.
+#[cfg(unix)]
+#[test]
+fn a_state_file_that_cannot_be_read_now_is_an_error_to_change() {
+    let data = TempDir::new().unwrap();
+    let file = data.path().join("state.yaml");
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+
+    let error = AppState::try_load(data.path()).unwrap_err();
+
+    assert!(error.to_string().contains("state.yaml"), "{error}");
+    assert_eq!(AppState::load(data.path()), AppState::default());
+    assert!(fs::symlink_metadata(&file).unwrap().is_symlink());
 }
 
 #[test]

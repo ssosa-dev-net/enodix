@@ -18,7 +18,8 @@ use enodix_core::credentials::{
 };
 use enodix_core::enrich::{
     self, napalm_driver, ChangeKind, CollectedFacts, CollectedHost, DeviceFacts, EnrichError,
-    EnrichField, EnrichPreview, PreviewOutcome, ENRICH_TITLE, FACTS_VARIABLE, OS_VERSION_FIELD,
+    EnrichField, EnrichPreview, NoDriver, PreviewOutcome, ENRICH_TITLE, FACTS_VARIABLE,
+    OS_VERSION_FIELD,
 };
 use enodix_core::job::results::{RunSkipped, RunStore};
 use enodix_core::job::script::ScriptTargets;
@@ -205,13 +206,27 @@ fn the_napalm_driver_comes_from_the_platform_definition() {
             .definition();
         napalm_driver(&definition)
     };
-    assert_eq!(driver("eos"), Some("eos"));
-    assert_eq!(driver("ios"), Some("ios"));
-    assert_eq!(driver("junos"), Some("junos"));
+    assert_eq!(driver("eos"), Ok("eos"));
+    assert_eq!(driver("ios"), Ok("ios"));
+    assert_eq!(driver("junos"), Err(NoDriver::ChecksNoKey("junos")));
     // NX-OS answers to both; the SSH one needs no NX-API.
-    assert_eq!(driver("nxos"), Some("nxos_ssh"));
-    assert_eq!(driver("srlinux"), None);
-    assert_eq!(driver("frr"), None);
+    assert_eq!(driver("nxos"), Ok("nxos_ssh"));
+    assert_eq!(driver("srlinux"), Err(NoDriver::None));
+    assert_eq!(driver("frr"), Err(NoDriver::None));
+
+    // Definitions of the workspace, by NAPALM's names alone.
+    let own = |name: &str| {
+        let mut definition = BUILT_IN_PLATFORMS[0].definition();
+        definition.name = name.into();
+        definition.other_names = Vec::new();
+        napalm_driver(&definition)
+    };
+    assert_eq!(own("nxos"), Ok("nxos_ssh"));
+    assert_eq!(own("IOSXR"), Ok("iosxr"));
+    assert_eq!(
+        own("iosxr_netconf"),
+        Err(NoDriver::ChecksNoKey("iosxr_netconf"))
+    );
 }
 
 #[test]
@@ -292,6 +307,34 @@ fn pre_flight_keeps_the_hosts_napalm_can_reach_with_their_own_profile() {
         "{reasons:?}"
     );
     assert_eq!(reasons[2], ("Other/np.yaml", &SkipReason::NoProfile));
+}
+
+#[test]
+fn a_host_whose_driver_checks_no_host_key_is_left_out_and_told_why() {
+    let temp = TempDir::new().unwrap();
+    let mut workspace = workspace(&temp);
+    fs::write(
+        workspace.root().join("Site/m1.yaml"),
+        "address: 192.0.2.40\nplatform: junos\ncredential_profile: lab\n",
+    )
+    .unwrap();
+    workspace.refresh().unwrap();
+    let plan = plan(&workspace, &site());
+    let skipped = plan
+        .skipped
+        .iter()
+        .find(|host| host.id.as_str() == "Site/m1.yaml")
+        .expect("m1 is left out");
+    assert_eq!(
+        skipped.reason,
+        SkipReason::UncheckedNapalmDriver {
+            platform: "junos".into(),
+            driver: "junos".into()
+        }
+    );
+    assert!(skipped
+        .message
+        .contains("does not check the device's host key"));
 }
 
 #[test]

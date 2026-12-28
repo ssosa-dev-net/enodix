@@ -175,23 +175,44 @@
     const typed = query;
     void inventory.workspace;
     let stale = false;
+    /** Shows an answer. To a query answered before, asked again as the
+     * workspace changed, the line stays on what it was on. */
+    const put = (found: () => void) => {
+      const again = answered === typed;
+      const chosen = () => snippetHits?.[active]?.name ?? hits[active]?.id;
+      const on = again ? chosen() : undefined;
+      if (again && on === undefined) keepCommand();
+      found();
+      if (on === undefined) return;
+      const at = snippetHits
+        ? snippetHits.findIndex(({ name }) => name === on)
+        : hits.findIndex(({ id }) => id === on);
+      active = Math.max(at, 0);
+    };
     const search = typed.startsWith(SNIPPET_PREFIX)
       ? findSnippets(typed.slice(SNIPPET_PREFIX.length)).then((found) => {
           if (stale) return;
-          snippetHits = found.slice(0, LIMIT);
-          results = null;
+          put(() => {
+            snippetHits = found.slice(0, LIMIT);
+            results = null;
+          });
         })
       : searchHosts(typed, LIMIT).then((found) => {
           if (stale) return;
-          results = found;
-          snippetHits = null;
+          put(() => {
+            results = found;
+            snippetHits = null;
+          });
         });
     search
       .then(() => {
         if (stale) return;
         // The hosts it opens on did not wait for the core: a line chosen
         // there meanwhile stays.
-        if (answered !== null || recent.length === 0 || typed.trim() !== "") {
+        if (
+          answered !== typed &&
+          (answered !== null || recent.length === 0 || typed.trim() !== "")
+        ) {
           active = 0;
           onCommand = null;
         }

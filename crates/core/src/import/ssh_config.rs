@@ -53,8 +53,8 @@ use serde::Serialize;
 
 use super::{
     cap_reason, existing_hosts, profiles_to_set_up_by, settle_entries, write_planned,
-    ExistingProfile, ImportReport, ImportedHost, JumpEntry, Planned, PreviewOutcome, ProfileChoice,
-    ProfileLogin, ProposedProfile, ReportEntry, SettleEntry,
+    ExistingProfile, ImportReport, ImportedHost, Planned, PreviewEntry, PreviewOutcome,
+    ProfileChoice, ProfileLogin, ProposedProfile, ReportEntry,
 };
 use crate::names;
 use crate::session::PortForward;
@@ -570,12 +570,7 @@ fn label(path: &Path, ssh_dir: &Path) -> String {
 fn read_text(path: &Path) -> Result<String, String> {
     let io = |error: std::io::Error| super::read_reason(&error);
     let size = std::fs::metadata(path).map_err(io)?.len();
-    if size > MAX_FILE_BYTES {
-        return Err(format!(
-            "not read: the file is larger than {} MiB",
-            MAX_FILE_BYTES / (1024 * 1024)
-        ));
-    }
+    super::check_size(size, MAX_FILE_BYTES).map_err(|reason| format!("not read: {reason}"))?;
     let bytes = std::fs::read(path).map_err(io)?;
     super::sessions::decode_text(&bytes).ok_or_else(|| "not read: it is not a text file".into())
 }
@@ -916,52 +911,33 @@ pub struct SshConfigPreviewHost {
     pub note: Option<String>,
 }
 
-impl JumpEntry for SshConfigPreviewHost {
+impl PreviewEntry for SshConfigPreviewHost {
+    fn line(&self) -> Option<usize> {
+        self.line
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
 
-    fn id(&self) -> Option<HostId> {
-        match (&self.outcome, &self.host) {
-            (PreviewOutcome::Create { id } | PreviewOutcome::Exists { id }, Some(_)) => {
-                Some(id.clone())
-            }
-            _ => None,
-        }
+    fn outcome(&self) -> &PreviewOutcome {
+        &self.outcome
     }
 
-    fn jump_host(&mut self) -> Option<&mut Option<String>> {
-        self.host.as_mut().map(|host| &mut host.settings.jump_host)
+    fn host(&self) -> Option<&ImportedHost> {
+        self.host.as_ref()
     }
 
-    fn fail(&mut self, reason: String) {
-        self.outcome = PreviewOutcome::Fail { reason };
-        self.host = None;
+    fn result_mut(&mut self) -> (&mut PreviewOutcome, &mut Option<ImportedHost>) {
+        (&mut self.outcome, &mut self.host)
     }
-}
 
-impl SettleEntry for SshConfigPreviewHost {
     fn username(&self) -> Option<&str> {
         self.username.as_deref()
     }
 
     fn login(&self) -> Option<ProfileLogin> {
         self.login.clone()
-    }
-
-    fn imported(&self) -> bool {
-        self.host.is_some()
-    }
-
-    fn set_profile(&mut self, name: &str) {
-        if let Some(host) = &mut self.host {
-            host.settings.credential_profile = Some(name.to_string());
-        }
-    }
-
-    fn fail_profile(&mut self, reason: String) {
-        self.outcome = PreviewOutcome::Fail { reason };
-        self.host = None;
     }
 }
 
@@ -1028,16 +1004,7 @@ impl SshConfigImport {
             files: preview.included.clone(),
             ..ImportReport::default()
         };
-        let planned: Vec<Planned<'_>> = preview
-            .hosts
-            .iter()
-            .map(|host| Planned {
-                line: host.line,
-                name: &host.name,
-                outcome: &host.outcome,
-                host: host.host.as_ref(),
-            })
-            .collect();
+        let planned: Vec<Planned<'_>> = preview.hosts.iter().map(PreviewEntry::planned).collect();
         write_planned(workspace, &planned, replace, &mut report);
         let written: HashSet<HostId> = report
             .created
@@ -1051,9 +1018,7 @@ impl SshConfigImport {
                     host.id(),
                     host.username.as_deref(),
                     host.login.as_ref(),
-                    host.host
-                        .as_ref()
-                        .and_then(|host| host.settings.credential_profile.as_deref()),
+                    host.profile(),
                 )
             }),
             &written,

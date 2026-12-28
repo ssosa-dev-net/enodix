@@ -140,7 +140,7 @@
     noPageZoom,
   } from "./lib/windowStart.svelte";
   import SlotQuestions from "./lib/SlotQuestions.svelte";
-  import { tabStepKey, zoomKey } from "./lib/keyBindings";
+  import { tabStepKey, typedLetter, zoomKey } from "./lib/keyBindings";
 
   /** A tab's session: how its terminal takes it, and the app's record. */
   interface WindowSession {
@@ -691,7 +691,9 @@
 
   // A session that ends while its closing waits needs no confirmation.
   $effect(() => {
-    if (closing !== null && tabState(closing) === "disconnected")
+    // It can also leave this window meanwhile.
+    if (closing !== null && !placement.has(closing)) closing = null;
+    else if (closing !== null && tabState(closing) === "disconnected")
       confirmClose();
   });
 
@@ -817,15 +819,13 @@
         await takeBackAll();
         return [...openTabs];
       }
-      try {
-        const shown = await dockAll(given.map((each) => each.docking));
-        if (shown) adopt(shown);
-        return left;
-      } catch (reason) {
-        await takeBackAll();
-        error = `The sessions could not dock back: ${reason}`;
-        return [...openTabs];
-      }
+      const shown = await dockAll(given.map((each) => each.docking));
+      if (shown) adopt(shown);
+      return left;
+    } catch (reason) {
+      await takeBackAll();
+      error = `The sessions could not dock back: ${reason}`;
+      return [...openTabs];
     } finally {
       moving = false;
     }
@@ -928,7 +928,11 @@
   function windowQuestionOf(tab: TabId): string | null {
     if (asking?.tab === tab)
       return "Not while the snippet's variables are asked";
-    if (groupPasteQuestion?.tab === tab || joining?.tab === tab)
+    if (
+      groupPasteQuestion?.tab === tab ||
+      joining?.tab === tab ||
+      closing === tab
+    )
       return "Not while a question about the session is open";
     return null;
   }
@@ -1358,9 +1362,7 @@
   /** The window's shortcuts, as the main window's for its tabs. */
   function shortcut(event: KeyboardEvent): (() => void) | null {
     if (!event.ctrlKey || event.altKey || event.metaKey) return null;
-    const letter = (key: string) =>
-      event.code === `Key${key}` ||
-      event.key.toLowerCase() === key.toLowerCase();
+    const letter = (name: string) => typedLetter(event, name);
     const zoom = zoomKey(event);
     if (zoom) return () => void zoomFont(zoom);
     if (
@@ -1372,7 +1374,7 @@
     )
       return null;
     const tab = activeTab;
-    if (!event.shiftKey && letter("K")) return () => void openPalette();
+    if (!event.shiftKey && letter("k")) return () => void openPalette();
     const step = tabStepKey(event);
     if (step?.moves)
       return tab === null
@@ -1386,12 +1388,12 @@
     if (step)
       return () =>
         void edit({ kind: step.forward ? "nextTab" : "previousTab" });
-    if (event.shiftKey && letter("W"))
+    if (event.shiftKey && letter("w"))
       return tab === null ? null : () => closeTab(tab);
-    if (event.shiftKey && letter("M"))
+    if (event.shiftKey && letter("m"))
       return tab === null ? null : () => void toggleGroup(tab);
     // A refused dock says nothing (the menu entry gives the reason).
-    if (event.shiftKey && letter("N"))
+    if (event.shiftKey && letter("n"))
       return tab === null ? null : () => void dock(tab);
     return null;
   }

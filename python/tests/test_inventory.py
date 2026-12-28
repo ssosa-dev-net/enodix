@@ -126,6 +126,25 @@ class Inventories(BridgeTest):
 
         self.assertEqual(list(self.load(hosts="bastion.yaml").hosts), ["bastion.yaml"])
 
+    def test_no_host_named_is_an_error_not_every_host(self) -> None:
+        root = self.workspace.root
+        for none in ([], (), iter(())):
+            with self.subTest(hosts=none):
+                with self.assertRaisesRegex(ValueError, "names no host"):
+                    enodix.inventory(root, hosts=none)
+        with self.assertRaisesRegex(ValueError, "names no host"):
+            enodix.tunnels(root, hosts=[])
+        self.assertEqual(enodix.host_credentials(root, []), {})
+        self.assertGreater(len(enodix.inventory(root, hosts=None)["hosts"]), 1)
+
+    def test_hosts_given_as_a_generator_limit_the_tunnels_too(self) -> None:
+        behind = "Madrid/core-r1.yaml"
+        with mock.patch.object(enodix.nornir, "tunnels", side_effect=enodix.EnodixError("not here")) as tunnels:
+            with mock.patch.object(enodix.nornir, "_logins", return_value={}):
+                inventory = self.load(hosts=(host for host in [behind]))
+        self.assertEqual(list(inventory.hosts), [behind])
+        self.assertEqual(tunnels.call_args.kwargs["hosts"], [behind])
+
     def test_unknown_limits_and_workspaces_are_errors(self) -> None:
         with self.assertRaises(enodix.CliFailed) as raised:
             self.load(folder="Lisbon")

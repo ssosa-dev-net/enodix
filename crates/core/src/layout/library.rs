@@ -27,40 +27,20 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::placement::WindowPlace;
 use super::{SavedLayout, SavedNode, SavedTab, SavedWindow, SavedWindows};
+use crate::settings_file::{self, unique};
 
 /// The format this version writes.
 pub const VERSION: u64 = 1;
 
-/// Distinguishes the files one copy of the app writes or moves aside.
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// A name no other file of this folder has: the copy of the app, the time
-/// and a count, so that two copies running at once never share one.
-fn unique() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_millis())
-        .unwrap_or_default();
-    format!(
-        "{}-{millis}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
 /// The file, in the settings folder.
 pub const FILE_NAME: &str = "layouts.json";
-/// A file that is no JSON is moved to this name, then a unique suffix.
-const DAMAGED_FILE_NAME: &str = "layouts.json.damaged";
 /// The longest name a layout is saved under, in characters.
 pub const MAX_NAME: usize = 80;
 
@@ -215,24 +195,13 @@ impl LayoutStore {
         self.file.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn load(&self) -> Library {
-        let path = self.folder.join(FILE_NAME);
-        let Ok(text) = fs::read_to_string(&path) else {
-            return Library::default();
-        };
-        match serde_json::from_str(&text)
-            .ok()
-            .and_then(Library::from_json)
-        {
-            Some(library) => library,
-            None => {
-                // Kept aside, under a name of its own: a later damaged file
-                // never replaces this copy.
-                let aside = format!("{DAMAGED_FILE_NAME}-{}", unique());
-                let _ = fs::rename(&path, self.folder.join(aside));
-                Library::default()
-            }
-        }
+    /// What the file holds; an error if it cannot be read, and then it must
+    /// not be written either.
+    fn load(&self) -> io::Result<Library> {
+        let library = settings_file::read(&self.folder, FILE_NAME, |text| {
+            serde_json::from_str(text).ok().and_then(Library::from_json)
+        })?;
+        Ok(library.unwrap_or_default())
     }
 
     fn save(&self, library: &mut Library) -> io::Result<()> {
@@ -260,9 +229,13 @@ impl LayoutStore {
         if looked() {
             return;
         }
+        // Not read now: looked for again the next time, or what this run
+        // saves would replace it unoffered.
+        let Ok(library) = self.load() else {
+            return;
+        };
         // One whose tabs cannot be read is nothing to offer.
-        let layout = self
-            .load()
+        let layout = library
             .last
             .get(workspace)
             .and_then(read_windows)
@@ -287,7 +260,7 @@ impl LayoutStore {
             return Ok(());
         }
         let _file = self.file();
-        let mut library = self.load();
+        let mut library = self.load()?;
         library
             .last
             .insert(workspace.to_string(), to_value(&saved)?);
@@ -323,7 +296,7 @@ impl LayoutStore {
             return Err(NamedError::Empty);
         }
         let _file = self.file();
-        let mut library = self.load();
+        let mut library = self.load().map_err(NamedError::Io)?;
         library
             .named
             .entry(workspace.to_string())
@@ -336,6 +309,7 @@ impl LayoutStore {
     pub fn names(&self, workspace: &str) -> Vec<String> {
         let _file = self.file();
         self.load()
+            .unwrap_or_default()
             .named
             .get(workspace)
             .map(|named| {
@@ -351,7 +325,7 @@ impl LayoutStore {
     /// The layout saved as `name`.
     pub fn named(&self, workspace: &str, name: &str) -> Option<SavedWindows> {
         let _file = self.file();
-        read_windows(self.load().named.get(workspace)?.get(name.trim())?)
+        read_windows(self.load().ok()?.named.get(workspace)?.get(name.trim())?)
     }
 
     /// Reads the layout saved as `name` ahead of [`Self::take_named`];
@@ -382,7 +356,7 @@ impl LayoutStore {
     /// Forgets the layout saved as `name`; whether there was one.
     pub fn delete_named(&self, workspace: &str, name: &str) -> io::Result<bool> {
         let _file = self.file();
-        let mut library = self.load();
+        let mut library = self.load()?;
         let removed = library
             .named
             .get_mut(workspace)

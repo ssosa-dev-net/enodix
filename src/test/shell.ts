@@ -53,6 +53,8 @@ export interface FakeShell {
  */
 const DEFAULTS: Record<string, Answer> = {
   forwards_list: () => [],
+  // No program asks for a login (#95).
+  credential_agent_questions: () => [],
   // No X11 (#687); a test gives the kind with `answer`.
   session_x11: () => null,
   // No forwards of the user's own (#126); a forward the core takes.

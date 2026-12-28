@@ -34,7 +34,7 @@ use enodix_core::preferences::Preferences;
 use enodix_core::workspace::{HostId, Workspace};
 use zeroize::Zeroize;
 
-use crate::{print, unknown_option, Failure, END_OF_OPTIONS, NAME};
+use crate::{confirmed, print, unknown_option, Failure, END_OF_OPTIONS, NAME};
 
 /// The option, before the command, that reads the approval from standard
 /// input and prints the one handed out (see the module).
@@ -318,15 +318,7 @@ pub fn secret(args: &[String]) -> Result<(), Failure> {
 /// Neither the running app nor the vault is asked: the vault is a file in
 /// the data folder, which goes with it.
 pub fn clear_keychain(args: &[String]) -> Result<(), Failure> {
-    let confirmed = match args {
-        [] => false,
-        [yes] if yes == "--yes" => true,
-        [yes, extra, ..] if yes == "--yes" => {
-            return Err(Failure::Usage(format!("unexpected argument {extra:?}")))
-        }
-        [option, ..] if option.starts_with('-') => return Err(unknown_option(option)),
-        [extra, ..] => return Err(Failure::Usage(format!("unexpected argument {extra:?}"))),
-    };
+    let confirmed = confirmed(args)?;
     if ScriptTargets::from_environment().is_some() {
         return Err(Failure::Error(
             "this runs for a script job, and removes no saved logins".into(),

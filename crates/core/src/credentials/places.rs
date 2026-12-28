@@ -40,7 +40,7 @@
 //! file that cannot be read is never overwritten; it approves no folder
 //! (every workspace with an identifier asks) and holds no address.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -401,10 +401,7 @@ pub fn logins_digest(workspace: &Workspace, changes: &[AddressChange]) -> String
             "no secret"
         });
     }
-    hash.finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::logging::hex(hash.finalize())
 }
 
 /// Whether a workspace may use the credential profiles stored under its
@@ -471,6 +468,28 @@ impl KeptHost {
             tls: sighting.place.tls,
             profile: sighting.profile,
             sighted: true,
+        }
+    }
+
+    /// The login of `host` going `way` went to `place`, with `profile`.
+    fn logged_in(
+        scope: &str,
+        host: &HostId,
+        way: LoginWay,
+        place: &LoginPlace,
+        profile: Option<&str>,
+    ) -> Self {
+        let (host, way) = kept_key(host, way);
+        Self {
+            workspace: scope.to_owned(),
+            host,
+            way,
+            address: place.address.clone(),
+            port: place.port,
+            via: place.via.clone(),
+            tls: place.tls,
+            profile: profile.map(str::to_owned),
+            sighted: false,
         }
     }
 
@@ -662,34 +681,20 @@ impl LoginPlaces {
             .map(|kept| kept.place())
     }
 
-    /// Where the host `host` of `scope` last logged in going `way`, and
-    /// with which profile (#343).
-    pub(crate) fn kept_by(&self, scope: &str, host: &HostId, way: LoginWay) -> Option<KeptLogin> {
-        let (host, way) = kept_key(host, way);
-        self.kept()
-            .hosts
-            .into_iter()
-            .find(|kept| kept.workspace == scope && kept.host == host && kept.way == way)
-            .map(|kept| KeptLogin {
-                place: kept.place(),
-                way,
-                profile: kept.profile,
-                sighted: kept.sighted,
-            })
-    }
-
-    /// Where the host `host` of `scope` last logged in going another way
-    /// than `way` (#343): SSH first, then telnet, then serial.
-    pub(crate) fn kept_otherwise(
-        &self,
-        scope: &str,
-        host: &HostId,
-        way: LoginWay,
-    ) -> Option<KeptLogin> {
-        [LoginWay::Ssh, LoginWay::Telnet, LoginWay::Serial]
-            .into_iter()
-            .filter(|other| *other != way)
-            .find_map(|other| self.kept_by(scope, host, other))
+    /// What is kept of the hosts of `scope`, read once, to ask about any
+    /// number of them.
+    pub(crate) fn kept_of<'a>(&'a self, scope: &'a str) -> KeptOfScope<'a> {
+        let mut hosts = HashMap::new();
+        for kept in self.kept().hosts {
+            if kept.workspace == scope {
+                hosts.entry((kept.host.clone(), kept.way)).or_insert(kept);
+            }
+        }
+        KeptOfScope {
+            places: self,
+            scope,
+            hosts,
+        }
     }
 
     /// The first time a workspace is opened here (#343), takes its hosts as
@@ -706,9 +711,11 @@ impl LoginPlaces {
     /// [`super::Profiles::with_places`] too.
     pub fn note_hosts(&self, workspace: &Workspace) -> io::Result<()> {
         let scope = workspace.credential_scope();
-        let present: BTreeSet<String> = host_ids(workspace).into_iter().collect();
+        let mut ids = workspace.tree().host_ids();
+        ids.sort_unstable();
+        let present: BTreeSet<&str> = ids.iter().map(HostId::as_str).collect();
         let gone = |kept: &KeptHost| {
-            kept.workspace == scope && kept.sighted && !present.contains(&kept.host)
+            kept.workspace == scope && kept.sighted && !present.contains(kept.host.as_str())
         };
         let now = self.kept_or_error()?;
         let noted = now.noted.contains(&scope);
@@ -718,7 +725,6 @@ impl LoginPlaces {
         let sightings = if noted {
             Vec::new()
         } else {
-            let ids: Vec<HostId> = present.iter().cloned().map(HostId::new).collect();
             super::sightings(workspace, &ids)
         };
         self.update(|kept| {
@@ -847,34 +853,18 @@ impl LoginPlaces {
         way: LoginWay,
         place: &LoginPlace,
     ) -> io::Result<()> {
-        self.remember_login(scope, host, way, place, None)
+        self.keep(KeptHost::logged_in(scope, host, way, place, None))
     }
 
-    /// [`Self::remember_by`], with the profile whose login went there
-    /// (#343).
-    pub(crate) fn remember_login(
-        &self,
-        scope: &str,
-        host: &HostId,
-        way: LoginWay,
-        place: &LoginPlace,
-        profile: Option<&str>,
-    ) -> io::Result<()> {
-        let (host, way) = kept_key(host, way);
+    /// Keeps `gone` in place of what was kept for the same host and way.
+    fn keep(&self, gone: KeptHost) -> io::Result<()> {
         self.update(|kept| {
-            kept.hosts
-                .retain(|kept| !(kept.workspace == scope && kept.host == host && kept.way == way));
-            kept.hosts.push(KeptHost {
-                workspace: scope.to_owned(),
-                host,
-                way,
-                address: place.address.clone(),
-                port: place.port,
-                via: place.via.clone(),
-                tls: place.tls,
-                profile: profile.map(str::to_owned),
-                sighted: false,
+            kept.hosts.retain(|kept| {
+                !(kept.workspace == gone.workspace
+                    && kept.host == gone.host
+                    && kept.way == gone.way)
             });
+            kept.hosts.push(gone);
         })
     }
 
@@ -1042,17 +1032,52 @@ impl LoginPlaces {
     }
 }
 
-/// The ids of every host of `workspace`.
-fn host_ids(workspace: &Workspace) -> Vec<String> {
-    fn walk(folder: &crate::workspace::Folder, ids: &mut Vec<String>) {
-        ids.extend(folder.hosts.iter().map(|host| host.id.to_string()));
-        for child in &folder.folders {
-            walk(child, ids);
-        }
+/// What is kept of the hosts of one credential scope, as it was when read
+/// ([`LoginPlaces::kept_of`]) and with what was kept through it since.
+/// Short-lived: another window's answer is not seen in it.
+pub(crate) struct KeptOfScope<'a> {
+    places: &'a LoginPlaces,
+    scope: &'a str,
+    hosts: HashMap<(String, LoginWay), KeptHost>,
+}
+
+impl KeptOfScope<'_> {
+    /// Where `host` last logged in going `way`, and with which profile
+    /// (#343).
+    pub(crate) fn by(&self, host: &HostId, way: LoginWay) -> Option<KeptLogin> {
+        let kept = self.hosts.get(&kept_key(host, way))?;
+        Some(KeptLogin {
+            place: kept.place(),
+            way: kept.way,
+            profile: kept.profile.clone(),
+            sighted: kept.sighted,
+        })
     }
-    let mut ids = Vec::new();
-    walk(workspace.tree(), &mut ids);
-    ids
+
+    /// Where `host` last logged in going another way than `way` (#343): SSH
+    /// first, then telnet, then serial.
+    pub(crate) fn otherwise(&self, host: &HostId, way: LoginWay) -> Option<KeptLogin> {
+        [LoginWay::Ssh, LoginWay::Telnet, LoginWay::Serial]
+            .into_iter()
+            .filter(|other| *other != way)
+            .find_map(|other| self.by(host, other))
+    }
+
+    /// [`LoginPlaces::remember_by`], with the profile whose login went there
+    /// (#343). What is asked after it is told of it too: a second login of
+    /// the same host and way, to another place, is compared with this one.
+    pub(crate) fn remember(
+        &mut self,
+        host: &HostId,
+        way: LoginWay,
+        place: &LoginPlace,
+        profile: Option<&str>,
+    ) -> io::Result<()> {
+        let gone = KeptHost::logged_in(self.scope, host, way, place, profile);
+        self.places.keep(gone.clone())?;
+        self.hosts.insert((gone.host.clone(), gone.way), gone);
+        Ok(())
+    }
 }
 
 fn read(file: &Path) -> io::Result<Kept> {

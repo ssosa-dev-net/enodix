@@ -22,8 +22,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::{
-    clean, port_key, Discovery, Format, Neighbour, Question, MAX_DESCRIPTION, MAX_NEIGHBOURS,
-    MAX_TEXT,
+    clean, port_key, Format, Neighbour, Question, MAX_DESCRIPTION, MAX_NEIGHBOURS, MAX_TEXT,
 };
 
 /// The neighbours in `answer`, what a device showed for `question` (without
@@ -644,11 +643,4 @@ pub(crate) fn answers(
         ));
     }
     Ok((merged(found), notes))
-}
-
-impl Neighbour {
-    /// Whether both LLDP and CDP told of it.
-    pub fn heard_by(&self, discovery: Discovery) -> bool {
-        self.heard.contains(&discovery)
-    }
 }

@@ -14,8 +14,8 @@ pub(crate) use super::ssh::SubsystemRefusal;
 use super::ssh::{self, Connected, DeviceConnection, OwnPassword};
 use super::{
     HostKeyAsker, HostKeyDecision, HostKeyQuestion, JumpAccess, JumpUse, LockGate, LoginPrompt,
-    NegotiatedAlgorithms, OpenError, Prompter, QuestionId, QuestionIds, Reply, SessionEvent,
-    SharedJumpUse, SshTarget, UserWait,
+    NegotiatedAlgorithms, OpenError, Prompter, QuestionId, Reply, SessionEvent, SharedJumpUse,
+    SshTarget, UserWait,
 };
 use crate::known_hosts::KnownHosts;
 
@@ -459,34 +459,27 @@ impl Askers {
             gate,
             ..UserWait::default()
         };
-        let ids = QuestionIds;
+        // Whoever answers its questions can touch a security key.
+        let attended = !jumps.unattended();
         Self {
             prompter: Prompter {
-                password_refused: Arc::new(AtomicBool::new(false)),
-                trying: None,
-                pass: None,
-                again: None,
                 // Its reconnects are the user's.
                 automatic: false,
-                events: asked.clone(),
-                answers,
-                jump_host: None,
-                host: String::new(),
-                user: user.clone(),
                 // There is no terminal to show a banner in.
                 banners: None,
                 notices: Some(notices_tx),
-                ids,
-                // Whoever answers its questions can touch a security key.
-                attended: !jumps.unattended(),
-                jumps: jumps.clone(),
-                warned: Arc::default(),
+                ..Prompter::new(
+                    asked.clone(),
+                    answers,
+                    user.clone(),
+                    jumps.clone(),
+                    attended,
+                )
             },
             asker: HostKeyAsker {
                 events: asked,
                 decisions,
                 user,
-                ids,
                 moves: moves.into(),
                 jumps,
             },

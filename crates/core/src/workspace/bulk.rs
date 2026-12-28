@@ -157,10 +157,9 @@ impl Workspace {
     /// alone is, through its profile.
     pub fn connect_plan(&self, selection: &HostSelection) -> Result<ConnectPlan, EditError> {
         let (hosts, missing) = self.selected_hosts(selection)?;
-        let production = self.production_hosts();
         let production: Vec<HostId> = hosts
             .iter()
-            .filter(|id| production.contains(id))
+            .filter(|id| self.touches_production(id))
             .cloned()
             .collect();
         Ok(ConnectPlan {

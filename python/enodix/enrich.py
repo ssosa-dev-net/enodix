@@ -16,15 +16,14 @@ to, rewritten after every host::
 Each host logs in with its own credential profile, handed over by the
 app. Hosts behind jump hosts are reached through the binary's loopback
 tunnels (:func:`enodix.tunnels`), the others directly. A host with legacy
-crypto on, on one of the drivers that check a key, is logged in to by enodix
-(``legacy_login``, #667): NAPALM gets a login made for the tunnel. Either way NAPALM's
-drivers that log in through Netmiko (``ios``, ``nxos_ssh``, and ``eos``
-as run here, over SSH) check the device's host key against the keys the
-app trusts, and a host the app trusts no key for is not logged in to (its
-password would go to whoever answered). Nothing is written to the workspace here: the app shows what the
-devices report and fills in what the user applies. NAPALM is the user's
-to install (the app's Python setup offers it); without it every host
-fails, saying so.
+crypto on is logged in to by enodix (``legacy_login``, #667): NAPALM gets a
+login made for the tunnel. Only NAPALM's drivers that log in through
+Netmiko are used (:data:`CHECKING_DRIVERS`): they check the device's host
+key against the keys the app trusts. A host on another driver, or one the
+app trusts no key for, is not logged in to. Nothing is written to the
+workspace here: the app shows what the devices report and fills in what the
+user applies. NAPALM is the user's to install (the app's Python setup offers
+it); without it every host fails, saying so.
 """
 
 from __future__ import annotations
@@ -38,8 +37,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from . import Tunnels, credentials, disabled_algorithms, inventory, tunnels
-from ._agent_key import AgentKeyRefused, AgentKeys, login_options as agent_login_options
+from . import Tunnels, _batches, credentials, disabled_algorithms, inventory, tunnels
+from ._agent_key import AgentKeys, login_options as agent_login_options
 from ._tunnel import (
     LEGACY_AUTH_TIMEOUT,
     behind as _behind,
@@ -65,10 +64,10 @@ REPLACE_TRIES = 40
 DriverFinder = Callable[[str], Any]
 
 
-#: The NAPALM drivers that log in through Netmiko, which takes a known-hosts
-#: file: a tunnelled host's key is checked with these only. ``eos`` is one
-#: of them because it is given the SSH transport here (not eAPI).
-NETMIKO_DRIVERS = ("ios", "nxos_ssh", "eos")
+#: The NAPALM drivers that log in through Netmiko, which checks the device's
+#: key against a known-hosts file: no other driver gets a login. ``eos`` is
+#: one of them because it is given the SSH transport here (not eAPI).
+CHECKING_DRIVERS = ("ios", "nxos_ssh", "eos", "iosxr")
 
 
 def driver_arguments(
@@ -89,12 +88,13 @@ def driver_arguments(
     agent's keys from ``agent_keys``); one that allows only that key raises
     :class:`enodix._agent_key.AgentKeyRefused` if the agent does not hold
     it. ``disabled`` (:func:`enodix.disabled_algorithms`) are the algorithms
-    this computer's policy forbids, for the drivers that take them."""
+    this computer's policy forbids. A driver that does not check the host
+    key (not in :data:`CHECKING_DRIVERS`) raises :class:`ValueError`."""
+    if driver not in CHECKING_DRIVERS:
+        raise ValueError(_unchecked(driver))
     settings = host.get("settings") or {}
     optional: Dict[str, Any] = {}
     port = tunnel["port"] if tunnel else settings.get("port")
-    # Every driver goes to the host's SSH port, Junos too: NETCONF over
-    # SSH's own port works where port 830 is not open.
     if port:
         optional["port"] = port
     if driver == "eos":
@@ -111,23 +111,16 @@ def driver_arguments(
         if auth.get("passphrase"):
             optional["passphrase"] = auth["passphrase"]
     elif kind == "agent":
-        # The key the profile names, alone or first (#262). Only the drivers
-        # that log in through Netmiko read it; the others (PyEZ, ncclient)
-        # would offer every agent key and ``~/.ssh`` key themselves.
-        if auth.get("only_this_key") and (auth.get("key") or "").strip() and driver not in NETMIKO_DRIVERS:
-            raise AgentKeyRefused(
-                f"its profile allows only one SSH agent key, and NAPALM's {driver} driver cannot be "
-                "held to one key"
-            )
+        # The key the profile names, alone or first (#262).
         optional.update(agent_login_options(auth, agent_keys)["paramiko"])
     if login.get("enable_secret"):
         optional["secret"] = login["enable_secret"]
     checked = tunnel or direct
-    if checked and driver in NETMIKO_DRIVERS:
+    if checked:
         optional.update(host_key_options(dict(checked))["napalm"])
     if tunnel and tunnel.get("legacy_login"):
         optional["auth_timeout"] = LEGACY_AUTH_TIMEOUT
-    if disabled and driver in (*NETMIKO_DRIVERS, "iosxr"):
+    if disabled:
         optional["disabled_algorithms"] = dict(disabled)
     return {
         "hostname": tunnel["address"] if tunnel else host["address"],
@@ -136,6 +129,10 @@ def driver_arguments(
         "timeout": settings.get("connect_timeout") or 60,
         "optional_args": optional,
     }
+
+
+def _unchecked(driver: str) -> str:
+    return f"NAPALM's {driver} driver does not check the device's host key, so it gets no login"
 
 
 def facts_of(reported: Mapping[str, Any]) -> Dict[str, str]:
@@ -229,27 +226,25 @@ def collect(
             )
         get_driver = get_network_driver
     try:
-        export = inventory(hosts=ids) if ids else {"hosts": []}
+        # Not named one by one: a job's hosts are all it gives, and a command
+        # line holds only so many ids.
+        export = inventory() if ids else {"hosts": []}
+        wanted = {host for host in ids if drivers.get(host) in CHECKING_DRIVERS}
         exported = {host["id"]: host for host in export["hosts"]}
         disabled = disabled_algorithms(export)
     except Exception as error:
         return fail_all(f"the inventory could not be read: {_reason(error)}")
-    # Logged in to by enodix (#667), where the driver checks whom it gives
-    # the login to.
+    # Logged in to by enodix (#667).
     legacy = [
-        host
-        for host, value in exported.items()
-        if value.get("legacy_login") and drivers.get(host) in NETMIKO_DRIVERS
+        host for host, value in exported.items() if host in wanted and value.get("legacy_login")
     ]
-    behind = [host for host, value in exported.items() if _behind(value)]
+    behind = [host for host, value in exported.items() if host in wanted and _behind(value)]
     tunnelled: Dict[str, Dict[str, Any]] = {}
     one_time: Dict[str, Dict[str, str]] = {}
     not_logged_in: Dict[str, str] = {}
     opened: List[Tunnels] = []
 
     def open_tunnels(ids: List[str], **options: Any) -> None:
-        if not ids:
-            return
         try:
             these = tunnels(hosts=ids, **options)
         except Exception as error:
@@ -265,14 +260,18 @@ def collect(
             if login:
                 one_time[host] = login
 
-    open_tunnels(legacy, legacy_login=True)
-    open_tunnels([host for host in behind if host not in legacy])
+    for batch in _batches(legacy):
+        open_tunnels(batch, legacy_login=True)
+    for batch in _batches([host for host in behind if host not in legacy]):
+        open_tunnels(batch)
 
     def one(host_id: str) -> Dict[str, Any]:
         driver = drivers.get(host_id)
         host = exported.get(host_id)
         if not driver:
             return {"id": host_id, "error": "the app named no NAPALM driver for it"}
+        if driver not in CHECKING_DRIVERS:
+            return {"id": host_id, "error": _unchecked(driver)}
         if host is None:
             return {"id": host_id, "error": "it is not in the inventory"}
         tunnel = tunnelled.get(host_id)

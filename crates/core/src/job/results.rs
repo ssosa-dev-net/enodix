@@ -47,6 +47,7 @@ use crate::configs::{GitOutcome, SaveOutcome};
 use crate::diff::{diff_lines, DiffLine};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE};
 use crate::logging::{hex, ActionRecord, By, Chain, Entry, JobHostName, JobResult, KeptFile};
+use crate::names::is_plain_name;
 use crate::workspace::HostId;
 
 pub mod by_age;
@@ -848,6 +849,10 @@ impl RunStore {
             git_store: None,
             record: recorded.as_ref().map(|(_, record)| record.clone()),
         };
+        let mut places = HashMap::with_capacity(run.hosts.len());
+        for (place, host) in run.hosts.iter().enumerate() {
+            places.entry(host.id.clone()).or_insert(place);
+        }
         let mut recorder = RunRecorder {
             folder,
             run,
@@ -862,6 +867,7 @@ impl RunStore {
             chain: None,
             settled: HashSet::new(),
             reached: HashMap::new(),
+            places,
         };
         for host in &recorder.run.hosts {
             let path = recorder.folder.join(&host.file);
@@ -1253,6 +1259,8 @@ pub struct RunRecorder {
     settled: HashSet<HostId>,
     /// How far the hosts came that did not only wait.
     reached: HashMap<HostId, Reached>,
+    /// Where each host is in the run's `hosts`, which keep their order.
+    places: HashMap<HostId, usize>,
 }
 
 /// How far a host came.
@@ -1340,7 +1348,8 @@ impl RunRecorder {
         match event {
             JobEvent::State { host, state } => {
                 let mut ended = None;
-                if let Some(entry) = self.run.hosts.iter_mut().find(|h| &h.id == host) {
+                if let Some(&place) = self.places.get(host) {
+                    let entry = &mut self.run.hosts[place];
                     entry.state = state.clone();
                     let reached = Reached::by(state).max(self.reached.get(host).copied());
                     self.reached
@@ -1370,14 +1379,16 @@ impl RunRecorder {
                 written.and(self.save_now_and_then())
             }
             JobEvent::Backup { host, outcome, .. } => {
-                if let Some(entry) = self.run.hosts.iter_mut().find(|h| &h.id == host) {
+                if let Some(&place) = self.places.get(host) {
+                    let entry = &mut self.run.hosts[place];
                     entry.backup = Some(outcome.clone());
                     self.unsaved = true;
                 }
                 self.save_now_and_then()
             }
             JobEvent::Neighbours { host, found } => {
-                if let Some(entry) = self.run.hosts.iter_mut().find(|h| &h.id == host) {
+                if let Some(&place) = self.places.get(host) {
+                    let entry = &mut self.run.hosts[place];
                     entry.neighbours = Some(found.clone());
                     self.unsaved = true;
                 }
@@ -1391,9 +1402,10 @@ impl RunRecorder {
             // Both are live only.
             JobEvent::Progress { .. } | JobEvent::WaitsFor { .. } => self.save_now_and_then(),
             JobEvent::Output { host, text } => {
-                let Some(entry) = self.run.host(host) else {
+                let Some(&place) = self.places.get(host) else {
                     return Ok(());
                 };
+                let entry = &self.run.hosts[place];
                 self.pending_bytes += text.len();
                 self.pending
                     .entry(entry.file.clone())
@@ -1411,9 +1423,10 @@ impl RunRecorder {
                 let files = std::mem::take(&mut self.files);
                 let mut first_error = None;
                 for result in &report.hosts {
-                    let Some(entry) = self.run.hosts.iter_mut().find(|h| h.id == result.id) else {
+                    let Some(&place) = self.places.get(&result.id) else {
                         continue;
                     };
+                    let entry = &mut self.run.hosts[place];
                     entry.state = result.state.clone();
                     if entry.state != HostState::Waiting && entry.started.is_none() {
                         entry.started = Some(now());
@@ -1454,7 +1467,7 @@ impl RunRecorder {
                     let reached = self.reached.get(&result.id).copied();
                     let reached = reached.max(Reached::by(&result.state));
                     let chain = self.chain.as_ref();
-                    tell_ended(chain, &self.run, &result.id, reached, output);
+                    tell_ended(chain, &self.run, &self.run.hosts[place], reached, output);
                 }
                 drop(files);
                 if report.file.is_some() {
@@ -1491,9 +1504,10 @@ impl RunRecorder {
     /// whole at the run's end; nor for a script, whose exit status comes with
     /// that.
     fn settle(&mut self, id: &HostId) {
-        let Some(host) = self.run.host(id) else {
+        let Some(&place) = self.places.get(id) else {
             return;
         };
+        let host = &self.run.hosts[place];
         let nothing = OutputFile::default();
         let output = self.files.get(&host.file).unwrap_or(&nothing);
         if output.failed || self.run.step.runs_script() || self.settled.contains(id) {
@@ -1506,7 +1520,7 @@ impl RunRecorder {
         };
         self.settled.insert(id.clone());
         let reached = self.reached.get(id).copied();
-        tell_ended(self.chain.as_ref(), &self.run, id, reached, Some(kept));
+        tell_ended(self.chain.as_ref(), &self.run, host, reached, Some(kept));
     }
 
     /// Writes what changed if nothing was written for [`SAVE_EVERY`] (or
@@ -1647,17 +1661,17 @@ fn began(run: &StoredRun, plan: &JobPlan, id: String, folder: String, chain: &Ch
     std::iter::once(first).chain(more).collect()
 }
 
-/// Tells the record in `chain`, if there is one, that the host `id` of `run`
+/// Tells the record in `chain`, if there is one, that `host` of `run`
 /// came to its last state after it had `reached` something, with its `output`
 /// as it is kept.
 fn tell_ended(
     chain: Option<&Chain>,
     run: &StoredRun,
-    id: &HostId,
+    host: &RunHost,
     reached: Option<Reached>,
     output: Option<KeptFile>,
 ) {
-    let (Some(chain), Some(record), Some(host)) = (chain, &run.record, run.host(id)) else {
+    let (Some(chain), Some(record)) = (chain, &run.record) else {
         return;
     };
     let Some(result) = result_of(&host.state) else {
@@ -2103,15 +2117,6 @@ fn create_unused(parent: &Path, base: &str) -> io::Result<(String, PathBuf)> {
         }
     }
     unreachable!("an unused name is found")
-}
-
-/// Whether `name` is one plain folder name (no separators, not `.`/`..`).
-fn is_plain_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('.')
-        && !name
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
 }
 
 /// A run id's sort key, so that `_10` comes after `_9`.

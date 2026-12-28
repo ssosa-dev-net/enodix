@@ -41,6 +41,7 @@ import {
   otherThingsFolder,
   reachable,
   saveHostEdits,
+  sendKey,
   showDetails,
   showSideView,
   tabsIn,
@@ -111,10 +112,7 @@ export async function hostSelection({
     evaluate(
       `[...document.querySelectorAll(${json(`${menu} [data-menu]`)})].map((b) => b.dataset.menu)`,
     );
-  const key = async (spec) => {
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...spec });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...spec });
-  };
+  const key = (spec) => sendKey(devtools, spec);
   const escape = { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 };
   const filterWords = (words) =>
     evaluate(`(() => {
@@ -672,8 +670,7 @@ export async function workspaces({
   if (!(await known()).includes(`${second} (open)`)) {
     fail(`Cancel switched workspace: ${json(await known())}`);
   }
-  await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
-  await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
+  await sendKey(devtools, escape);
   await until(
     "the switcher closed",
     async () => !(await exists("[data-dialog=workspaces]")),
@@ -781,8 +778,7 @@ export async function workspaces({
   await checkOpenFolderQuestion(evaluate, text, documents);
   if (json(entriesBelow(documents)) !== json(documentsBefore))
     fail("the folder was written into before the answer");
-  await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
-  await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
+  await sendKey(devtools, escape);
   await until(
     "the question gone",
     async () => !(await exists("[data-confirm-open-folder]")),
@@ -822,8 +818,7 @@ export async function workspaces({
     "the folder off the list",
     async () => json(await known()) === json([`${second} (open)`, workspace]),
   );
-  await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
-  await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
+  await sendKey(devtools, escape);
   await until(
     "the switcher closed",
     async () => !(await exists("[data-dialog=workspaces]")),
@@ -880,8 +875,7 @@ export async function workspaces({
     "the copy off the list",
     async () => json(await known()) === json([`${second} (open)`, workspace]),
   );
-  await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
-  await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
+  await sendKey(devtools, escape);
   await until(
     "the switcher closed after the copy",
     async () => !(await exists("[data-dialog=workspaces]")),
@@ -948,19 +942,11 @@ export async function workspaces({
     windowsVirtualKeyCode: 79,
     modifiers: 2 | 8,
   };
-  await devtools.send("Input.dispatchKeyEvent", {
-    type: "keyDown",
-    ...ctrlShiftO,
-  });
-  await devtools.send("Input.dispatchKeyEvent", {
-    type: "keyUp",
-    ...ctrlShiftO,
-  });
+  await sendKey(devtools, ctrlShiftO);
   await until("the switcher from Ctrl+Shift+O", () =>
     exists("[data-dialog=workspaces]"),
   );
-  await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
-  await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
+  await sendKey(devtools, escape);
   await until(
     "the switcher closed",
     async () => !(await exists("[data-dialog=workspaces]")),
@@ -1178,10 +1164,7 @@ export async function searchAndFilter({
   const exists = (selector) =>
     evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
   const clickOn = (selector) => mouseClick(evaluate, selector);
-  const key = async (spec) => {
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...spec });
-    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...spec });
-  };
+  const key = (spec) => sendKey(devtools, spec);
   const ctrlK = {
     key: "k",
     code: "KeyK",

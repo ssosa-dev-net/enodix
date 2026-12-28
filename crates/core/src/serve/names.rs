@@ -191,6 +191,17 @@ pub(crate) fn real_path(path: &str) -> Result<String, NameRefusal> {
     Ok(format!("/{}", parts.join("/")))
 }
 
+/// Runs what touches the folder off the network's threads; `failed` is
+/// what is told should it not end.
+pub(crate) async fn blocking<T: Send + 'static>(
+    failed: &'static str,
+    work: impl FnOnce() -> Result<T, NameRefusal> + Send + 'static,
+) -> Result<T, NameRefusal> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|_| Err(NameRefusal::Io(failed.into())))
+}
+
 /// Reads up to `size` bytes (fewer only at the end of the file).
 pub(crate) fn read_up_to(file: &mut impl Read, size: usize) -> std::io::Result<Vec<u8>> {
     let mut data = vec![0u8; size];
@@ -1009,17 +1020,7 @@ mod platform {
     /// Whether `name` in `dir` is a symbolic link.
     fn is_link(dir: &File, name: &str) -> bool {
         let Ok(c) = c_name(name) else { return false };
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid descriptor, a NUL-ended name and a stat buffer.
-        let result = unsafe {
-            libc::fstatat(
-                dir.as_raw_fd(),
-                c.as_ptr(),
-                &mut stat,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        result == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
+        stat_at(dir, &c).is_ok_and(|stat| (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK)
     }
 
     fn refusal(dir: &File, name: &str, error: io::Error) -> NameRefusal {

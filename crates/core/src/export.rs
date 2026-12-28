@@ -31,6 +31,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use serde_json::Value;
 
@@ -101,8 +102,8 @@ pub fn shown_hosts(
     filter: &SavedFilter,
 ) -> Result<Vec<HostId>, ExportError> {
     if filter.conditions.is_empty() {
-        let all = inventory::export(workspace, &Limit::All).expect("everything can be exported");
-        return Ok(all.hosts.into_iter().map(|host| host.id).collect());
+        let all = inventory::hosts_within(workspace, &Limit::All, None);
+        return Ok(all.expect("everything can be exported"));
     }
     workspace
         .apply_filter(filter)
@@ -172,7 +173,7 @@ fn csv(workspace: &Workspace, ids: &[HostId]) -> HostsExport {
     let hosts: Vec<&Host> = ids.iter().filter_map(|id| workspace.host(id)).collect();
     let mut left_out = Vec::new();
     let mut columns: Vec<Column> = Vec::new();
-    let jump_cells = jump_cells(workspace, &hosts, &mut left_out);
+    let jump_cells = Rc::new(jump_cells(workspace, &hosts, &mut left_out));
     for host in &hosts {
         for key in dropped_settings(&host.settings) {
             left_out.push(format!("{}: {key}", host.id));
@@ -210,17 +211,11 @@ fn csv(workspace: &Workspace, ids: &[HostId]) -> HostsExport {
     if hosts.iter().any(|host| host.id.as_str().contains('/')) {
         columns.push(Column {
             header: "folder".into(),
-            value: Box::new(|host| {
-                host.id
-                    .as_str()
-                    .rsplit_once('/')
-                    .map_or("", |(folder, _)| folder)
-                    .to_owned()
-            }),
+            value: Box::new(|host| host.id.folder().to_owned()),
         });
     }
     for setting in ImportSetting::ALL {
-        let cells = jump_cells.clone();
+        let cells = Rc::clone(&jump_cells);
         let value = move |host: &Host| {
             if setting == ImportSetting::JumpHost {
                 cells.get(&host.id).cloned().unwrap_or_default()
@@ -334,21 +329,10 @@ pub(crate) fn quote(cell: &str) -> String {
 }
 
 fn field_text(host: &Host, field: HostField) -> String {
-    let own = |value: &Option<String>| value.clone().unwrap_or_default();
     match field {
         HostField::Name => host.name.clone(),
         HostField::Address => host.address.clone(),
-        HostField::Vendor => own(&host.vendor),
-        HostField::Platform => own(&host.settings.platform),
-        HostField::Model => own(&host.model),
-        HostField::SerialNumber => own(&host.serial_number),
-        HostField::Site => own(&host.site),
-        HostField::Building => own(&host.building),
-        HostField::Room => own(&host.room),
-        HostField::Rack => own(&host.rack),
-        HostField::RackUnit => own(&host.rack_unit),
-        HostField::Role => own(&host.role),
-        HostField::Description => own(&host.description),
+        other => host.text_value(other.key()).unwrap_or_default(),
     }
 }
 
@@ -407,12 +391,10 @@ fn setting_header(setting: ImportSetting) -> &'static str {
 /// The id the CSV import gives the host a row writes: its folder and
 /// `<name>.yaml`.
 fn import_id(host: &Host) -> String {
-    let folder = host
-        .id
-        .as_str()
-        .rsplit_once('/')
-        .map_or("", |(folder, _)| folder);
-    join(folder, &format!("{}.{HOST_EXTENSION}", host.name.trim()))
+    join(
+        host.id.folder(),
+        &format!("{}.{HOST_EXTENSION}", host.name.trim()),
+    )
 }
 
 /// What each host's `jump_host` cell holds (an id the import will create),

@@ -1563,3 +1563,36 @@ fn a_terminal_asks_for_the_touch_of_a_security_key() {
         app.workspace_answers();
     }
 }
+
+/// The page that would discard the session is gone with its window.
+#[test]
+fn a_session_opened_from_a_window_closed_meanwhile_does_not_stay() {
+    let (_temp, root) = workspace(&[("r1.yaml", "address: 192.0.2.1\n".into())]);
+    let app = TestApp::start();
+    open(&app, &root);
+    // Its page still asks, but the core has no such window any more.
+    app.invoke_from_label("session-42", "app_name", json!({}))
+        .unwrap();
+    let refused = app
+        .try_open_session_from(42, json!({ "kind": "local", "shell": null }), 1)
+        .expect_err("its window is closed");
+    assert!(refused.to_string().contains("closed"), "{refused}");
+    assert_eq!(app.sessions_recorded(), 0);
+}
+
+/// The list of workspaces cannot be written: the workspace is open all the
+/// same, and says so.
+#[test]
+fn a_workspace_that_cannot_be_remembered_opens_and_says_so() {
+    let (_temp, root) = workspace(&[("r1.yaml", "address: 192.0.2.1\n".into())]);
+    let app = TestApp::start();
+    std::fs::create_dir(app.data_folder().join("state.yaml")).unwrap();
+    let shown = app.open_workspace(&root);
+    assert_eq!(app.workspace_answers()["root"], shown["root"]);
+    assert!(
+        shown["problems"]
+            .to_string()
+            .contains("could not be remembered"),
+        "{shown}"
+    );
+}

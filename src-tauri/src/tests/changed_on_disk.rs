@@ -3,6 +3,7 @@
 //! and nothing is written until it saves over that.
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -237,4 +238,43 @@ fn a_host_with_a_forward_that_cannot_be_used_is_saved_as_any_other() {
         fs::read_to_string(&file).unwrap(),
         format!("address: 10.0.0.1\nsite: Madrid\n{forwards}")
     );
+}
+
+/// A copy of a workspace in a folder that is not approved for its identifier
+/// (#93) leaves the hosts kept for that identifier as they are (#343), as it
+/// is opened and as it changes on disk.
+#[test]
+fn a_copy_in_a_folder_that_is_not_approved_changes_no_kept_host() {
+    let temp = TempDir::new().unwrap();
+    let [first, copy] = ["first", "copy"].map(|name| {
+        let root = temp.path().join(name);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("_workspace.yaml"), "id: ws-1\n").unwrap();
+        root
+    });
+    fs::write(first.join("r1.yaml"), "address: 10.0.0.1\n").unwrap();
+    let app = TestApp::start();
+    let kept = || {
+        let file = app.data_folder().join("login-places.json");
+        let text = fs::read_to_string(file).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["hosts"].clone()
+    };
+    let access = || app.call("workspace_folder_access", json!({}))["kind"].clone();
+
+    app.open_workspace(&first);
+    assert_eq!(access(), "approved");
+    let taken = kept();
+    assert_eq!(taken[0]["host"], "r1.yaml", "{taken}");
+
+    app.open_workspace(&copy);
+    assert_eq!(access(), "unapproved");
+    assert_eq!(kept(), taken);
+
+    pull(&copy, "r2.yaml", "address: 10.0.0.2\n");
+    let until = Instant::now() + Duration::from_secs(30);
+    while app.call("workspace_current", json!({}))["tree"]["hosts"][0]["id"] != "r2.yaml" {
+        assert!(Instant::now() < until, "the new host does not show");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(kept(), taken);
 }

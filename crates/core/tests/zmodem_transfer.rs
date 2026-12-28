@@ -172,7 +172,13 @@ impl Console {
     /// The terminal has the line again: the device's output reaches it.
     async fn terminal_is_back(&mut self) {
         self.device.send(b"\r\nroot@sw1:~# again").unwrap();
-        output_ending_with(&mut self.events, b"again").await;
+        let shown = output_ending_with(&mut self.events, b"again").await;
+        // The goodbye of a device's `sz` is part of the transfer.
+        assert!(
+            !shown.windows(2).any(|pair| pair == b"OO"),
+            "the terminal shows {:?}",
+            String::from_utf8_lossy(&shown)
+        );
     }
 }
 

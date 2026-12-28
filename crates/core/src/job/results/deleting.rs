@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{held, io_error, is_plain_name, read_run, record_id, ResultsError, RunStore, RUN_FILE};
+use crate::data_folders::rename_patiently;
 use crate::logging::{hex, wait_for_operator_lookup, Chain, Entry, KeptFile, WhyDeleted};
 
 /// How the folder of a run being deleted is named first, before its id:
@@ -114,7 +115,11 @@ impl RunStore {
         let mut aside = Aside {
             folder: unused(&folder, run),
         };
-        let renamed = rename_patiently(&folder, &aside.folder);
+        // On Windows refused for as long as another program has a file in it
+        // open, as an antivirus scanner may that looks at the note just
+        // written: tried again for a moment.
+        let moment = Duration::from_millis(500);
+        let renamed = rename_patiently(&folder, &aside.folder, moment);
         let gone = match (renamed, why) {
             (Err(error), Deletion::User)
                 if error.kind() != io::ErrorKind::NotFound && !is_link(&folder) =>
@@ -386,31 +391,6 @@ fn or_gone(result: io::Result<()>) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
-}
-
-/// Renames the folder `from`. On Windows that is refused for as long as
-/// another program has a file in it open, as an antivirus scanner may that
-/// looks at the note just written: tried again for a moment.
-fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        let until = std::time::Instant::now() + Duration::from_millis(500);
-        loop {
-            match fs::rename(from, to) {
-                Err(error)
-                    if (error.kind() == io::ErrorKind::PermissionDenied
-                        || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
-                        && std::time::Instant::now() < until =>
-                {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                other => return other,
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    fs::rename(from, to)
 }
 
 /// A note, and the log folders whose records are to be told what it says.

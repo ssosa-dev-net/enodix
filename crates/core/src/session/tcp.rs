@@ -93,9 +93,10 @@ const KEEPALIVE_RETRIES: u32 = 2;
 ///
 /// Keepalive probes go out only while nothing sent waits for an
 /// acknowledgement; once something does (the user typed into the dead
-/// link), the system's retransmissions decide instead. On Linux the same
-/// three times `every` bounds those too (`TCP_USER_TIMEOUT`); elsewhere the
-/// system's own limit holds (on Windows, five retransmissions by default).
+/// link), the system's own limit on retransmissions decides instead: about
+/// 15 minutes on Linux, five retransmissions on Windows, by default. Linux
+/// could bound that too (`TCP_USER_TIMEOUT`), but the same option drops a
+/// device that answers every probe and only reads nothing for that long.
 pub(super) fn keep_alive(socket: &TcpStream, every: Duration) -> io::Result<()> {
     let socket = socket2::SockRef::from(socket);
     // Linux and macOS take whole seconds, and refuse zero.
@@ -108,8 +109,6 @@ pub(super) fn keep_alive(socket: &TcpStream, every: Duration) -> io::Result<()> 
         .set_tcp_keepalive(&counted)
         // A system that cannot set the count keeps its own.
         .or_else(|_| socket.set_tcp_keepalive(&keepalive))?;
-    #[cfg(target_os = "linux")]
-    socket.set_tcp_user_timeout(Some(every * (KEEPALIVE_RETRIES + 1)))?;
     Ok(())
 }
 
@@ -143,11 +142,6 @@ mod tests {
         assert_eq!(time, Duration::from_secs(3));
         assert_eq!(interval, Duration::from_secs(3));
         assert_eq!(count, KEEPALIVE_RETRIES);
-        #[cfg(target_os = "linux")]
-        assert_eq!(
-            options.tcp_user_timeout().unwrap(),
-            Some(Duration::from_secs(9))
-        );
     }
 
     /// Every connection made here, the SSH ones included (a direct one,

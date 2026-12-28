@@ -260,11 +260,10 @@ pub(super) fn delete_old_runs(app: &AppHandle) {
 /// asked before the preference is saved.
 #[tauri::command]
 pub(super) async fn job_runs_older_than(app: AppHandle, days: u32) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    off_app(app, move |app| {
         app.state::<Runs>()
             .0
-            .count_older_than(days, known_jobs(&app).as_ref())
+            .count_older_than(days, known_jobs(app).as_ref())
     })
     .await
-    .map_err(|error| error.to_string())
 }

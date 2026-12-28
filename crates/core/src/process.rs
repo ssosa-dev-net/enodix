@@ -34,6 +34,26 @@ use std::process::{Child, Command};
 #[cfg(windows)]
 pub(crate) const NO_WINDOW: u32 = 0x0800_0000;
 
+/// Makes the program `command` starts lead a session, and so a process group,
+/// of its own (nothing on Windows).
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub(crate) fn own_session(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and touches no memory of
+        // the parent.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
 /// A started program and the processes it starts: see the module.
 pub(crate) struct Tree {
     pub(crate) child: Child,

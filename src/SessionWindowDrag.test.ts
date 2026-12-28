@@ -61,6 +61,7 @@ beforeEach(async () => {
   shell.answer("app_name", () => "enodix");
   shell.answer("preferences_get", () => ({ ...DEFAULTS }));
   shell.answer("session_windows_list", () => []);
+  shell.answer("workspace_current", () => null);
   shell.answer("session_buttons", () => []);
   shell.answer("session_attach", () => ({
     consumer: 1,
@@ -376,4 +377,60 @@ test("a tab dropped while another one moves stays and says why", async () => {
   answer.resolve(layout(2, [3]));
   await settled();
   expect(tabOf(3)).not.toBeNull();
+});
+
+function key(key: string, code: string, shiftKey = false) {
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key,
+      code,
+      shiftKey,
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  return settled();
+}
+
+test("a shortcut is the letter the key prints, not its place", async () => {
+  // Dvorak prints T where QWERTY has K, AZERTY prints Z where it has W.
+  await key("t", "KeyK");
+  expect(find("[name=palette-query]")).toBeNull();
+  await key("Z", "KeyW", true);
+  expect(find("[data-confirm-close]")).toBeNull();
+  await key("k", "KeyV");
+  expect(find("[name=palette-query]")).not.toBeNull();
+});
+
+test("the question about closing a tab goes with it, and the shortcuts work again", async () => {
+  await key("W", "KeyW", true);
+  expect(find("[data-confirm=cancel]")).not.toBeNull();
+  await key("k", "KeyK");
+  expect(find("[name=palette-query]")).toBeNull();
+
+  await shell.emit("layout-changed", layout(5, [3]));
+  await settled();
+  expect(find("[data-confirm=cancel]")).toBeNull();
+  await key("k", "KeyK");
+  expect(find("[name=palette-query]")).not.toBeNull();
+});
+
+test("sessions given up before one that fails to leave are taken back", async () => {
+  shell.answer("session_release", ({ id }) => {
+    if (id === 103) throw "the relay is gone";
+    return 0;
+  });
+  const attached = () =>
+    shell.called("session_attach").filter(({ args }) => args.id === 102).length;
+  const before = attached();
+  tabOf(2).dispatchEvent(
+    new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+  );
+  await settled();
+  find("[data-session-action=dock-all]")!.click();
+  await settled();
+  expect(shell.called("session_dock_all")).toEqual([]);
+  expect(attached()).toBe(before + 1);
+  expect(document.body.textContent).toContain("the relay is gone");
 });

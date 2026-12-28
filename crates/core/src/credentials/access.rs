@@ -901,9 +901,7 @@ impl AgentAccess {
                 job: job.to_string(),
                 scope: scope.to_string(),
                 root: None,
-                started_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |since| since.as_millis() as u64),
+                started_ms: now_ms(),
                 profiles: profiles
                     .into_iter()
                     .map(|name| names::folded(name.trim()))

@@ -27,6 +27,7 @@ use tokio::time::Instant;
 
 use super::gated::{self, Place};
 use super::held::JobLogins;
+use super::run::results_of;
 use super::space::{self, Room};
 use super::{
     HostResult, HostState, JobEvent, JobPlan, JobReport, PlannedFile, PlannedHost, SentFile,
@@ -107,31 +108,7 @@ pub(super) fn spawn(
         .collect();
     tasks.sort_by_key(|(index, ..)| *index);
     tokio::spawn(async move {
-        let mut hosts = Vec::with_capacity(tasks.len());
-        for (_, (id, name), task) in tasks {
-            let result = task.await.unwrap_or_else(|error| {
-                let state = HostState::Failed {
-                    reason: format!("the job stopped on this host: {error}"),
-                };
-                let _ = events.send(JobEvent::State {
-                    host: id.clone(),
-                    state: state.clone(),
-                });
-                HostResult {
-                    id,
-                    name,
-                    state,
-                    output: String::new(),
-                    backup: None,
-                    exit_status: None,
-                    facts: None,
-                    bytes: None,
-                    fetched: None,
-                    login_warnings: Vec::new(),
-                }
-            });
-            hosts.push(result);
-        }
+        let hosts = results_of(tasks, &events).await;
         // A cancelled run ends now: hashing a large file is not waited for
         // (it goes on in the background and is dropped). A host that got the
         // file had waited for that, so then it is known.
@@ -750,16 +727,10 @@ impl Sender {
         }
         self.state(state.clone());
         HostResult {
-            id: host.id,
-            name: host.name,
-            state,
             output: self.output,
-            backup: None,
-            exit_status: None,
-            facts: None,
             bytes,
-            fetched: None,
             login_warnings: self.login_warnings,
+            ..HostResult::ended(host.id, host.name, state)
         }
     }
 

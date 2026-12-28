@@ -8,16 +8,16 @@
 //! `session expect` 6 (see `usage`).
 
 use std::io::{self, Write};
-use std::path::Path;
 use std::process::ExitCode;
 
-use enodix_core::app_state::{resolved_path, same_folder};
+use enodix_core::app_state::same_folder;
 use enodix_core::credentials::AGENT_TOKEN_VARIABLE;
-use enodix_core::inventory::{export_within, InventoryExport, Limit};
+use enodix_core::inventory::{export_within, hosts_within, ExportError, InventoryExport, Limit};
 use enodix_core::job::script::{ScriptTargets, TARGETS_VARIABLE};
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::schedule::LATEST_START_MINUTES;
-use enodix_core::workspace::{folder_kind, FolderKind, Workspace};
+use enodix_core::workspace::{folder_kind, FolderKind, HostId, Workspace};
+use serde::Serialize;
 
 mod approvals;
 mod checks;
@@ -448,10 +448,7 @@ fn inventory(args: &[String]) -> Result<(), Failure> {
     for problem in &exported.problems {
         eprintln!("{NAME}: warning: {problem}");
     }
-    let mut json = serde_json::to_string_pretty(&with_host_keys(exported))
-        .map_err(|error| Failure::Error(format!("cannot write the inventory: {error}")))?;
-    json.push('\n');
-    print(&json)
+    print_pretty(&with_host_keys(exported), "inventory")
 }
 
 /// The export with each host's `host_keys`: the keys the app trusts for its
@@ -463,23 +460,27 @@ fn inventory(args: &[String]) -> Result<(), Failure> {
 fn with_host_keys(exported: InventoryExport) -> serde_json::Value {
     let mut value = serde_json::to_value(&exported).expect("the export serialises");
     let known_hosts = match credentials::data_folder() {
-        Ok(folder) => Some(KnownHosts::in_data_folder(&folder)),
+        // Read once: an inventory can have thousands of hosts.
+        Ok(folder) => Some(KnownHosts::in_data_folder(&folder).snapshot()),
         Err(_) => None,
     };
     let mut warned = false;
     let hosts = value["hosts"].as_array_mut().expect("hosts is a list");
     for (host, exported) in hosts.iter_mut().zip(&exported.hosts) {
         let keys = match (&known_hosts, exported.settings.port) {
-            (Some(known), Some(port)) => match known.trusted(&exported.address, port) {
-                Ok(keys) => keys,
-                Err(error) => {
+            (Some(known), Some(port)) => {
+                let trusted = match known {
+                    Ok(known) => known.trusted(&exported.address, port),
+                    Err(error) => Err(error.clone()),
+                };
+                trusted.unwrap_or_else(|error| {
                     if !warned {
                         eprintln!("{NAME}: warning: {error}: no host keys are given");
                         warned = true;
                     }
                     Vec::new()
-                }
-            },
+                })
+            }
             _ => Vec::new(),
         };
         let texts: Vec<String> = keys
@@ -499,25 +500,25 @@ fn with_host_keys(exported: InventoryExport) -> serde_json::Value {
 
 /// The workspace and the export of `<workspace> [limit]` (`args`), within
 /// the script job's hosts if this runs for one.
-pub(crate) fn scoped_export(args: &[String]) -> Result<(Workspace, InventoryExport), Failure> {
-    let (root, limit) = workspace_and_limit(args)?;
-    let workspace = Workspace::open(resolved_path(Path::new(root)))
-        .map_err(|error| Failure::Error(error.to_string()))?;
-    let scope = job_scope(&workspace)?;
-    let exported = export_within(
-        &workspace,
-        &limit,
-        scope.as_ref().map(|targets| targets.hosts.as_slice()),
-    )
-    .map_err(|error| Failure::Error(error.to_string()))?;
-    Ok((workspace, exported))
+fn scoped_export(args: &[String]) -> Result<(Workspace, InventoryExport), Failure> {
+    scoped(args, export_within)
 }
 
-/// `<workspace> [--folder <path> | --filter <name> | --host <id>...]`, as
-/// `inventory` and `tunnel` take them.
-pub(crate) fn workspace_and_limit(args: &[String]) -> Result<(&str, Limit), Failure> {
+/// The workspace and only the ids of the hosts [`scoped_export`] has.
+pub(crate) fn scoped_hosts(args: &[String]) -> Result<(Workspace, Vec<HostId>), Failure> {
+    scoped(args, hosts_within)
+}
+
+fn scoped<T>(
+    args: &[String],
+    of: impl FnOnce(&Workspace, &Limit, Option<&[HostId]>) -> Result<T, ExportError>,
+) -> Result<(Workspace, T), Failure> {
     let ([root], limit) = arguments_and_limit(args, ["workspace folder"])?;
-    Ok((root, limit))
+    let workspace = credentials::open_workspace(root)?;
+    let scope = job_scope(&workspace)?;
+    let scope = scope.as_ref().map(|targets| targets.hosts.as_slice());
+    let found = of(&workspace, &limit, scope).map_err(|error| Failure::Error(error.to_string()))?;
+    Ok((workspace, found))
 }
 
 /// `N` arguments (named `names`, in order) and a limit
@@ -630,11 +631,59 @@ pub(crate) fn unknown_option(arg: &str) -> Failure {
     ))
 }
 
-fn set_once<'a>(slot: &mut Option<&'a str>, option: &str, value: &'a str) -> Result<(), Failure> {
+pub(crate) fn set_once<T>(slot: &mut Option<T>, option: &str, value: T) -> Result<(), Failure> {
     if slot.replace(value).is_some() {
         return Err(Failure::Usage(format!("{option} given twice")));
     }
     Ok(())
+}
+
+/// Takes a command's own options out of `args`, up to the end of the options
+/// (`--`), and gives the rest. `take` gets each option, the value attached to
+/// it and the arguments after it, and says whether the option is its own.
+pub(crate) fn take_options<'a>(
+    args: &'a [String],
+    mut take: impl FnMut(
+        &'a str,
+        Option<&'a str>,
+        &mut std::slice::Iter<'a, String>,
+    ) -> Result<bool, Failure>,
+) -> Result<Vec<String>, Failure> {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == END_OF_OPTIONS {
+            rest.push(arg.clone());
+            rest.extend(args.by_ref().cloned());
+            break;
+        }
+        let (option, attached) = option_and_value(arg);
+        if !take(option, attached, &mut args)? {
+            rest.push(arg.clone());
+        }
+    }
+    Ok(rest)
+}
+
+/// Whether `args`, of a command that takes only `--yes`, has it.
+pub(crate) fn confirmed(args: &[String]) -> Result<bool, Failure> {
+    match args {
+        [] => Ok(false),
+        [yes] if yes == "--yes" => Ok(true),
+        [yes, extra, ..] if yes == "--yes" => {
+            Err(Failure::Usage(format!("unexpected argument {extra:?}")))
+        }
+        [option, ..] if option.starts_with('-') => Err(unknown_option(option)),
+        [extra, ..] => Err(Failure::Usage(format!("unexpected argument {extra:?}"))),
+    }
+}
+
+/// Writes `value`, called `what`, to stdout as indented JSON.
+pub(crate) fn print_pretty(value: &impl Serialize, what: &str) -> Result<(), Failure> {
+    let mut json = serde_json::to_string_pretty(value)
+        .map_err(|error| Failure::Error(format!("cannot write the {what}: {error}")))?;
+    json.push('\n');
+    print(&json)
 }
 
 /// Writes `text` to stdout. A reader that went away (`| head`) is no error.

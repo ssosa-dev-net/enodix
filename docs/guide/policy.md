@@ -343,7 +343,7 @@ ended with an error.
 Where `legacy_crypto` is `forbidden`, the enodix package for Python tells
 Paramiko, Netmiko and the NAPALM drivers that go through Netmiko (`ios`,
 `nxos_ssh`, `iosxr`) to leave the outdated algorithms out, for scripts that use its Nornir inventory and for **Fill in
-from devices** (there for `eos` too). NAPALM gets it only for the hosts whose
+from devices** (there for `eos` too, and for no other driver). NAPALM gets it only for the hosts whose
 login the inventory gives NAPALM; a script that gives NAPALM a login of its own
 adds it itself. That keeps an ordinary script to the rule by itself. It does
 not stop a script that connects in another way or takes the option out again,

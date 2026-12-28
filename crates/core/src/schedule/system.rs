@@ -17,7 +17,8 @@ use super::task::{
 /// Where the system keeps what runs by itself, as the app uses it.
 pub trait SystemScheduler: Send + Sync {
     /// Registers `task`, in place of the current user's one of the same id
-    /// if any; refused over another user's.
+    /// if any; refused over another user's. One refused leaves theirs as it
+    /// was.
     fn register(&self, task: &SystemTask) -> Result<(), String>;
     /// Removes the current user's task of the schedule `id`; done when
     /// they have none (another user's of that name is left alone).
@@ -215,6 +216,7 @@ pub struct TaskScheduler {
     scratch: PathBuf,
     /// Who the tasks are the app's for (none known: no task is).
     user: Option<TaskUser>,
+    program: PathBuf,
 }
 
 impl TaskScheduler {
@@ -225,7 +227,17 @@ impl TaskScheduler {
             folder: task_folder(product),
             scratch: scratch.into(),
             user: TaskUser::current(),
+            program: Self::schtasks(),
         }
+    }
+
+    /// The same, asking `program` in place of `schtasks.exe`, for the tasks
+    /// of `user` (for tests).
+    #[must_use]
+    pub fn with_program(mut self, program: impl Into<PathBuf>, user: TaskUser) -> Self {
+        self.program = program.into();
+        self.user = Some(user);
+        self
     }
 
     /// The task's full name for the schedule `id`.
@@ -263,19 +275,47 @@ impl TaskScheduler {
         ids
     }
 
+    /// The ids of the tasks in the app's folder the current user can see:
+    /// none when there is no such folder, an error when Task Scheduler does
+    /// not answer. schtasks says either in the user's language and ends the
+    /// same way, so it is asked for all its tasks (Windows has its own).
+    fn ids_there(&self) -> Result<Vec<String>, String> {
+        let query = |of: &[&str]| {
+            run(Command::new(&self.program)
+                .arg("/Query")
+                .args(of)
+                .args(["/FO", "CSV", "/NH"]))
+        };
+        let folder = query(&["/TN", &format!("\\{}\\", self.folder)])?;
+        if folder.status.success() {
+            return Ok(self.ids_in_listing(&decode(&folder.stdout)));
+        }
+        let all = decode(&query(&[])?.stdout);
+        // One unreadable task makes this query fail too, with the others
+        // listed.
+        if all.lines().any(|line| line.starts_with("\"\\")) {
+            Ok(Vec::new())
+        } else {
+            Err(said("Task Scheduler", &folder))
+        }
+    }
+
     /// The task of the schedule `id`, and whose it is: none when there is
-    /// none the current user can read (schtasks says "cannot find" or
-    /// "access is denied" in the user's language: either is none of
-    /// theirs).
+    /// none the current user can see, an error when it is there but cannot
+    /// be shown, or when Task Scheduler does not answer.
     fn found(&self, id: &str) -> Result<Found, String> {
         checked(id)?;
-        let output = run(Command::new(Self::schtasks())
+        let output = run(Command::new(&self.program)
             .arg("/Query")
             .arg("/TN")
             .arg(self.task_name(id))
             .arg("/XML"))?;
         if !output.status.success() {
-            return Ok(Found::None);
+            return if self.ids_there()?.iter().any(|there| there == id) {
+                Err(said("Task Scheduler", &output))
+            } else {
+                Ok(Found::None)
+            };
         }
         let xml = decode(&output.stdout);
         Ok(match &self.user {
@@ -309,7 +349,7 @@ impl SystemScheduler for TaskScheduler {
         bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
         crate::private::write(&file, bytes)
             .map_err(|error| format!("{}: {error}", file.display()))?;
-        let output = run(Command::new(Self::schtasks())
+        let output = run(Command::new(&self.program)
             .arg("/Create")
             .arg("/TN")
             .arg(self.task_name(&task.id))
@@ -329,7 +369,7 @@ impl SystemScheduler for TaskScheduler {
         if !matches!(self.found(id)?, Found::Mine(_)) {
             return Ok(());
         }
-        let output = run(Command::new(Self::schtasks())
+        let output = run(Command::new(&self.program)
             .arg("/Delete")
             .arg("/TN")
             .arg(self.task_name(id))
@@ -342,9 +382,8 @@ impl SystemScheduler for TaskScheduler {
     }
 
     fn fingerprint(&self, id: &str) -> Result<Option<String>, String> {
-        // Any failure to show it counts as none, and registering it again
-        // says what is wrong if something is (another user's task of that
-        // name is refused there).
+        // Another user's counts as none: registering it again is refused,
+        // and says so.
         Ok(match self.found(id)? {
             Found::Mine(xml) => Some(fingerprint_in(&xml).unwrap_or_default()),
             Found::None | Found::Theirs => None,
@@ -352,21 +391,10 @@ impl SystemScheduler for TaskScheduler {
     }
 
     fn listed(&self) -> Result<Vec<String>, String> {
-        let output = run(Command::new(Self::schtasks())
-            .arg("/Query")
-            .arg("/TN")
-            .arg(format!("\\{}\\", self.folder))
-            .arg("/FO")
-            .arg("CSV")
-            .arg("/NH"))?;
-        if !output.status.success() {
-            // No such folder (said in the user's language): no task.
-            return Ok(Vec::new());
-        }
         // An elevated query lists every user's tasks: only the current
         // user's are the app's here.
         let mut mine = Vec::new();
-        for id in self.ids_in_listing(&decode(&output.stdout)) {
+        for id in self.ids_there()? {
             if let Found::Mine(_) = self.found(&id)? {
                 mine.push(id);
             }
@@ -416,6 +444,7 @@ impl SystemScheduler for TaskScheduler {
 pub struct SystemdUser {
     product: String,
     units: PathBuf,
+    program: PathBuf,
 }
 
 impl SystemdUser {
@@ -423,7 +452,15 @@ impl SystemdUser {
         Self {
             product: product.to_string(),
             units: units.into(),
+            program: PathBuf::from("systemctl"),
         }
+    }
+
+    /// The same, asking `program` in place of `systemctl` (for tests).
+    #[must_use]
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = program.into();
+        self
     }
 
     /// The user's unit folder, if their home is known.
@@ -466,8 +503,8 @@ impl SystemdUser {
         )
     }
 
-    fn systemctl(arguments: &[&str]) -> Result<(), String> {
-        let output = run(Command::new("systemctl").arg("--user").args(arguments))?;
+    fn systemctl(&self, arguments: &[&str]) -> Result<(), String> {
+        let output = run(Command::new(&self.program).arg("--user").args(arguments))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -485,15 +522,28 @@ impl SystemScheduler for SystemdUser {
         crate::private::make_folders(&self.units)
             .map_err(|error| format!("{}: {error}", self.units.display()))?;
         let (service_file, timer_file) = self.files(&task.id);
-        for (file, text) in [(&service_file, service), (&timer_file, timer)] {
-            fs::write(file, text).map_err(|error| format!("{}: {error}", file.display()))?;
-        }
-        Self::systemctl(&["daemon-reload"])?;
+        // Both, or it is as good as new.
+        let before = fs::read(&service_file).ok().zip(fs::read(&timer_file).ok());
         let timer_name = timer_file
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        Self::systemctl(&["enable", "--now", &timer_name])
+        let put = |service: &[u8], timer: &[u8]| {
+            for (file, text) in [(&service_file, service), (&timer_file, timer)] {
+                fs::write(file, text).map_err(|error| format!("{}: {error}", file.display()))?;
+            }
+            self.systemctl(&["daemon-reload"])?;
+            self.systemctl(&["enable", "--now", &timer_name])
+        };
+        let done = put(service.as_bytes(), timer.as_bytes());
+        if done.is_err() {
+            // As it was: a unit left here would run at the next login.
+            let _ = match &before {
+                Some((service, timer)) => put(service, timer),
+                None => self.unregister(&task.id),
+            };
+        }
+        done
     }
 
     fn unregister(&self, id: &str) -> Result<(), String> {
@@ -507,7 +557,7 @@ impl SystemScheduler for SystemdUser {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         // A timer systemd no longer knows is not an error: its files go.
-        let _ = Self::systemctl(&["disable", "--now", &timer_name]);
+        let _ = self.systemctl(&["disable", "--now", &timer_name]);
         for file in [&timer_file, &service_file] {
             match fs::remove_file(file) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -516,7 +566,7 @@ impl SystemScheduler for SystemdUser {
                 _ => {}
             }
         }
-        Self::systemctl(&["daemon-reload"])
+        self.systemctl(&["daemon-reload"])
     }
 
     fn fingerprint(&self, id: &str) -> Result<Option<String>, String> {

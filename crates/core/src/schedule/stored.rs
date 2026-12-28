@@ -115,7 +115,7 @@ pub fn is_schedule_id(text: &str) -> bool {
 pub fn new_schedule_id() -> String {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).expect("the system gives random bytes");
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::logging::hex(bytes)
 }
 
 /// Whether `text` can name a schedules file: a workspace id (letters,

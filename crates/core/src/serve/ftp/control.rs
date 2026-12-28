@@ -20,7 +20,9 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::super::door::{Place, LOGIN_REJECTION_TIME, MAX_LOGIN_ATTEMPTS, NO_LONGER_ANSWERED};
-use super::super::names::{self, inside, read_up_to, real_path, Look, NameRefusal, Upload};
+use super::super::names::{
+    self, blocking, inside, read_up_to, real_path, Look, NameRefusal, Upload,
+};
 use super::super::quota::Share;
 use super::super::{FREE_SPACE_MARGIN, MAX_LISTED};
 use super::data::{active_port, parse_eprt, parse_port, Data, Ends, Refused};
@@ -1042,16 +1044,6 @@ fn up_to(logged: &mut u32, most: u32, reason: String) -> Option<String> {
     } else {
         reason
     })
-}
-
-/// Runs what touches the folder off the network's threads.
-async fn blocking<T: Send + 'static>(
-    failed: &'static str,
-    work: impl FnOnce() -> Result<T, NameRefusal> + Send + 'static,
-) -> Result<T, NameRefusal> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .unwrap_or_else(|_| Err(NameRefusal::Io(failed.into())))
 }
 
 /// A line of `LIST`, as `ls -l` writes it (what clients read): kind,

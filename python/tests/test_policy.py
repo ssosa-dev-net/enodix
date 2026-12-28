@@ -158,16 +158,14 @@ class Forbidden(BridgeTest):
         self.assertFalse(result.failed, result[0].exception)
         self.assertIn(DEVICE_HOSTNAME, result[0].result)
 
-    def test_filling_in_hands_it_to_the_drivers_that_take_it(self) -> None:
+    def test_filling_in_hands_it_to_every_driver(self) -> None:
         self.policy("legacy_crypto: forbidden\n")
         exported = self.exported()
         disabled = enodix.disabled_algorithms(exported)
         [host] = exported["hosts"]
-        for driver, takes in (("ios", True), ("eos", True), ("iosxr", True), ("junos", False)):
+        for driver in enrich.CHECKING_DRIVERS:
             arguments = enrich.driver_arguments(host, {"username": "u"}, driver, disabled=disabled)
-            self.assertEqual(
-                arguments["optional_args"].get("disabled_algorithms"), disabled if takes else None, driver
-            )
+            self.assertEqual(arguments["optional_args"].get("disabled_algorithms"), disabled, driver)
 
 
 if __name__ == "__main__":

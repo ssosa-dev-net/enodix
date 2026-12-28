@@ -493,6 +493,11 @@ impl TestApp {
         self.call("workspace_open", json!({ "path": root, "confirmed": true }))
     }
 
+    /// How many sessions the app keeps a record of.
+    pub fn sessions_recorded(&self) -> usize {
+        self._app.state::<crate::SessionRecords>().all().len()
+    }
+
     /// Reads the open workspace again, as its watcher does once files in it
     /// changed.
     pub fn reload_workspace(&self) {

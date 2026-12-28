@@ -33,6 +33,7 @@ pub mod tftp;
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -237,6 +238,33 @@ pub(crate) fn bind_exclusive(
     socket.bind(&address.into())?;
     socket.set_nonblocking(true)?;
     Ok(socket)
+}
+
+/// The folder a server serves, as its real path, or why it cannot.
+fn served_folder(folder: &Path) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(folder).map_err(|error| error.to_string())?;
+    if !root.is_dir() {
+        return Err("it is not a folder".into());
+    }
+    Ok(root)
+}
+
+/// Partial uploads left in `root` by a run that was killed: only said, as a
+/// file of the user's may end the same way.
+async fn partials_left(root: &Path) -> Vec<String> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || names::find_partials(&root, MAX_PARTIALS_LISTED))
+        .await
+        .unwrap_or_default()
+}
+
+/// What a device still connected is told as its server ends.
+fn stop_text(end: ServerEnd) -> &'static str {
+    match end {
+        ServerEnd::TimeUp => "the server's time limit was reached",
+        ServerEnd::NotAllowed => "the server is not allowed any more",
+        _ => "the server was stopped",
+    }
 }
 
 /// Why `port` could not be listened on, in words; `server` names what

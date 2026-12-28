@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{CloseReason, QuestionId, QuestionIds, SessionError};
+use super::{CloseReason, QuestionId, SessionError};
 
 mod driver;
 #[cfg(any(test, fuzzing))]
@@ -222,7 +222,7 @@ impl Allowance {
     /// files came before it.
     fn too_many(&self, counted: usize) -> Option<TransferQuestion> {
         (counted >= self.limits.files).then(|| TransferQuestion::MoreFiles {
-            id: QuestionIds.next(),
+            id: QuestionId::next(),
             files: counted,
         })
     }
@@ -233,7 +233,7 @@ impl Allowance {
         let left = self.left();
         size.map_or(left == 0, |size| size > left)
             .then(|| TransferQuestion::Larger {
-                id: QuestionIds.next(),
+                id: QuestionId::next(),
                 file: name.to_string(),
                 size,
                 left,
@@ -593,6 +593,14 @@ enum Side {
 }
 
 impl Transfer {
+    /// The file it is at, the size said of it, and the bytes there already;
+    /// neither between files.
+    fn now_at(&mut self, file: Option<String>, size: Option<u64>, bytes: u64) {
+        self.status.file = file;
+        self.status.file_size = size;
+        self.status.file_bytes = bytes;
+    }
+
     /// A transfer as `request` asks, with its files opened: nothing is
     /// sent until [`Transfer::start`].
     pub(super) fn new(request: TransferRequest) -> Result<Self, TransferError> {
@@ -1028,17 +1036,8 @@ impl SendFile {
 
     /// The next `size` bytes of the file, fewer at its end.
     fn read_block(&mut self, size: usize) -> io::Result<Vec<u8>> {
-        let mut data = vec![0; size];
-        let mut filled = 0;
-        while filled < size {
-            match self.file.read(&mut data[filled..]) {
-                Ok(0) => break,
-                Ok(count) => filled += count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-        data.truncate(filled);
+        let mut data = Vec::with_capacity(size);
+        (&mut self.file).take(size as u64).read_to_end(&mut data)?;
         Ok(data)
     }
 
@@ -1196,17 +1195,9 @@ impl Sender {
                 transfer.status.files_done += 1;
                 transfer.changed = true;
                 if transfer.protocol.batch() {
-                    match self.files.first() {
-                        Some(file) => {
-                            transfer.status.file = Some(file.name.clone());
-                            transfer.status.file_size = Some(file.size);
-                        }
-                        None => {
-                            transfer.status.file = None;
-                            transfer.status.file_size = None;
-                        }
-                    }
-                    transfer.status.file_bytes = 0;
+                    let next = self.files.first();
+                    let name = next.map(|file| file.name.clone());
+                    transfer.now_at(name, next.map(|file| file.size), 0);
                     self.phase = SendPhase::HeaderRequest;
                     transfer.deadline = now + transfer.timeouts.start;
                 } else {
@@ -1738,9 +1729,7 @@ impl Receiver {
             Ok(name) => name,
             Err(reason) => {
                 transfer.skip(zmodem::refused_name(given, reason));
-                transfer.status.file = None;
-                transfer.status.file_size = size;
-                transfer.status.file_bytes = 0;
+                transfer.now_at(None, size, 0);
                 transfer.changed = true;
                 self.skipping = true;
                 self.number = 1;
@@ -1767,12 +1756,9 @@ impl Receiver {
                 return;
             }
         };
-        transfer.status.file = file
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        transfer.status.file_size = size;
-        transfer.status.file_bytes = 0;
+        let shown = file.path.file_name();
+        let shown = shown.map(|name| name.to_string_lossy().into_owned());
+        transfer.now_at(shown, size, 0);
         transfer.changed = true;
         self.current = Some(file);
         self.number = 1;
@@ -1934,9 +1920,7 @@ impl Receiver {
                     self.started = false;
                     self.requests = 0;
                     self.asking_since = now;
-                    transfer.status.file = None;
-                    transfer.status.file_size = None;
-                    transfer.status.file_bytes = 0;
+                    transfer.now_at(None, None, 0);
                     self.ask(transfer, now);
                 } else {
                     transfer.end(TransferState::Done);

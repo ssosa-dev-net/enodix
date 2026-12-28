@@ -342,7 +342,10 @@ pub fn probe(candidate: &Candidate) -> Result<Interpreter, ProbeError> {
     if program.components().count() > 1 && !program.exists() {
         return Err(ProbeError::NotFound(program.display().to_string()));
     }
-    let code = format!("exec(bytes.fromhex('{}').decode())", hex(PROBE));
+    let code = format!(
+        "exec(bytes.fromhex('{}').decode())",
+        crate::logging::hex(PROBE)
+    );
     let folder = RunFolder::new().map_err(|error| ProbeError::CannotStart {
         program: name.clone(),
         reason: format!("no private folder to run it in could be made: {error}"),
@@ -396,10 +399,6 @@ pub fn probe(candidate: &Candidate) -> Result<Interpreter, ProbeError> {
         package_error: answer.package_error,
         platform: answer.platform.filter(|platform| !platform.is_empty()),
     })
-}
-
-fn hex(text: &str) -> String {
-    text.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn last_lines(lines: &[String], count: usize) -> String {
@@ -1400,21 +1399,7 @@ pub(crate) fn quiet_command(program: &OsStr, folder: &Path) -> Command {
         use std::os::windows::process::CommandExt;
         command.creation_flags(crate::process::NO_WINDOW);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `setsid` is async-signal-safe and touches no memory of
-        // the parent.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-    }
+    crate::process::own_session(&mut command);
     command
 }
 

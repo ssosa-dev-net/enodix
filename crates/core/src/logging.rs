@@ -287,7 +287,7 @@ impl LogFolder {
     /// or not the workspace has it (any more).
     pub(crate) fn folder_of(&self, workspace: &Workspace, id: &HostId) -> PathBuf {
         let mut folder = self.workspace_folder(workspace);
-        let (parents, file) = id.as_str().rsplit_once('/').unwrap_or(("", id.as_str()));
+        let (parents, file) = id.split();
         for part in parents.split('/').filter(|part| !part.is_empty()) {
             folder.push(portable(part));
         }
@@ -3102,11 +3102,7 @@ fn short_id(id: &str) -> String {
         return portable(id);
     }
     let digest = Sha256::digest(id.as_bytes());
-    digest
-        .iter()
-        .take(4)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&digest[..4])
 }
 
 /// The workspace's name in log paths: its folder's name.

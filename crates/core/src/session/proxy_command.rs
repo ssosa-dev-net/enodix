@@ -49,7 +49,7 @@ use crate::approvals::Approvals;
 pub use crate::approvals::{ArgumentFile, ProxyCommandKey};
 use crate::policy::{self, ProxyCommands};
 
-use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, OpenError, ProxyFailure, QuestionId};
+use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, OpenError, ProxyFailure};
 
 /// What a `proxy_command` setting must be, after its name.
 pub const PROXY_COMMAND_RULE: &str = "must be a program (a full path, or a name found on the PATH) and its arguments in plain ASCII, with %h, %p and %r for the host, port and user, quotes around an argument with spaces, and none of | & ; < > ( ) $ ` ^ ! or a line break: it never runs in a shell";
@@ -1351,22 +1351,11 @@ pub(crate) async fn open(
                 let Some(asker) = asker else {
                     return Err(failed(ProxyFailure::CommandNotApproved));
                 };
+                let shown = crate::known_hosts::HostKey {
+                    algorithm: PROXY_COMMAND_ALGORITHM.into(),
+                    fingerprint: key.program.clone(),
+                };
                 let question = HostKeyQuestion {
-                    id: QuestionId::default(),
-                    host: host.to_owned(),
-                    port,
-                    key: crate::known_hosts::HostKey {
-                        algorithm: PROXY_COMMAND_ALGORITHM.into(),
-                        fingerprint: key.program.clone(),
-                    },
-                    stored: Vec::new(),
-                    certificate: None,
-                    moved: None,
-                    unvouched: false,
-                    cannot_remember: None,
-                    ca_file: None,
-                    tls: None,
-                    anti_idle: None,
                     proxy_command: Some(Box::new(ProxyCommandQuestion {
                         command: spec.to_string(),
                         program: key.program.clone(),
@@ -1374,6 +1363,7 @@ pub(crate) async fn open(
                         args: spec.args.clone(),
                         argv: argv.clone(),
                     })),
+                    ..HostKeyQuestion::about(host, port, shown)
                 };
                 let decision = asker.lock().await.ask(question).await;
                 let mut kept = false;
@@ -1479,21 +1469,7 @@ async fn start(
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: `setsid` is async-signal-safe and touches no memory
-            // of the parent.
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(())
-                    }
-                });
-            }
-        }
+        crate::process::own_session(&mut command);
         // No console window on Windows: `process::start` starts it so.
         crate::process::start(&mut command)
     })

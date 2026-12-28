@@ -287,10 +287,7 @@ fn identity(list: &str, value: &Value) -> String {
         other => write_canonical(other, &mut text),
     }
     hash.update(text.as_bytes());
-    hash.finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::logging::hex(hash.finalize())
 }
 
 /// `value` as JSON with each object's fields in the order of their names,

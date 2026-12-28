@@ -353,6 +353,12 @@ fn the_days_list_holds_runs_steps_and_pastes_newest_first_and_other_days_apart()
     // The next entry starts a line of its own, not on the cut one.
     activity.steps_started("Next", 1, "r1").unwrap();
     assert_eq!(activity.day(&today).unwrap().len(), 3);
+
+    // Nor does one cut in the middle of a character.
+    let mut bytes = fs::read(&file).unwrap();
+    bytes.extend_from_slice(b"{\"at\": \"Z\xc3\n");
+    fs::write(&file, bytes).unwrap();
+    assert_eq!(activity.day(&today).unwrap().len(), 3);
 }
 
 #[test]

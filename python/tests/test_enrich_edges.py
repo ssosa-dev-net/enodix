@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable, Dict, List
 from unittest import mock
 
-from enodix import enrich
+from enodix import _cli, enrich
 
 from support import BridgeTest
 
@@ -147,6 +147,31 @@ class Misbehaving(BridgeTest):
         # Ten at once: well under one after the other (12 x 0.4 s).
         self.assertLess(took, 12 * 0.4, took)
         self.assertEqual(len(seen), 12)
+
+    def test_many_hosts_are_asked_for_in_commands_short_enough_for_windows(self) -> None:
+        # A Windows command line holds at most 32767 characters.
+        names = [f"behind/a-host-with-a-rather-long-name-{n:04}.yaml" for n in range(900)]
+        for name in names:
+            self.workspace.write(name, "address: 192.0.2.1\njump_host: bastion.yaml\n")
+        commands: List[int] = []
+        tunnelled: List[str] = []
+        run = _cli.subprocess.run
+
+        def running(command: List[str], **options: Any) -> Any:
+            commands.append(len(" ".join(command)))
+            return run(command, **options)
+
+        def tunnels(*, hosts: List[str], **options: Any) -> Any:
+            commands.append(sum(len(f"--host {host} ") for host in hosts))
+            tunnelled.extend(hosts)
+            raise OSError("no tunnel in this test")
+
+        with mock.patch.object(_cli.subprocess, "run", running), mock.patch.object(enrich, "tunnels", tunnels):
+            by_id = self.collect(names, driver_of(lambda arguments: {}))
+        self.assertEqual(sorted(tunnelled), names)
+        self.assertLess(max(commands), 32767 - 2000)
+        for entry in by_id.values():
+            self.assertIn("could not be opened: OSError: no tunnel in this test", entry["error"])
 
     def test_a_device_that_does_not_answer_fails_with_the_timeout_it_was_given(self) -> None:
         hosts = self.hosts(2)

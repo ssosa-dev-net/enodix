@@ -519,6 +519,29 @@ async fn a_started_folder_can_be_cancelled_whole() {
     assert_eq!(browsers.cancel_folder(started.run), 0);
 }
 
+#[tokio::test]
+async fn a_folder_of_thousands_of_files_is_queued_and_cancelled_whole() {
+    const FILES: usize = 4_000;
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = local.path().join("top");
+    fs::create_dir_all(&top).unwrap();
+    for n in 0..FILES {
+        fs::write(top.join(format!("f{n:04}.txt")), b"x").unwrap();
+    }
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    assert_eq!(plan.files, FILES);
+
+    let (started, watches) = browsers.start_folder(plan.id, false).await.unwrap();
+    assert_eq!((started.added.len(), watches.len()), (FILES, FILES));
+    assert!(started.failures.is_empty());
+    browsers.cancel_folder(started.run);
+    let summary = summary(&browsers, started.run).await;
+    assert_eq!(summary.failed_count, 0, "{summary:?}");
+    assert_eq!(summary.done + summary.cancelled, FILES, "{summary:?}");
+}
+
 /// Makes `link` a link to the folder `target`: a symbolic link, or on
 /// Windows a junction (what `mklink /J` makes, which needs no privilege).
 fn link_dir(target: &Path, link: &Path) {

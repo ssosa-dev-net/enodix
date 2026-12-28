@@ -87,8 +87,8 @@ and the versions enodix installs no longer have the SHA-1 key exchanges and
 `ssh-rsa` host keys. So for a host with Legacy crypto on, enodix logs in to the
 device itself, as it does for a job, and carries the session between the script
 and the device. A script that uses the enodix inventory for Nornir needs no
-change, and **Fill in from devices** does the same for the drivers that go
-through Netmiko (Cisco IOS, NX-OS over SSH, and Arista EOS). Another script asks for it
+change, and **Fill in from devices** does the same for the devices it asks
+(Cisco IOS, IOS XR and NX-OS, and Arista EOS). Another script asks for it
 ([Devices that need outdated algorithms](../../python/README.md#devices-that-need-outdated-algorithms)).
 
 It needs what a job needs: a saved login, and a host key you trusted once in

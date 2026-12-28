@@ -3,10 +3,9 @@
 //! workspace, resolved with the same rules, so it may have a jump host of
 //! its own.
 
-use super::{
-    join, Folder, HostId, Origin, Protocol, ResolvedHost, Workspace, FOLDER_SETTINGS_FILE,
-};
+use super::{join, HostId, Origin, Protocol, ResolvedHost, Workspace, FOLDER_SETTINGS_FILE};
 use crate::names;
+use crate::paste::PasteSafety;
 
 /// Why a host's jump hosts cannot be worked out.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -88,22 +87,32 @@ impl Workspace {
     /// host it is reached through is. A chain that cannot be worked out
     /// (a jump host the workspace lacks) counts for what the host itself is.
     pub fn production_hosts(&self) -> std::collections::BTreeSet<HostId> {
-        let own: std::collections::BTreeSet<HostId> = self
-            .host_paste_safety()
-            .into_iter()
-            .filter(|(_, safety)| safety.always_confirms())
-            .map(|(id, _)| id)
-            .collect();
-        self.host_paste_safety()
-            .into_keys()
-            .filter(|id| {
-                own.contains(id)
-                    || self
-                        .resolve_host(id)
-                        .and_then(|host| self.jump_chain(&host).ok())
-                        .is_some_and(|chain| chain.iter().any(|jump| own.contains(&jump.host.id)))
-            })
+        let safety = self.host_paste_safety();
+        let production = |id: &HostId| safety.get(id).is_some_and(PasteSafety::always_confirms);
+        safety
+            .keys()
+            .filter(|id| self.touches(id, production))
+            .cloned()
             .collect()
+    }
+
+    /// Whether `id` is one of [`Self::production_hosts`], for the callers
+    /// that ask about a few hosts and not all of them.
+    pub fn touches_production(&self, id: &HostId) -> bool {
+        self.touches(id, |id| {
+            self.resolve_host(id)
+                .is_some_and(|host| host.paste_safety().always_confirms())
+        })
+    }
+
+    /// Whether `production` holds of the host `id` or of a jump host it is
+    /// reached through.
+    fn touches(&self, id: &HostId, production: impl Fn(&HostId) -> bool) -> bool {
+        production(id)
+            || self
+                .resolve_host(id)
+                .and_then(|host| self.jump_chain(&host).ok())
+                .is_some_and(|chain| chain.iter().any(|jump| production(&jump.host.id)))
     }
 
     /// The jump hosts `host` is reached through, in the order they are
@@ -207,24 +216,10 @@ impl Workspace {
     /// The id of the one host whose name is `name` (ignoring case and
     /// Unicode form); `None` when no host or several have it.
     pub(crate) fn host_named(&self, name: &str) -> Option<HostId> {
-        fn collect(folder: &Folder, folded: &str, found: &mut Vec<HostId>) {
-            found.extend(
-                folder
-                    .hosts
-                    .iter()
-                    .filter(|host| names::folded(&host.name) == folded)
-                    .map(|host| host.id.clone()),
-            );
-            for child in &folder.folders {
-                collect(child, folded, found);
-            }
-        }
-        let mut found = Vec::new();
-        collect(&self.tree, &names::folded(name), &mut found);
-        if found.len() == 1 {
-            found.pop()
-        } else {
-            None
-        }
+        self.places
+            .named
+            .get(&names::folded(name))
+            .cloned()
+            .flatten()
     }
 }

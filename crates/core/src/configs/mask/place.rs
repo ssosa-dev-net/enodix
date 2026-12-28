@@ -11,6 +11,13 @@ pub(super) const COMMUNITY_NAME: &str = "community-name: ";
 /// The same for ZeroTier's `identity=`, which holds its private key.
 pub(super) const ZEROTIER: &str = "zerotier-identity: ";
 
+/// The same for the `value=` of a RouterOS container's environment.
+pub(super) const CONTAINER_ENV: &str = "container-env: ";
+
+/// What stands before a `token` of IOS XE's `parameter-map type umbrella
+/// global`.
+pub(super) const UMBRELLA: &str = "umbrella: ";
+
 /// What stands before a line whose own name is a secret: a community of
 /// SONiC's `SNMP_COMMUNITY` table or of NVUE's YAML.
 pub(super) const SECRET_NAME: &str = "secret-name: ";
@@ -61,11 +68,13 @@ impl Places {
                 .find_map(|command| menu.split_once(command))
                 .map_or("", |(menu, _)| menu);
             match menu {
+                "container envs" => return CONTAINER_ENV,
                 "snmp community" => return COMMUNITY_NAME,
                 "zerotier" => return ZEROTIER,
                 _ => {}
             }
             return match self.menu.as_str() {
+                "container envs" if is("add") || is("set") => CONTAINER_ENV,
                 "snmp community" if is("add") || is("set") => COMMUNITY_NAME,
                 "zerotier" if is("add") || is("set") => ZEROTIER,
                 _ => "",
@@ -75,6 +84,8 @@ impl Places {
         if is("host") && parent.starts_with("snmp-server vrf ") {
             // IOS-XR.
             "snmp-server "
+        } else if is("token") && parent == "parameter-map type umbrella global" {
+            UMBRELLA
         } else if is("authentication") && parent.starts_with("hsrp ") {
             // IOS-XR and NX-OS.
             "standby "

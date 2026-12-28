@@ -507,9 +507,20 @@ impl Scheduling {
             .map(|schedule| task_for(&system.settings, schedule))
             .collect::<Result<Vec<_>, _>>()?;
         self.store.keep(workspace, &after)?;
-        for (task, schedule) in tasks.iter().zip(&changed) {
+        for (at, (task, schedule)) in tasks.iter().zip(&changed).enumerate() {
             if let Err(reason) = system.scheduler.register(task) {
                 let _ = self.store.keep(workspace, &before);
+                // Those already registered go back too. One that does not is
+                // put right by the next start's check.
+                for done in &changed[..at] {
+                    if let Some(Ok(old)) = before
+                        .iter()
+                        .find(|old| old.id == done.id)
+                        .map(|old| task_for(&system.settings, old))
+                    {
+                        let _ = system.scheduler.register(&old);
+                    }
+                }
                 return Err(SchedulingError::Register {
                     name: schedule.name.clone(),
                     reason,

@@ -4,33 +4,37 @@
 //! a time; the last one is kept (stopped) for its log until the next
 //! starts. Its changes reach every window as the `tftp-changed` event.
 //! The lock is held from the check to the start, so two starts at once
-//! cannot both run; quitting the app stops the server ([`stop_on_exit`]),
+//! cannot both run; quitting the app stops the server (`serve::stop_on_exit`),
 //! which removes the partial uploads.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
 
 use enodix_core::serve::tftp::{
     TftpOptions, TftpServer, TftpStatus, DEFAULT_MAX_TOTAL_UPLOAD, DEFAULT_MAX_UPLOAD,
     DEFAULT_MAX_UPLOAD_FILES, DEFAULT_PORT, DEFAULT_TIME_LIMIT, MAX_TIME_LIMIT,
 };
-use enodix_core::serve::{offer_addresses, typed_addresses, OfferedAddress, Peers};
+use enodix_core::serve::{offer_addresses, OfferedAddress};
 use enodix_core::session::{SessionDevice, SessionManager};
 use serde::Serialize;
-use tauri::{Manager, State};
-use tokio::sync::Mutex;
+use tauri::State;
 
-use crate::serve::{tell_windows, STOP_ON_EXIT_WAIT};
+use crate::serve::{peers, served, time_limit, Servers};
 use crate::AppHandle;
 
 /// Told to every window when the server's state or log changes.
 pub const TFTP_CHANGED_EVENT: &str = "tftp-changed";
 
+served!(
+    TftpServer,
+    TftpStatus,
+    "TFTP",
+    "a TFTP server is running already: stop it first",
+    TFTP_CHANGED_EVENT
+);
+
 /// The server, running or the last one stopped.
-#[derive(Default)]
-pub struct TftpServers(Mutex<Option<Arc<TftpServer>>>);
+pub type TftpServers = Servers<TftpServer>;
 
 /// What the start form offers.
 #[derive(Serialize)]
@@ -87,77 +91,22 @@ pub async fn tftp_start(
     any_address: bool,
     also: Option<Vec<String>>,
 ) -> Result<TftpStatus, String> {
-    if minutes == 0 {
-        return Err("the time limit must be at least a minute".into());
-    }
-    let peers = if any_address {
-        Peers::Any
-    } else {
-        Peers::OpenSessions {
-            sessions: manager.inner().clone(),
-            also: typed_addresses(&also.unwrap_or_default())?,
-        }
-    };
-    // Held until the new server is in place: a second start waits, then
-    // finds it running.
-    let mut slot = servers.0.lock().await;
-    if slot.as_ref().is_some_and(|server| server.listening()) {
-        return Err("a TFTP server is running already: stop it first".into());
-    }
+    let time_limit = time_limit(minutes)?;
+    let peers = peers(&manager, any_address, also)?;
     let mut options = TftpOptions::new(folder, SocketAddr::new(address, port), peers);
-    options.time_limit = Duration::from_secs(minutes.saturating_mul(60)).min(MAX_TIME_LIMIT);
+    options.time_limit = time_limit;
     options.allow_write = allow_write;
-    let server = Arc::new(
-        TftpServer::start(options)
-            .await
-            .map_err(|error| error.to_string())?,
-    );
-    let status = server.status();
-    *slot = Some(server.clone());
-    drop(slot);
-    tauri::async_runtime::spawn(tell_windows(app, server.watch(), TFTP_CHANGED_EVENT));
-    Ok(status)
+    servers.start(app, TftpServer::start(options)).await
 }
 
 /// The server's state and log; `None` if none was started.
 #[tauri::command]
 pub async fn tftp_status(servers: State<'_, TftpServers>) -> Result<Option<TftpStatus>, String> {
-    Ok(servers
-        .0
-        .lock()
-        .await
-        .as_ref()
-        .map(|server| server.status()))
+    Ok(servers.status().await)
 }
 
 /// Stops the server; once this returns its port is closed.
 #[tauri::command]
 pub async fn tftp_stop(servers: State<'_, TftpServers>) -> Result<Option<TftpStatus>, String> {
-    let server = servers.0.lock().await.clone();
-    let Some(server) = server else {
-        return Ok(None);
-    };
-    server.stop().await;
-    Ok(Some(server.status()))
-}
-
-/// Stops the server as the app quits: its port closes, and the partial
-/// files of the uploads going on are removed (only those it made, through
-/// their folders), even if a transfer has not ended yet.
-pub fn stop_on_exit(app: &AppHandle) {
-    let Some(servers) = app.try_state::<TftpServers>() else {
-        return;
-    };
-    tauri::async_runtime::block_on(async {
-        let server = servers.0.lock().await.clone();
-        if let Some(server) = server {
-            if tokio::time::timeout(STOP_ON_EXIT_WAIT, server.stop())
-                .await
-                .is_err()
-            {
-                eprintln!("the TFTP server had not stopped when the app closed");
-            }
-            server.remove_partials();
-        }
-    });
+    Ok(servers.stop().await)
 }

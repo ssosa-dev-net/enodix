@@ -277,29 +277,20 @@ fn bracketed(host: &str) -> String {
 }
 
 fn local(host: &str, port: &str) -> Result<ForwardKind, String> {
-    if host.is_empty() {
-        return Err("a local forward needs the host to reach".into());
-    }
-    if !plain_host(host) {
-        return Err(format!(
-            "`{}` is not a host name or address: use letters, digits, `.`, `-` and `_`",
-            host.escape_default()
-        ));
-    }
-    let port = port
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port != 0)
-        .ok_or_else(|| format!("`{port}` is not a port to reach (1 to 65535)"))?;
-    Ok(ForwardKind::Local {
-        host: host.to_owned(),
-        port,
-    })
+    let (host, port) = target(host, port, "a local forward needs the host to reach")?;
+    Ok(ForwardKind::Local { host, port })
 }
 
 fn remote(host: &str, port: &str) -> Result<ForwardKind, String> {
+    let none = "a remote forward needs the host to reach, or none for this computer";
+    let (host, port) = target(host, port, none)?;
+    Ok(ForwardKind::Remote { host, port })
+}
+
+/// The host and port to reach, as written; `none` says that no host is.
+fn target(host: &str, port: &str, none: &str) -> Result<(String, u16), String> {
     if host.is_empty() {
-        return Err("a remote forward needs the host to reach, or none for this computer".into());
+        return Err(none.into());
     }
     if !plain_host(host) {
         return Err(format!(
@@ -312,10 +303,7 @@ fn remote(host: &str, port: &str) -> Result<ForwardKind, String> {
         .ok()
         .filter(|port| *port != 0)
         .ok_or_else(|| format!("`{port}` is not a port to reach (1 to 65535)"))?;
-    Ok(ForwardKind::Remote {
-        host: host.to_owned(),
-        port,
-    })
+    Ok((host.to_owned(), port))
 }
 
 /// `text` split at the colons outside brackets, the brackets taken off.
@@ -445,6 +433,13 @@ struct Inner {
     requested: Vec<Requested>,
     /// The connection they were requested on, to cancel one that stops.
     device: Option<DeviceConnection>,
+}
+
+impl Inner {
+    /// The slot of the forward `name`.
+    fn slot(&mut self, name: &str) -> Option<&mut Slot> {
+        self.slots.iter_mut().find(|slot| slot.status.name == name)
+    }
 }
 
 /// A remote forward the device was asked for.
@@ -604,7 +599,7 @@ impl Forwards {
             },
         };
         let mut inner = self.inner();
-        match inner.slots.iter_mut().find(|s| s.status.name == name) {
+        match inner.slot(name) {
             Some(slot) => {
                 slot.status.last_failure = None;
                 match opened {
@@ -729,11 +724,7 @@ impl Forwards {
     fn granted(&self, forward: &PortForward, port: u32) {
         self.asked_for(&forward.name, port);
         let mut inner = self.inner();
-        if let Some(slot) = inner
-            .slots
-            .iter_mut()
-            .find(|s| s.status.name == forward.name)
-        {
+        if let Some(slot) = inner.slot(&forward.name) {
             slot.status.state = ForwardState::Listening {
                 address: forward.bind.to_string(),
                 port: u16::try_from(port).unwrap_or(forward.port),
@@ -814,7 +805,7 @@ impl Forwards {
     /// The forward `name` carries `open` connections now.
     fn carrying(&self, name: &str, open: usize) {
         let mut inner = self.inner();
-        if let Some(slot) = inner.slots.iter_mut().find(|s| s.status.name == name) {
+        if let Some(slot) = inner.slot(name) {
             if slot.status.is_listening() && slot.status.connections != Some(open) {
                 slot.status.connections = Some(open);
                 Self::report(&inner);
@@ -827,11 +818,7 @@ impl Forwards {
     pub(super) async fn stop(&self, name: &str) -> bool {
         let task = {
             let mut inner = self.inner();
-            let Some(slot) = inner
-                .slots
-                .iter_mut()
-                .find(|slot| slot.status.name == name && slot.status.is_listening())
-            else {
+            let Some(slot) = inner.slot(name).filter(|slot| slot.status.is_listening()) else {
                 return false;
             };
             let task = match slot.task.take() {
@@ -860,7 +847,7 @@ impl Forwards {
                 .await;
         }
         let mut inner = self.inner();
-        if let Some(slot) = inner.slots.iter_mut().find(|s| s.status.name == name) {
+        if let Some(slot) = inner.slot(name) {
             slot.status.state = ForwardState::Stopped;
             slot.status.connections = None;
         }
@@ -897,7 +884,7 @@ impl Forwards {
     /// ends.
     fn broke(&self, name: &str, reason: String) {
         let mut inner = self.inner();
-        if let Some(slot) = inner.slots.iter_mut().find(|s| s.status.name == name) {
+        if let Some(slot) = inner.slot(name) {
             slot.task = None;
             slot.status.connections = None;
             slot.status.state = ForwardState::Failed { reason };
@@ -914,7 +901,7 @@ impl Forwards {
     /// the reason changes, so a device failing thousands of connections
     /// the same way sends one change, not thousands.
     fn note_failure(inner: &mut Inner, name: &str, reason: String) {
-        if let Some(slot) = inner.slots.iter_mut().find(|s| s.status.name == name) {
+        if let Some(slot) = inner.slot(name) {
             if slot.status.last_failure.as_deref() != Some(reason.as_str()) {
                 slot.status.last_failure = Some(reason);
                 Self::report(inner);

@@ -379,11 +379,7 @@ pub(super) fn terminal_used(
         windows.last_used() != before
     };
     if changed {
-        let _ = app.emit_to(
-            MAIN_WINDOW,
-            SNIPPET_TARGET_EVENT,
-            snippet_target_of(&tabs, &records),
-        );
+        tell_snippet_target(&app, &tabs, &records);
     }
     Ok(())
 }
@@ -1210,15 +1206,7 @@ pub(super) fn session_windows_close_workspace(
             .collect();
         (done.closed, views)
     };
-    for (window, view) in views {
-        let _ = app.emit_to(
-            label_of(window).as_str(),
-            super::group::LAYOUT_CHANGED_EVENT,
-            view,
-        );
-    }
-    destroy_closed(&app, closed);
-    announce(&app, &tabs, &records);
+    tell_left(&app, &tabs, &records, closed, views);
     Ok(())
 }
 
@@ -1246,6 +1234,19 @@ pub(super) fn session_windows_close_files(
             .collect();
         (closed, views)
     };
+    tell_left(&app, &tabs, &records, closed, views);
+    Ok(())
+}
+
+/// Tells the windows that keep tabs after a switch of workspace their layout,
+/// `views`, and destroys those left without one, `closed`.
+fn tell_left(
+    app: &AppHandle,
+    tabs: &Tabs,
+    records: &SessionRecords,
+    closed: Vec<WindowId>,
+    views: Vec<(WindowId, WindowView)>,
+) {
     for (window, view) in views {
         let _ = app.emit_to(
             label_of(window).as_str(),
@@ -1253,9 +1254,8 @@ pub(super) fn session_windows_close_files(
             view,
         );
     }
-    destroy_closed(&app, closed);
-    announce(&app, &tabs, &records);
-    Ok(())
+    destroy_closed(app, closed);
+    announce(app, tabs, records);
 }
 
 /// What a session window is told when hosts were renamed or moved (#463).
