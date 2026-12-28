@@ -295,6 +295,6 @@ test("a host that moved with no question asked says why it asks now", () => {
       firstSecret: true,
     }),
   ).toBe(
-    "r1 at 10.0.0.1 was not confirmed when it moved there, as its login sent no secret then, and would now be sent one of the profile prod",
+    "r1 at 10.0.0.1 was not confirmed when it changed, as its login sent no secret then, and would now be sent one of the profile prod",
   );
 });

@@ -1115,7 +1115,7 @@ fn enter_enable_turned_on_after_a_move_nobody_was_asked_about_waits() {
     lab.rewrite("r1.yaml", &telnet_host(2302, ENABLE));
     assert_eq!(
         telnet_waits(&lab).as_deref(),
-        Some("r1 at 127.0.0.1 port 2302 was not confirmed when it moved there, as its login sent no secret then, and would now be sent one of the profile lab")
+        Some("r1 at 127.0.0.1 port 2302 was not confirmed when it changed, as its login sent no secret then, and would now be sent one of the profile lab")
     );
 }
 
@@ -1141,6 +1141,31 @@ fn another_profile_at_the_same_place_is_no_move() {
         .profile_chosen(&lab.workspace, &id, Some("agent"), "lab")
         .unwrap();
     assert_eq!(telnet_waits(&lab), None);
+}
+
+/// Another profile named outside the app, while its login sends nothing
+/// secret, asks nothing then; the first secret of it does.
+#[test]
+fn a_profile_named_with_nobody_asked_waits_before_its_first_secret() {
+    let with = |profile: &str, answering: &str| {
+        telnet_host(2301, answering).replace("profile: lab", &format!("profile: {profile}"))
+    };
+    let answering = "platform: ios\nanswer_login: true\n";
+    let mut lab = Lab::new(&[("r1.yaml", with("lab", answering))]);
+    let agent = ProfileAuth::Agent {
+        key: None,
+        only_this_key: false,
+    };
+    lab.profile_with("core", agent, Some(ENABLE_SECRET));
+    assert_eq!(telnet_waits(&lab), None);
+    lab.rewrite("r1.yaml", &with("core", answering));
+    assert_eq!(telnet_waits(&lab), None);
+    assert_eq!(telnet_waits(&lab), None);
+    lab.rewrite("r1.yaml", &with("core", ENABLE));
+    assert_eq!(
+        telnet_waits(&lab).as_deref(),
+        Some("r1 at 127.0.0.1 port 2301 was not confirmed when it changed, as its login sent no secret then, and would now be sent one of the profile core")
+    );
 }
 
 #[test]

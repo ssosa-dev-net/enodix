@@ -224,7 +224,7 @@ export function addressChangeText(change: AddressChange): string {
     : "";
   if (!change.profileChanged)
     return change.firstSecret && !moved
-      ? `${kind}${change.name} at ${place(change.now, way)} was not confirmed when it moved there, as its login sent no secret then, and would now be sent one of the profile ${change.profile}`
+      ? `${kind}${change.name} at ${place(change.now, way)} was not confirmed when it changed, as its login sent no secret then, and would now be sent one of the profile ${change.profile}`
       : text;
   const who = moved
     ? "; it"

@@ -298,7 +298,7 @@ impl fmt::Display for AddressChange {
             if self.first_secret && !moved {
                 write!(
                     f,
-                    "{kind}{} at {} was not confirmed when it moved there, as its login sent no secret then, and would now be sent one of the profile {}",
+                    "{kind}{} at {} was not confirmed when it changed, as its login sent no secret then, and would now be sent one of the profile {}",
                     self.name,
                     place(&self.now, self.way),
                     self.profile
@@ -530,6 +530,10 @@ struct KeptHost {
     /// the first login that does waits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unasked: bool,
+    /// The same for its profile: another one was named, with nobody asked.
+    /// A choice made in the app clears it ([`LoginPlaces::profile_chosen`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unasked_profile: bool,
 }
 
 impl KeptHost {
@@ -547,6 +551,7 @@ impl KeptHost {
             sighted: true,
             jumps: sighting.place.jumps,
             unasked: false,
+            unasked_profile: false,
         }
     }
 
@@ -571,6 +576,7 @@ impl KeptHost {
             sighted: false,
             jumps: place.jumps.clone(),
             unasked: false,
+            unasked_profile: false,
         }
     }
 
@@ -601,6 +607,8 @@ pub(crate) struct KeptLogin {
     pub(crate) sighted: bool,
     /// It moved there while its login sent no secret: nobody was asked.
     pub(crate) unasked: bool,
+    /// The same for its profile.
+    pub(crate) unasked_profile: bool,
 }
 
 /// How a place is kept: a proxy login under its secret's name, as an SSH
@@ -921,6 +929,7 @@ impl LoginPlaces {
         self.update(|kept| {
             for entry in kept.hosts.iter_mut().filter(|entry| taken(entry)) {
                 entry.profile = Some(to.to_owned());
+                entry.unasked_profile = false;
             }
         })
     }
@@ -1168,6 +1177,7 @@ impl KeptOfScope<'_> {
             profile: kept.profile.clone(),
             sighted: kept.sighted,
             unasked: kept.unasked,
+            unasked_profile: kept.unasked_profile,
         })
     }
 
@@ -1181,7 +1191,8 @@ impl KeptOfScope<'_> {
     }
 
     /// [`LoginPlaces::remember_by`], with the profile whose login went there
-    /// (#343). What is asked after it is told of it too: a second login of
+    /// (#343), and whether the place and the profile are new with nobody
+    /// asked. What is asked after it is told of it too: a second login of
     /// the same host and way, to another place, is compared with this one.
     pub(crate) fn remember(
         &mut self,
@@ -1189,10 +1200,11 @@ impl KeptOfScope<'_> {
         way: LoginWay,
         place: &LoginPlace,
         profile: Option<&str>,
-        unasked: bool,
+        (unasked, unasked_profile): (bool, bool),
     ) -> io::Result<()> {
         let mut gone = KeptHost::logged_in(self.scope, host, way, place, profile);
         gone.unasked = unasked;
+        gone.unasked_profile = unasked_profile;
         self.places.keep(gone.clone())?;
         self.hosts.insert((gone.host.clone(), gone.way), gone);
         Ok(())

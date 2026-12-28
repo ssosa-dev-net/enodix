@@ -2481,12 +2481,9 @@ impl<'a> Profiles<'a> {
         };
         let same_way = kept.way == leg.way;
         let same_place = stays_there(&kept.place, &leg.now);
-        let same_profile = kept
-            .profile
-            .as_deref()
-            .is_some_and(|before| names::same_name(before, &leg.profile));
-        // Moved there without a question, as nothing secret went.
-        let first_secret = same_way && kept.unasked && leg.sends_secret;
+        let same_profile = same_profile(&kept, leg);
+        // Changed without a question, as nothing secret went.
+        let first_secret = same_way && (kept.unasked || kept.unasked_profile) && leg.sends_secret;
         if same_way && same_place && same_profile && !first_secret {
             return None;
         }
@@ -2541,23 +2538,21 @@ impl<'a> Profiles<'a> {
         kept.by(&leg.host, leg.way).is_some_and(|kept| {
             !kept.sighted
                 && kept.place.same(&leg.now)
-                && (leg.way == LoginWay::Proxy
-                    || kept
-                        .profile
-                        .as_deref()
-                        .is_some_and(|before| names::same_name(before, &leg.profile)))
+                && (leg.way == LoginWay::Proxy || same_profile(&kept, leg))
         })
     }
 
-    /// Keeps where `leg` goes now, with its profile (#343), and whether it
-    /// moved there with nobody asked, as it sends no secret. Another profile
-    /// at the same place is no move.
+    /// Keeps where `leg` goes now, with its profile (#343), and whether the
+    /// place or the profile changed with nobody asked, as it sends no secret.
     fn remember(&self, kept: &mut KeptOfScope<'_>, leg: &Leg) -> std::io::Result<()> {
-        let unasked = !leg.sends_secret
-            && match kept.by(&leg.host, leg.way) {
-                Some(before) => before.unasked || !stays_there(&before.place, &leg.now),
-                None => true,
-            };
+        let unasked = match kept.by(&leg.host, leg.way) {
+            _ if leg.sends_secret => (false, false),
+            Some(before) => (
+                before.unasked || !stays_there(&before.place, &leg.now),
+                before.unasked_profile || !same_profile(&before, leg),
+            ),
+            None => (true, false),
+        };
         let profile = (leg.way != LoginWay::Proxy).then_some(leg.profile.as_str());
         kept.remember(&leg.host, leg.way, &leg.now, profile, unasked)
     }
@@ -2598,6 +2593,13 @@ impl<'a> Profiles<'a> {
 /// TLS on is no reason to ask.
 fn stays_there(before: &LoginPlace, now: &LoginPlace) -> bool {
     before.same(now) || (!before.tls && now.tls && before.same(&now.clone().with_tls(false)))
+}
+
+/// Whether `leg` sends the login of the profile kept.
+fn same_profile(kept: &places::KeptLogin, leg: &Leg) -> bool {
+    kept.profile
+        .as_deref()
+        .is_some_and(|before| names::same_name(before, &leg.profile))
 }
 
 impl Profiles<'_> {
