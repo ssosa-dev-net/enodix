@@ -1062,6 +1062,51 @@ fn plain_text_applies_character_erase_delete_and_insert() {
     assert_eq!(plain(&[b"one\x1b[1\n;2mtwo\x1b[0m\r\n"]), "one\ntwo\n");
 }
 
+/// What the terminal shows after a sequence it broke off, or on a row it went
+/// down to, is in the log.
+#[test]
+fn plain_text_ends_sequences_and_lines_where_the_terminal_does() {
+    for start in [
+        "\x1b]", "\x1b]0;t", "\x1bP1$q", "\x1bX", "\x1b_", "\x1b[1", "\x1b(", "\x1b",
+    ] {
+        for end in ["\x18", "\x1a", "\u{80}", "\u{9c}"] {
+            let text = format!("a{start}{end}b\r\nc\r\n");
+            assert_eq!(plain(&[text.as_bytes()]), "ab\nc\n", "{text:?}");
+        }
+    }
+    for down in [
+        "\x0b", "\x0c", "\x1bD", "\x1bE", "\u{84}", "\u{85}", "\x1b[E", "\x1b\n",
+    ] {
+        let text = format!("one\r{down}\x1b[2Ktwo\r\n");
+        assert_eq!(plain(&[text.as_bytes()]), "one\ntwo\n", "{text:?}");
+    }
+    let text = "one\x1b[Etwo\u{85}three\x1bEfour".as_bytes();
+    assert_eq!(plain(&[text]), "one\ntwo\nthree\nfour\n");
+}
+
+/// A device that sends without end does not fill the disk through the log.
+#[tokio::test]
+async fn a_log_gives_up_before_its_disk_is_full() {
+    let (_server, folders, manager, id, mut events) =
+        open_on_disk(|log| log.with_disk_reserve(u64::MAX)).await;
+    let mut failures = Vec::new();
+    output_and_failures(&mut events, PROMPT, &mut failures).await;
+    const COUNT: u32 = 150_000;
+    let listing = numbered_lines(COUNT);
+    let command = format!("lines {COUNT}\r").into_bytes();
+    manager.write(id, command).unwrap();
+    let end = [&listing[listing.len() - 1024..], PROMPT].concat();
+    output_and_failures(&mut events, &end, &mut failures).await;
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    closed_despite_the_disk(&mut events, &mut failures).await;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let why = failures[0].to_string();
+    assert!(why.contains("the disk is nearly full"), "{why}");
+    let log = log_once_it_holds(folders.2.path(), "the log gave up").await;
+    assert!(gave_up_line(&log).contains("the disk is nearly full"));
+    assert!(log.len() < listing.len());
+}
+
 #[test]
 fn plain_text_survives_huge_cursor_moves_and_endless_lines() {
     // Device output decides the counts; none may blow up the line.

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use closed_port::closed_port;
-use enodix_core::approvals::Approvals;
+use enodix_core::approvals::{Approvals, FileJobKey};
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{
     vault_file, AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore,
@@ -31,7 +31,7 @@ use enodix_core::preferences::Preferences;
 use enodix_core::session::{
     remembers_key_passphrases, SessionEvent, SessionManager, SessionTarget, SshTarget, TerminalSize,
 };
-use enodix_core::workspace::HostId;
+use enodix_core::workspace::{HostId, Workspace};
 use serde_json::Value;
 use syslog::{kinds, SyslogServer};
 use tempfile::TempDir;
@@ -964,6 +964,75 @@ fn a_snippet_with_steps_runs_its_steps_through_the_same_engine() {
     refused(&setup);
     assert_eq!(device.logins(), logins);
     assert_eq!(setup.runs().len(), 1);
+}
+
+/// What a workspace or a device says cannot act on the terminal: hidden
+/// characters are written out. The JSON has them as they are.
+#[test]
+fn hidden_characters_are_written_out_for_a_person() {
+    let device = Device::start("r1");
+    let named = "name: \"r1\\u202E\\e[2J\"\n";
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, named)),
+        (
+            "_snippets.yaml",
+            "Say: \"echo a\\u202Eb C:\\\\Temp\"\n".into(),
+        ),
+        (
+            "_jobs.yaml",
+            "Say:\n  snippet: Say\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+    let hidden = ['\u{1b}', '\u{202e}'];
+
+    let text = stdout(&setup.run("run", &["Say", "--plan"]));
+    assert!(text.contains(r"> echo a\u{202e}b C:\Temp"), "{text}");
+    assert!(text.contains(r"r1\u{202e}"), "{text}");
+    assert!(!text.contains(hidden), "{text:?}");
+    let plan = json(&setup.run("run", &["Say", "--plan", "--json"]));
+    let planned = entry(&plan, "hosts", "Site/r1.yaml");
+    assert!(planned["lines"]
+        .as_array()
+        .unwrap()
+        .contains(&Value::from("echo a\u{202e}b C:\\Temp")));
+
+    let text = stdout(&setup.run("run", &["Say"]));
+    assert!(!text.contains(hidden), "{text:?}");
+    let refused = setup.run("run", &["No\u{202e}ne"]);
+    assert!(!stderr(&refused).contains(hidden), "{}", stderr(&refused));
+}
+
+/// The dry run of a job that moves a file says what goes where.
+#[test]
+fn the_plan_of_a_fetch_says_from_where_and_into_which_folder() {
+    let fetched = TempDir::new().unwrap();
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        (
+            "_jobs.yaml",
+            format!(
+                "Get:\n  fetch_file: /etc/frr/frr.conf\n  into: '{}'\n  folder: Site\n",
+                fetched.path().display()
+            ),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+    let workspace = Workspace::open(&setup.workspace).unwrap();
+    let key = FileJobKey::of(&workspace, workspace.saved_job("Get").unwrap()).unwrap();
+    Approvals::in_data_folder(&setup.data)
+        .approve_file_job(&workspace, "Get", &key.digest())
+        .unwrap();
+    let output = setup.run("run", &["Get", "--plan"]);
+    let text = stdout(&output);
+    assert!(
+        text.contains("fetches /etc/frr/frr.conf into "),
+        "{text}\n{}",
+        stderr(&output)
+    );
 }
 
 #[test]

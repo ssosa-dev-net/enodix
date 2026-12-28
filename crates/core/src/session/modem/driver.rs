@@ -148,7 +148,12 @@ impl Driver {
 
     /// When [`Driver::tick`] is due.
     pub(in crate::session) fn due(&self) -> Option<Instant> {
-        let running = self.running.as_ref().map(|running| running.deadline());
+        let running = self.running.as_ref().map(|running| {
+            let deadline = running.deadline();
+            running
+                .status_due()
+                .map_or(deadline, |due| deadline.min(due))
+        });
         let over = self.ending.map(Ending::over);
         running
             .into_iter()
@@ -201,7 +206,7 @@ impl Driver {
         }
         loop {
             step.to_device.extend(running.take_output());
-            if let Some(status) = running.take_status() {
+            if let Some(status) = running.take_status(now) {
                 link.report(SessionEvent::Transfer(status));
             }
             let reads_on =
@@ -283,14 +288,22 @@ impl Driver {
     }
 
     /// The session's next command: what was held during the last transfer
-    /// goes before any other.
+    /// goes before any other. Input withdrawn meanwhile is dropped.
     pub(in crate::session) async fn command(&mut self, link: &mut Link) -> Command {
-        if !self.busy() {
-            if let Some(held) = self.held.pop_front() {
-                return held;
+        loop {
+            let held = if self.busy() {
+                None
+            } else {
+                self.held.pop_front()
+            };
+            let command = match held {
+                Some(held) => held,
+                None => link.command().await,
+            };
+            if !matches!(&command, Command::Write(input) if input.is_withdrawn()) {
+                return command;
             }
         }
-        link.command().await
     }
 
     /// Typed input or a break while [`Driver::busy`] (or a transfer asked for
@@ -320,7 +333,7 @@ impl Driver {
                 self.offers.started();
                 let _ = reply.send(Ok(()));
                 // Shown as waiting until it starts.
-                if let Some(status) = transfer.take_status() {
+                if let Some(status) = transfer.take_status(Instant::now()) {
                     link.report(SessionEvent::Transfer(status));
                 }
                 self.starting = Some(transfer);

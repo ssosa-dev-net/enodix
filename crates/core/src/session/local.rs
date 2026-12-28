@@ -647,12 +647,25 @@ struct Opened {
 }
 
 fn open(program: &str, target: &LocalTarget, size: PtySize) -> io::Result<Opened> {
+    if let Some(reason) = own::batch_problem(program, &target.args) {
+        return Err(io::Error::other(reason));
+    }
     let pair = native_pty_system()
         .openpty(size)
         .map_err(|error| io::Error::other(error.to_string()))?;
     let mut command = CommandBuilder::new(program);
     command.args(&target.args);
+    for (name, value) in crate::python::outside_the_bundle() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        }
+    }
     command.env("TERM", TerminalType::default().as_str());
+    if is_command_prompt(program) {
+        // It starts in the workspace's folder, which may be somebody else's.
+        command.env(own::NOT_FROM_THE_CURRENT_FOLDER, "1");
+    }
     for (name, value) in &target.environment {
         command.env(name, value);
     }
@@ -679,6 +692,12 @@ fn open(program: &str, target: &LocalTarget, size: PtySize) -> io::Result<Opened
         writer,
         child,
     })
+}
+
+/// Whether `program` is Windows' `cmd.exe`, by its name or its path.
+fn is_command_prompt(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    cfg!(windows) && ["cmd", "cmd.exe"].contains(&name.to_ascii_lowercase().as_str())
 }
 
 fn pty_size(size: TerminalSize) -> PtySize {

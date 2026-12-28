@@ -43,7 +43,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::copies::LogCopies;
+use super::held::Held;
 use super::ledger::fold;
 use super::root::make_folders_in;
 use crate::activity::ActivityLog;
@@ -763,7 +764,9 @@ fn read_back(
     identity: Option<Identity>,
 ) -> io::Result<(u64, String)> {
     hash_of(open).or_else(|error| {
-        let named = open_no_link(&root.join(file), Access::Read)?;
+        let parts: Vec<&str> = file.split('/').collect();
+        let (name, folders) = parts.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+        let named = Held::open(root, folders, false)?.file(name, Access::Read)?;
         if identity.is_none() || Identity::of(&named) != identity {
             return Err(error);
         }
@@ -1362,9 +1365,13 @@ impl KnownRuns {
 /// The ids of the job runs that the file `file` of a record tells of.
 fn runs_in(file: &Path) -> io::Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
-    for line in BufReader::new(open_no_link(file, Access::Read)?).split(b'\n') {
-        // One that cannot be read says nothing of a run.
-        if let Ok(line) = serde_json::from_slice::<Line>(&line?) {
+    let mut lines = BufReader::new(open_no_link(file, Access::Read)?);
+    while let Some(line) = next_line(&mut lines)? {
+        // One that is too long or cannot be read says nothing of a run.
+        let RecordLine::Line(line) = line else {
+            continue;
+        };
+        if let Ok(line) = serde_json::from_slice::<Line>(&line) {
             match line.entry {
                 Entry::JobStarted { id, .. }
                 | Entry::JobNotRun { id, .. }
@@ -1501,33 +1508,19 @@ pub(super) enum Access {
     Create,
 }
 
-/// Opens `path`, never through a link: the log folder may be one others can
-/// write, and a link planted there must not have the app write into, or
-/// copy, another file of the user's.
+/// Opens `path`, never through a link, nor in a folder that is one: the log
+/// folder may be one others can write, and a link planted there must not have
+/// the app write into, or copy, another file of the user's.
 pub(super) fn open_no_link(path: &Path, access: Access) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(access != Access::Read)
-        .create(access == Access::Create);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = crate::private::new_file(&mut options).open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::other(format!(
-            "{} is not a plain file",
-            path.display()
-        )));
-    }
-    Ok(file)
+    let text = |name: Option<&OsStr>| name.and_then(OsStr::to_str).map(str::to_owned);
+    let (Some(folder), Some(name)) = (path.parent(), text(path.file_name())) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let held = match (folder.parent(), text(folder.file_name())) {
+        (Some(above), Some(own)) => Held::open(above, &[&own], false)?,
+        _ => Held::open(folder, &[], false)?,
+    };
+    held.file(&name, access)
 }
 
 /// The day a file of the record is for, from its name; `None` for any other
@@ -1809,7 +1802,40 @@ mod tests {
     /// A handle that nothing can be read through, as one is on a share that
     /// was away for long.
     fn dead(path: &Path) -> File {
-        OpenOptions::new().write(true).open(path).unwrap()
+        fs::OpenOptions::new().write(true).open(path).unwrap()
+    }
+
+    /// A line far longer than any the app writes is passed over, and the runs
+    /// after it are found.
+    #[test]
+    fn a_line_too_long_hides_no_run() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let file = temp.path().join("2026-01-01.jsonl");
+        let started = |id: &str| {
+            let line = Line {
+                prev: None,
+                at: "2026-01-01T00:00:00Z".into(),
+                entry: Entry::JobEnded {
+                    id: id.into(),
+                    run: "run".into(),
+                    done: 1,
+                    failed: 0,
+                    not_tried: 0,
+                    cancelled: 0,
+                    sent_file: None,
+                    description: None,
+                },
+            };
+            serde_json::to_string(&line).unwrap()
+        };
+        let long = "x".repeat(usize::try_from(LONGEST_LINE).unwrap() + 10);
+        fs::write(
+            &file,
+            format!("{}\n{long}\n{}\n", started("a"), started("b")),
+        )
+        .unwrap();
+        let ids = runs_in(&file).unwrap();
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), ["a", "b"]);
     }
 
     #[test]

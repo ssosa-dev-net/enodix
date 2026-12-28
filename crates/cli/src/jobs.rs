@@ -41,12 +41,13 @@ use enodix_core::approvals::Approvals;
 use enodix_core::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use enodix_core::credentials::{LoginPlaces, Profiles};
 use enodix_core::data_folders;
+use enodix_core::import::netbox::visible;
 use enodix_core::inventory::Limit;
 use enodix_core::job::results::by_age::KnownJobs;
 use enodix_core::job::results::RunStore;
 use enodix_core::job::{
-    self, HostState, JobOptions, JobPlan, JobStep, JobTarget, SkipReason, SkippedHost, StartError,
-    Unattended, UnattendedRunError,
+    self, HostState, JobOptions, JobPlan, JobStep, JobTarget, PlannedHost, SkipReason, SkippedHost,
+    StartError, Unattended, UnattendedRunError,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::preferences::Preferences;
@@ -60,7 +61,8 @@ use crate::credentials::{
 };
 use crate::logs::Recording;
 use crate::{
-    arguments_and_limit, option_value, print, print_pretty, set_once, take_options, Failure, NAME,
+    arguments_and_limit, option_value, print, print_pretty, set_once, take_options, visible_lines,
+    warn, Failure,
 };
 
 /// The version of the JSON summary's format.
@@ -368,6 +370,9 @@ struct PlannedShown {
     /// with steps names the line it sends, not its own text (#162).
     #[serde(skip)]
     marked: Vec<usize>,
+    /// For a job that moves a file: what goes where, for a person.
+    #[serde(skip)]
+    moves: Option<String>,
 }
 
 /// What a run did. The field names are the JSON's contract, written out.
@@ -484,7 +489,7 @@ fn unattended(
     }
     let workspace = open_workspace(root)?;
     for problem in workspace.problems() {
-        eprintln!("{NAME}: warning: {problem}");
+        warn(problem);
     }
     // Runs and config versions are kept by the workspace's id, which the
     // app gives a workspace when it first opens it; nothing here writes
@@ -524,7 +529,7 @@ fn unattended(
         let known = KnownJobs::of(&workspace);
         let old = runs.delete_older_than(preferences.run_keep_days, known.as_ref());
         for error in old.failed {
-            eprintln!("{NAME}: warning: an old job run could not be deleted: {error}");
+            warn(format!("an old job run could not be deleted: {error}"));
         }
     }
     // A scheduled run that cannot run is kept, saying why (#329).
@@ -655,6 +660,7 @@ fn unattended(
                     lines: host.lines.iter().map(|line| line.text.clone()).collect(),
                     guarded: host.guarded.iter().map(|hit| hit.line.clone()).collect(),
                     marked: host.guarded.iter().map(|hit| hit.number).collect(),
+                    moves: moves(&planned, host),
                 })
                 .collect(),
             skipped,
@@ -914,7 +920,7 @@ fn report(done: Done, what: &str, switches: &Switches) -> Result<(), Failure> {
             });
         }
         // A failed host says more: the exit status is 1.
-        eprintln!("{NAME}: warning: {message}");
+        warn(message);
     }
     if summary.ok {
         if summary.skipped.is_empty() || switches.allow_skipped {
@@ -962,13 +968,16 @@ fn report_plan(plan: PlanShown, what: &str, switches: &Switches) -> Result<(), F
         );
         for host in &plan.hosts {
             out.push_str(&line("would run", &host.name, &host.id, &host.address));
+            if let Some(moves) = &host.moves {
+                out.push_str(&format!("      {}\n", visible(moves)));
+            }
             for (index, sent) in host.lines.iter().enumerate() {
                 let mark = if host.marked.contains(&(index + 1)) {
                     "  (guarded)"
                 } else {
                     ""
                 };
-                out.push_str(&format!("      > {sent}{mark}\n"));
+                out.push_str(&format!("      > {}{mark}\n", visible(sent)));
             }
         }
         for skipped in &plan.skipped {
@@ -1000,8 +1009,9 @@ fn text(summary: &Summary, what: &str) -> String {
     if let (Some(reason), Some(run)) = (&summary.not_run, &summary.run) {
         let schedule = summary.schedule.as_deref().unwrap_or_default();
         out.push_str(&format!(
-            "Did not run {what} (schedule {schedule:?}): {reason}.\nKept as run {run} with the \
-             app's runs.\n"
+            "Did not run {what} (schedule {schedule:?}): {}.\nKept as run {run} with the \
+             app's runs.\n",
+            visible(reason)
         ));
         return out;
     }
@@ -1046,10 +1056,14 @@ fn text(summary: &Summary, what: &str) -> String {
         ));
     }
     if let Some(git) = &summary.git {
-        out.push_str(&format!("{}\n", git.summary()));
+        out.push_str(&format!("{}\n", visible_lines(&git.summary())));
     }
     for (warning, hosts) in login_warnings(&summary.hosts) {
-        out.push_str(&format!("Warning for {}: {warning}.\n", hosts.join(", ")));
+        out.push_str(&format!(
+            "Warning for {}: {}.\n",
+            visible(&hosts.join(", ")),
+            visible(warning)
+        ));
     }
     let not_tried = |host: &HostShown| matches!(host.state, HostState::NotTried { .. });
     if summary.schedule.is_none() && summary.hosts.iter().any(not_tried) {
@@ -1088,7 +1102,23 @@ fn login_warnings(hosts: &[HostShown]) -> Vec<(&str, Vec<&str>)> {
     warnings
 }
 
+/// The file `host` of `plan` would be sent, or that would be fetched from it.
+fn moves(plan: &JobPlan, host: &PlannedHost) -> Option<String> {
+    if let (Some(file), Some(destination)) = (&plan.file, &host.destination) {
+        return Some(format!(
+            "sends {} ({} bytes) to {destination}",
+            file.name, file.size
+        ));
+    }
+    let (from, into) = (host.fetch_from.as_ref()?, host.fetch_into.as_ref()?);
+    Some(format!("fetches {from} into {into}"))
+}
+
+/// One host's line, for a terminal: the workspace names the host, and a
+/// device's words may be in `detail`, whose lines are put in one.
 fn line(state: &str, name: &str, id: &str, detail: &str) -> String {
+    let detail = visible(&detail.replace(['\r', '\n'], " "));
+    let (name, id) = (&visible(name), &visible(id));
     let who = if name == id {
         name.to_string()
     } else {

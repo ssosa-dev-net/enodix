@@ -2185,3 +2185,16 @@ r1:
         )]
     );
 }
+
+#[test]
+fn a_name_of_very_many_ranges_is_one_name() {
+    let many = format!("r{}\n", "[0:1]".repeat(20_000));
+    let inventory = NornirInventory::parse_ansible(&many).unwrap();
+    let import = NornirImport {
+        inventory,
+        target: "".into(),
+        group_folders: None,
+    };
+    let (_temp, _root, workspace) = workspace();
+    assert_eq!(import.preview(&workspace).unwrap().hosts.len(), 1);
+}

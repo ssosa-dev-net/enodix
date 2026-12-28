@@ -106,6 +106,22 @@ fn check_says_which_hosts_fail_and_what_was_not_checked() {
     assert!(!text.contains("S3cretWord") && !text.contains("Later"));
 }
 
+/// A workspace's own words cannot act on the terminal; the JSON has them as
+/// they are.
+#[test]
+fn check_writes_out_hidden_characters() {
+    let setup = Setup::new(
+        "\"N\\e[2J\\u202Etp\":\n  except: {Site/old.yaml: \"Go\\u009Bes\"}\n  ios: {must_have: ntp server *}\n",
+    );
+    let text = out(&setup.check(&[]));
+    assert!(text.contains(r"N\u{1b}[2J\u{202e}tp: "), "{text}");
+    assert!(text.contains(r"Site/old.yaml: Go\u{9b}es"), "{text}");
+    assert!(!text.contains(['\u{1b}', '\u{202e}', '\u{9b}']), "{text:?}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&setup.check(&["--json"]).stdout).expect("JSON");
+    assert!(json.to_string().contains('\u{202e}'), "{json}");
+}
+
 #[test]
 fn check_prints_json_and_csv() {
     let setup = Setup::new(CHECKS);

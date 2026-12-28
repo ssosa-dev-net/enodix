@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -144,8 +144,18 @@ pub struct DeviceFacts {
     pub os_version: Option<String>,
 }
 
+/// The longest text kept of a fact, or of why there is none, in characters.
+const MAX_TEXT: usize = 500;
+
+/// The largest facts file read, in bytes.
+const MAX_FACTS_BYTES: u64 = 64 * 1024 * 1024;
+
+fn shortened(text: &str) -> String {
+    text.trim().chars().take(MAX_TEXT).collect()
+}
+
 impl DeviceFacts {
-    /// Trims each value and drops blank ones.
+    /// Trims and shortens each value and drops blank ones.
     fn normalise(&mut self) {
         for value in [
             &mut self.vendor,
@@ -155,7 +165,7 @@ impl DeviceFacts {
         ] {
             *value = value
                 .take()
-                .map(|text| text.trim().to_string())
+                .map(|text| shortened(&text))
                 .filter(|text| !text.is_empty());
         }
     }
@@ -201,13 +211,24 @@ struct FactsFile {
     hosts: Vec<CollectedHost>,
 }
 
+fn read_text(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    let read = fs::File::open(path)?
+        .take(MAX_FACTS_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if read as u64 > MAX_FACTS_BYTES {
+        return Err(io::Error::other("there are too many"));
+    }
+    Ok(text)
+}
+
 impl CollectedFacts {
     /// The facts the script wrote to `path` for `hosts` (the job's, in
     /// plan order): each host's entry, or an error saying why there is none
     /// (`missing` when the file holds none for it). A file that is missing
     /// or cannot be read gives every host that reason.
     pub fn read(path: &Path, hosts: &[HostId], missing: &str) -> Self {
-        let text = match fs::read_to_string(path) {
+        let text = match read_text(path) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Self::failed(hosts, missing)
@@ -241,6 +262,7 @@ impl CollectedFacts {
             if let Some(facts) = &mut host.facts {
                 facts.normalise();
             }
+            host.error = host.error.map(|error| shortened(&error));
             reported.entry(host.id.clone()).or_insert(host);
         }
         Self {

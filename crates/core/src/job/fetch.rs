@@ -41,7 +41,7 @@ use super::{FetchedFile, HostResult, HostState, JobEvent, JobPlan, JobReport, Pl
 use super::{PlannedHost, HOST_VAULT_LOCKED};
 use crate::files::{hash_file, Outcome, Partial, Transfer, Transfers};
 use crate::known_hosts::KnownHosts;
-use crate::session::{JobJumps, JumpUse};
+use crate::session::{real_path, JobJumps, JumpUse};
 use crate::workspace::HostId;
 
 /// Where and what a host fetches.
@@ -51,14 +51,28 @@ pub(super) struct FetchWork {
     pub(super) remote: String,
     /// The folder the job fetches into.
     pub(super) folder: PathBuf,
+    /// Where that led when the job was planned ([`PlannedFolder::real`]).
+    pub(super) real: PathBuf,
     /// The host's folder in it: its name made safe, and unique among the
     /// job's hosts (set by [`assign_folders`]).
     pub(super) dir: String,
 }
 
+/// The local folder of a fetch job.
+pub(super) struct PlannedFolder {
+    pub(super) path: PathBuf,
+    /// Where it leads, links followed: the run writes nothing once it leads
+    /// elsewhere.
+    pub(super) real: PathBuf,
+}
+
 /// The local folder of a fetch job, or why it cannot be used. It may
-/// not exist yet: the run makes it.
-pub(super) fn planned_folder(path: &str, folder: &str) -> Result<PathBuf, PlanError> {
+/// not exist yet: the run makes it. `root` is the workspace's folder.
+pub(super) fn planned_folder(
+    path: &str,
+    folder: &str,
+    root: &Path,
+) -> Result<PlannedFolder, PlanError> {
     if path.trim().is_empty() {
         return Err(PlanError::NoFetchPath);
     }
@@ -70,19 +84,27 @@ pub(super) fn planned_folder(path: &str, folder: &str) -> Result<PathBuf, PlanEr
     if folder.is_empty() {
         return Err(refused("no folder was chosen"));
     }
-    let full = PathBuf::from(folder);
-    match std::fs::metadata(&full) {
+    let path = PathBuf::from(folder);
+    let real = super::led_by_links(&path, root).map_err(|reason| refused(&reason))?;
+    match std::fs::metadata(&path) {
         Ok(metadata) if !metadata.is_dir() => Err(refused("it is not a folder")),
-        Ok(_) => Ok(full),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(full),
-        Err(error) => Err(refused(&error.to_string())),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(refused(&error.to_string()))
+        }
+        _ => Ok(PlannedFolder { path, real }),
     }
 }
 
 /// The folder name a host named `name` gets in a fetch job's folder, before
-/// it is made unique among the job's hosts ([`safe_component`]).
+/// it is made unique among the job's hosts ([`safe_component`]). Never a
+/// hidden one: programs keep their settings in those (`.ssh`, `.git`), and
+/// the workspace names the hosts.
 pub fn folder_name(name: &str) -> String {
-    safe_component(name, "host")
+    let name = safe_component(name, "host");
+    match name.starts_with('.') {
+        true => format!("_{name}"),
+        false => name,
+    }
 }
 
 /// Gives each of the planned `hosts` its own folder in `folder`.
@@ -201,6 +223,12 @@ fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String
             work.folder.display()
         )
     })?;
+    if real_path(&work.folder, &std::env::current_dir().unwrap_or_default()) != work.real {
+        return Err(format!(
+            "{} leads to another place than when the job was planned: nothing was fetched",
+            work.folder.display()
+        ));
+    }
     let dir = work.folder.join(&work.dir);
     // Another job may make the folder between the look and the making:
     // then it is looked at again.

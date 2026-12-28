@@ -1832,3 +1832,61 @@ Match host *.corp
         .unwrap()
         .contains("an Include inside a Match block is not followed: the lines of a Match block are not applied"));
 }
+
+// --- What a file from somebody else may name and how much it may hold -----
+
+#[test]
+fn an_include_and_a_key_file_on_a_network_share_are_left_out() {
+    let (_temp, dir) = ssh_folder(&[(
+        "config",
+        "Include \\\\server.invalid\\s\\x.conf\nInclude //server.invalid/s/*\nHost r1\n  \
+         HostName 10.0.0.1\n  User ann\n  IdentityFile \\\\server.invalid\\keys\\id\n",
+    )]);
+    let (_workspace_temp, _root, workspace) = workspace();
+    let import = SshConfigImport::new(read_ssh(&dir), "");
+    let preview = import.preview(&workspace).unwrap();
+    assert_eq!(preview.included.len(), 2);
+    for include in &preview.included {
+        let why = include.reason.as_deref().unwrap();
+        assert!(why.contains("network share"), "{why}");
+    }
+    let key = preview
+        .skipped
+        .iter()
+        .find(|e| e.name == "r1: IdentityFile");
+    let why = key.unwrap().reason.as_deref().unwrap();
+    assert!(why.contains("network share"), "{why}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_include_of_what_is_no_plain_file_is_not_read() {
+    let (_temp, dir) = ssh_folder(&[("config", "Include /dev/zero\nHost r1\n")]);
+    let (_workspace_temp, _root, workspace) = workspace();
+    let import = SshConfigImport::new(read_ssh(&dir), "");
+    let preview = import.preview(&workspace).unwrap();
+    let why = preview.included[0].reason.as_deref().unwrap();
+    assert!(why.contains("not a plain file"), "{why}");
+    assert_eq!(preview.hosts.len(), 1);
+}
+
+#[test]
+fn lines_that_apply_to_very_many_hosts_are_listed_up_to_a_number() {
+    let names: String = (0..2_000).map(|n| format!(" r{n}")).collect();
+    let config = format!(
+        "User ann\n{}{}Host{names}\n",
+        "IdentityFile x\n".repeat(1_000),
+        (0..300)
+            .map(|n| format!("DynamicForward {}\n", 2000 + n))
+            .collect::<String>(),
+    );
+    let (_temp, _root, workspace) = workspace();
+    let import = SshConfigImport::new(SshConfig::parse(&config), "");
+    let preview = import.preview(&workspace).unwrap();
+    assert_eq!(preview.hosts.len(), 2_000);
+    assert!(preview.skipped.len() < 11_000, "{}", preview.skipped.len());
+    let more = preview.skipped.iter().filter(|e| e.name == "More lines");
+    assert_eq!(more.count(), 1);
+    let host = preview.hosts[0].host.as_ref().unwrap();
+    assert_eq!(host.settings.forwards.len(), 200);
+}

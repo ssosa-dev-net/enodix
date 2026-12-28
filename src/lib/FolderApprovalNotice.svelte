@@ -63,9 +63,10 @@
 
   async function approve() {
     const asking = root;
-    if (asking === null) return;
+    const shown = asked;
+    if (asking === null || shown === null) return;
     try {
-      await approveFolder(asking);
+      await approveFolder(asking, shown.id);
       asks += 1;
       answer = { root: asking, access: { kind: "approved" } };
       message = "";

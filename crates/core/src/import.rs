@@ -7,6 +7,7 @@
 //! and every import ends with an [`ImportReport`].
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -198,9 +199,21 @@ pub(crate) fn check_size(size: u64, most: u64) -> Result<(), String> {
 
 /// The bytes of the file at `path`, of at most `most`, or why it is not read.
 pub(crate) fn read_capped(path: &Path, most: u64) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|error| read_reason(&error))?;
-    check_size(meta.len(), most)?;
-    std::fs::read(path).map_err(|error| read_reason(&error))
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(most + 1).read_to_end(&mut bytes))
+        .map_err(|error| read_reason(&error))?;
+    check_size(bytes.len() as u64, most)?;
+    Ok(bytes)
+}
+
+/// [`read_capped`] for a file the user did not choose themselves: one that a
+/// chosen file names, or in a chosen folder. Only a plain file is opened.
+pub(crate) fn read_found(path: &Path, most: u64) -> Result<Vec<u8>, String> {
+    crate::plain_file::read(path, most).map_err(|error| match error.kind() {
+        std::io::ErrorKind::FileTooLarge => check_size(u64::MAX, most).unwrap_err(),
+        _ => read_reason(&error),
+    })
 }
 
 /// Whether a field called `name` holds a password or another secret (a
@@ -208,19 +221,33 @@ pub(crate) fn read_capped(path: &Path, most: u64) -> Result<Vec<u8>, String> {
 /// writes to the workspace. Judged by the name alone, erring on the side of
 /// leaving a field out.
 pub(crate) fn is_secret_name(name: &str) -> bool {
-    let name = name.to_lowercase();
-    let words: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect();
-    words.iter().any(|word| {
+    let whole = name.to_lowercase();
+    let whole = whole.split(|c: char| !c.is_alphanumeric());
+    let parts = words_of(name);
+    // Only at the end: a `pw_id` is a pseudowire's.
+    if parts.last().is_some_and(|word| word == "pw") {
+        return true;
+    }
+    whole.chain(parts.iter().map(String::as_str)).any(|word| {
+        // `password2` is one too.
+        let word = word.trim_end_matches(|c: char| c.is_ascii_digit());
         matches!(
-            *word,
+            word,
             "password"
                 | "passwords"
                 | "passwd"
                 | "pwd"
                 | "pass"
+                | "pswd"
+                | "passcode"
+                | "passwort"
+                | "kennwort"
+                | "contraseña"
+                | "contrasena"
+                | "clave"
+                | "senha"
+                | "motdepasse"
+                | "wachtwoord"
                 | "secret"
                 | "secrets"
                 | "passphrase"
@@ -236,11 +263,34 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
                 | "bearer"
         ) || word.ends_with("password")
             || word.ends_with("passwd")
+            || word.ends_with("community")
             || word.ends_with("secret")
             || word.ends_with("token")
             || word.ends_with("apikey")
             || word.ends_with("privatekey")
     })
+}
+
+/// The words of `name` in lower case, also where only a capital starts one:
+/// `snmpCommunity`, `SNMPCommunity`.
+fn words_of(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words = vec![String::new()];
+    for (at, c) in chars.iter().enumerate() {
+        let lower = |at: usize| chars.get(at).is_some_and(|c| c.is_lowercase());
+        let starts = c.is_uppercase() && at > 0 && (!chars[at - 1].is_uppercase() || lower(at + 1));
+        if starts || !c.is_alphanumeric() {
+            words.push(String::new());
+        }
+        if c.is_alphanumeric() {
+            words
+                .last_mut()
+                .expect("one is there")
+                .extend(c.to_lowercase());
+        }
+    }
+    words.retain(|word| !word.is_empty());
+    words
 }
 
 /// The hosts of the folder at `folder` by lower-case name, each under the

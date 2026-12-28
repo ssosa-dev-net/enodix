@@ -51,6 +51,13 @@ pub const MAX_WAITING_LOGINS_PER_ADDRESS: usize = 2;
 /// stops.
 pub const MAX_FAILED_LOGINS: u32 = 10;
 
+/// A connection held this long without a login being tried counts as a
+/// failed one: shorter ones are held back by [`CONNECTIONS_PER_ADDRESS`],
+/// so an address cannot keep the waiting places for good.
+const HELD_WITHOUT_LOGIN: Duration = Duration::from_secs(
+    RATE_WINDOW.as_secs() * MAX_WAITING_LOGINS_PER_ADDRESS as u64 / CONNECTIONS_PER_ADDRESS as u64,
+);
+
 /// A connection that sends nothing for this long is closed.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -100,6 +107,9 @@ struct Taken {
     address: IpAddr,
     /// Not logged in yet: counted against [`MAX_WAITING_LOGINS`].
     waiting: bool,
+    /// No login was tried on it yet.
+    untried: bool,
+    since: Instant,
 }
 
 /// What a server's status says of its door.
@@ -204,6 +214,8 @@ impl Door {
             Taken {
                 address,
                 waiting: true,
+                untried: true,
+                since: Instant::now(),
             },
         );
         drop(state);
@@ -228,18 +240,17 @@ impl Door {
         let answer = {
             let mut state = self.lock();
             let barred = state.barred(address);
+            if let Some(taken) = state.places.get_mut(&number) {
+                taken.untried = false;
+                taken.waiting &= !right || barred;
+            }
             if right && !barred {
-                if let Some(taken) = state.places.get_mut(&number) {
-                    taken.waiting = false;
-                }
                 Ok(())
             } else {
-                state.failed_logins += 1;
-                let failed = state.failed.entry(address).or_insert(0);
-                *failed = failed.saturating_add(1);
+                let failed = state.failed_login(address);
                 Err(if barred {
                     None
-                } else if *failed >= MAX_FAILED_LOGINS {
+                } else if failed >= MAX_FAILED_LOGINS {
                     Some(format!(
                         "wrong user name or password, {failed} times from this address: refused until the server stops"
                     ))
@@ -324,6 +335,14 @@ impl State {
         None
     }
 
+    /// Counts a failed login of `address`; how many it has now.
+    fn failed_login(&mut self, address: IpAddr) -> u32 {
+        self.failed_logins += 1;
+        let failed = self.failed.entry(address).or_insert(0);
+        *failed = failed.saturating_add(1);
+        *failed
+    }
+
     fn barred(&self, address: IpAddr) -> bool {
         self.failed
             .get(&address)
@@ -341,7 +360,14 @@ pub(super) struct Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.door.lock().places.remove(&self.number);
+        {
+            let mut state = self.door.lock();
+            if let Some(taken) = state.places.remove(&self.number) {
+                if taken.untried && taken.since.elapsed() >= HELD_WITHOUT_LOGIN {
+                    state.failed_login(taken.address);
+                }
+            }
+        }
         self.door.life.changed();
     }
 }
@@ -413,4 +439,36 @@ pub(super) fn about_a_connection(error: &std::io::Error) -> bool {
         error.kind(),
         ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::ConnectionRefused
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Peers;
+    use super::*;
+
+    #[test]
+    fn an_address_that_holds_places_without_logging_in_is_refused_in_the_end() {
+        let door = Door::new(
+            AllowedPeers::new(Peers::Any),
+            Life::new(Duration::from_secs(60)),
+        );
+        let peer = SocketAddr::from(([192, 0, 2, 1], 1000));
+        let held = |long: Duration| {
+            let Ok(place) = door.admit(peer) else {
+                panic!("no place")
+            };
+            let since = Instant::now().checked_sub(long).unwrap();
+            door.lock().places.get_mut(&place.number).unwrap().since = since;
+        };
+        // One closed soon, as by a check whether the port is open.
+        held(Duration::ZERO);
+        assert_eq!(door.counts().failed_logins, 0);
+        for _ in 0..MAX_FAILED_LOGINS {
+            held(HELD_WITHOUT_LOGIN);
+        }
+        assert_eq!(door.counts().barred, [peer.ip()]);
+        assert!(door.admit(peer).is_err());
+        // Others still get in.
+        assert!(door.admit(SocketAddr::from(([192, 0, 2, 2], 1000))).is_ok());
+    }
 }

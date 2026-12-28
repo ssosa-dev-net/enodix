@@ -949,6 +949,17 @@ pub const SOCKS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// that stays broken is reported.
 const ACCEPT_FAILURES: u32 = 50;
 
+/// The most connections one local or dynamic forward carries at once: far
+/// more than a browser opens, and other users of this computer can connect
+/// too. Further ones are closed until one ends.
+const CONNECTIONS_MAX: usize = 512;
+
+/// Whether `carried`, without the connections that ended, holds `most`.
+pub(crate) fn is_full(carried: &mut JoinSet<()>, most: usize) -> bool {
+    while carried.try_join_next().is_some() {}
+    carried.len() >= most
+}
+
 /// Accepts connections to one forward until aborted; aborting it ends the
 /// connections it carries too. How many it carries is reported if
 /// `counting`.
@@ -969,6 +980,15 @@ async fn serve(
             accepted = listener.accept() => match accepted {
                 Ok((socket, from)) => {
                     failures = 0;
+                    if is_full(&mut carried, CONNECTIONS_MAX) {
+                        if let Some(forwards) = forwards.upgrade() {
+                            forwards.failed(
+                                &forward.name,
+                                format!("it carries {CONNECTIONS_MAX} connections already"),
+                            );
+                        }
+                        continue;
+                    }
                     let forward = forward.clone();
                     let device = device.clone();
                     let forwards = forwards.clone();
@@ -1304,6 +1324,20 @@ mod tests {
 
     fn parsed(text: &str) -> PortForward {
         PortForward::parse("f", text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ended_makes_room() {
+        let mut carried = JoinSet::new();
+        for _ in 0..2 {
+            carried.spawn(std::future::pending::<()>());
+        }
+        assert!(!is_full(&mut carried, 3));
+        assert!(is_full(&mut carried, 2));
+        carried.abort_all();
+        while is_full(&mut carried, 2) {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[test]

@@ -3920,9 +3920,15 @@
                   withheld={view.withheld}
                   fallback={view.fallback}
                   oncancel={() => (view = { kind: "quick" })}
-                  onconnect={(credentials) =>
+                  onconnect={(credentials, shown) =>
                     connect(
-                      { kind: "host", workspace, id: host.id, credentials },
+                      {
+                        kind: "host",
+                        workspace,
+                        id: host.id,
+                        credentials,
+                        shown,
+                      },
                       host.name,
                       `${credentials.username}@${host.name}`,
                     )}

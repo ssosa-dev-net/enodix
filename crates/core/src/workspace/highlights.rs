@@ -29,6 +29,10 @@ use crate::highlight::{
 /// The file at the workspace root holding its highlight rules.
 pub const HIGHLIGHTS_FILE: &str = "_highlights.yaml";
 
+/// How many rules of its own a workspace may have. Each is looked for in every
+/// line a terminal shows.
+const MAX_RULES: usize = 200;
+
 const PATTERN: &str = "pattern";
 const COLOR: &str = "color";
 const ENABLED: &str = "enabled";
@@ -40,6 +44,7 @@ pub(super) fn load(document: &Mapping) -> (Vec<ListedRule>, Vec<String>) {
     let mut seen = HashSet::new();
     let mut built: Vec<ListedRule> = built_in_rules();
     let mut errors = Vec::new();
+    let mut too_many = false;
     for (key, definition) in document {
         let Some(name) = scalar_text(key).map(|name| name.trim().to_string()) else {
             errors.push("highlight rule names must be text".into());
@@ -60,11 +65,22 @@ pub(super) fn load(document: &Mapping) -> (Vec<ListedRule>, Vec<String>) {
                 continue;
             }
         };
+        let is_own = built_in(&name).is_none();
+        if is_own && own.len() == MAX_RULES {
+            if !too_many {
+                errors.push(format!(
+                    "it has more than {MAX_RULES} rules of its own: those from `{name}` on are \
+                     left out"
+                ));
+            }
+            too_many = true;
+            continue;
+        }
         let error = check_pattern(&rule.pattern).err();
         if let Some(error) = &error {
             errors.push(format!("highlight rule `{name}`: {error}"));
         }
-        if built_in(&name).is_some() {
+        if !is_own {
             let listed = built
                 .iter_mut()
                 .find(|listed| listed.rule.name == rule.name)

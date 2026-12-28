@@ -292,7 +292,8 @@ pub struct FileJobKey {
 /// user's choice in Preferences: no workspace names one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitFolderKey {
-    /// The folder the backups' files are written to.
+    /// The folder the backups' files are written to; when a link kept in a
+    /// git repository leads there, the folder as the user named it.
     pub folder: String,
     /// The top folder of the repository they are committed to: `folder`
     /// itself, when that is a submodule.
@@ -814,9 +815,14 @@ impl Approvals {
                 .as_ref()
                 .is_some_and(|before| self.file_job_approved(before));
         workspace.save_job(shown, job)?;
+        // Read back from the file, which somebody else may have changed since:
+        // the yes is for the job on screen.
+        let on_screen =
+            Workspace::job_as_saved(job).and_then(|job| FileJobKey::of(workspace, &job));
         let saved = workspace
             .saved_job(&job.name)
-            .and_then(|saved| FileJobKey::of(workspace, saved));
+            .and_then(|saved| FileJobKey::of(workspace, saved))
+            .filter(|saved| on_screen.as_ref() == Some(saved));
         if let Some(key) = saved.filter(|_| approve) {
             let _ = self.keep_file_job(&key);
         }

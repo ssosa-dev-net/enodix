@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::sessions::{capped, decode_text, description, source_of, unreadable, Session};
-use super::{read_capped, read_reason};
+use super::{read_capped, read_found, read_reason};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
 use crate::workspace::Settings;
@@ -153,7 +153,7 @@ fn read_dir(
             return Err(SecureCrtError::TooMany);
         }
         let source = source_of(folders, stem);
-        let text = read_capped(&entry.path(), MAX_INI_BYTES).and_then(|bytes| {
+        let text = read_found(&entry.path(), MAX_INI_BYTES).and_then(|bytes| {
             decode_text(&bytes).ok_or_else(|| "the file is not UTF-8 or UTF-16 text".into())
         });
         let mut session = match text {

@@ -226,6 +226,31 @@ async fn the_jump_hosts_login_is_asked_and_a_device_it_cannot_reach_ends_the_tab
     assert_eq!(bastion.logins(), 1);
 }
 
+/// The jump host's password goes with a lock of the vault, as other sessions'
+/// do: the tab's reconnect asks for it.
+#[tokio::test]
+async fn a_lock_drops_the_jump_hosts_login_and_a_reconnect_asks_for_it() {
+    let bastion = TestSshServer::start().await;
+    let folder = TempDir::new().unwrap();
+    let target = system_ssh_target(
+        Some(&no_client(&folder)),
+        &device_behind(closed_port().await, vec![bastion_at(&bastion)]),
+        Vec::new(),
+        &ClientAlgorithms::default(),
+    );
+    let (manager, id, mut events) = open(trusting(&[&bastion]), target).await;
+    output_until_closed(&mut events, Duration::from_secs(20)).await;
+    assert_eq!(bastion.logins(), 1);
+
+    assert_eq!(manager.forget_logins(), 1);
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+
+    let prompt = next_prompt(&mut events).await;
+    assert_eq!(prompt.name, "Jump host bastion");
+    assert_eq!(bastion.logins(), 1);
+}
+
 /// An installed client, or `None` (the test then says it is skipped). The
 /// client must run, too: one that is there but fails `ssh -V` is skipped.
 fn installed_client() -> Option<String> {

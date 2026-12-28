@@ -42,9 +42,9 @@ impl NornirInventory {
             file: NornirFile::Ansible,
             reason,
         };
-        let meta = std::fs::metadata(path).map_err(|e| io(super::read_reason(&e)))?;
-        super::check_size(meta.len(), MAX_BYTES).map_err(io)?;
-        let text = std::fs::read_to_string(path).map_err(|e| io(super::read_reason(&e)))?;
+        let bytes = super::read_capped(path, MAX_BYTES).map_err(io)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| io("stream did not contain valid UTF-8".into()))?;
         Self::parse_ansible(&text)
     }
 
@@ -505,39 +505,59 @@ fn unquote(text: &str) -> &str {
     text
 }
 
-/// The names a host pattern stands for: itself, or with its first
-/// `[a:b]` or `[a:b:step]` range (numbers, keeping the width of leading
-/// zeros, or single letters) written out, at most [`MAX_RANGE`] names.
+/// The longest host name whose ranges are written out: a name can have 253
+/// characters.
+const MAX_PATTERN: usize = 1024;
+
+/// The names a host pattern stands for: itself, or with its `[a:b]` and
+/// `[a:b:step]` ranges (numbers, keeping the width of leading zeros, or single
+/// letters) written out, up to the first that is none; at most [`MAX_RANGE`]
+/// names.
 fn expand(pattern: &str) -> Vec<String> {
-    let Some(open) = pattern.find('[') else {
+    if pattern.len() > MAX_PATTERN {
         return vec![pattern.to_string()];
-    };
-    let Some(close) = pattern[open..].find(']').map(|at| open + at) else {
-        return vec![pattern.to_string()];
-    };
-    let (head, range, tail) = (
-        &pattern[..open],
-        &pattern[open + 1..close],
-        &pattern[close + 1..],
-    );
-    let Some((from, to)) = range.split_once(':') else {
-        return vec![pattern.to_string()];
-    };
+    }
+    let mut names = vec![String::new()];
+    let mut rest = pattern;
+    while let Some((head, values, tail)) = first_range(rest) {
+        names = names
+            .iter()
+            .flat_map(|name| {
+                values
+                    .iter()
+                    .map(move |value| format!("{name}{head}{value}"))
+            })
+            .take(MAX_RANGE)
+            .collect();
+        rest = tail;
+    }
+    for name in &mut names {
+        name.push_str(rest);
+    }
+    names
+}
+
+/// What stands before the first range of `pattern`, what the range stands
+/// for, and what comes after it; `None` if the first `[` starts no range.
+fn first_range(pattern: &str) -> Option<(&str, Vec<String>, &str)> {
+    let open = pattern.find('[')?;
+    let close = open + pattern[open..].find(']')?;
+    let (from, to) = pattern[open + 1..close].split_once(':')?;
     let (to, step) = match to.split_once(':') {
         Some((to, step)) => (to, step.parse::<usize>().unwrap_or(0)),
         None => (to, 1),
     };
     if step == 0 {
-        return vec![pattern.to_string()];
+        return None;
     }
-    let names: Vec<String> = if let (Ok(a), Ok(b)) = (from.parse::<u64>(), to.parse::<u64>()) {
+    let values = if let (Ok(a), Ok(b)) = (from.parse::<u64>(), to.parse::<u64>()) {
         let width = if from.starts_with('0') { from.len() } else { 0 };
         if b < a || (b - a) / step as u64 >= MAX_RANGE as u64 {
-            return vec![pattern.to_string()];
+            return None;
         }
         (a..=b)
             .step_by(step)
-            .map(|n| format!("{head}{n:0width$}{tail}"))
+            .map(|n| format!("{n:0width$}"))
             .collect()
     } else {
         let (mut f, mut t) = (from.chars(), to.chars());
@@ -549,24 +569,10 @@ fn expand(pattern: &str) -> Vec<String> {
                     && a.is_ascii_lowercase() == b.is_ascii_lowercase()
                     && a <= b =>
             {
-                (a..=b)
-                    .step_by(step)
-                    .map(|c| format!("{head}{c}{tail}"))
-                    .collect()
+                (a..=b).step_by(step).map(String::from).collect()
             }
-            _ => return vec![pattern.to_string()],
+            _ => return None,
         }
     };
-    // A second range in the tail is expanded too.
-    names
-        .into_iter()
-        .flat_map(|name| {
-            if name.contains('[') && name != pattern {
-                expand(&name)
-            } else {
-                vec![name]
-            }
-        })
-        .take(MAX_RANGE)
-        .collect()
+    Some((&pattern[..open], values, &pattern[close + 1..]))
 }

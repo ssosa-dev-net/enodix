@@ -2632,3 +2632,71 @@ async fn an_ended_transfer_pushed_out_of_those_remembered_loses_its_part() {
     assert!(part.exists());
     assert_eq!(transfers.resume_kind(*id), ResumeKind::Available);
 }
+
+/// The permission bits of the only hidden file in `folder`.
+#[cfg(unix)]
+fn mode_of_the_hidden_file(folder: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    let hidden = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+        .expect("a hidden file");
+    hidden.metadata().unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_copy_beside_a_private_file_is_private_while_it_is_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let private = |path: &Path| {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let transfers = engine(&server).await;
+
+    fs::write(remote.path().join("up.cfg"), b"old").unwrap();
+    private(&remote.path().join("up.cfg"));
+    let path = local_file(&local, "up.cfg", &content(8 * MIB));
+    server.sftp_quirks().hold_from(MIB as u64);
+    let (_, mut watch) = transfers.add(HOST, Transfer::upload(&path, "/up.cfg"));
+    moving(&mut watch).await;
+    assert_eq!(mode_of_the_hidden_file(remote.path()), 0o600);
+    server.sftp_quirks().release();
+    done(outcome(watch).await);
+
+    fs::write(remote.path().join("down.cfg"), content(8 * MIB)).unwrap();
+    let target = local_file(&local, "down.cfg", b"old");
+    private(&target);
+    server.sftp_quirks().hold_from(MIB as u64);
+    let (_, mut watch) = transfers.add(HOST, Transfer::download("/down.cfg", &target));
+    moving(&mut watch).await;
+    assert_eq!(mode_of_the_hidden_file(local.path()), 0o600);
+    server.sftp_quirks().release();
+    done(outcome(watch).await);
+}
+
+// A file with a hole: no such size on a Windows disk without its room.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_download_larger_than_the_free_space_here_is_refused_before_it_starts() {
+    let (server, remote) = sftp_server().await;
+    let huge = fs::File::create(remote.path().join("huge.bin")).unwrap();
+    huge.set_len(8 << 40).unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local_file(&local, "huge.bin", b"the old copy");
+    let transfers = engine(&server).await;
+    let transfer = Transfer::download("/huge.bin", &target).keep_part(true);
+    let (_, watch) = transfers.add(HOST, transfer);
+    match outcome(watch).await {
+        Outcome::Failed { error, partial } => {
+            assert!(matches!(error, TransferError::NoRoomHere(_)), "{error:?}");
+            assert!(error.to_string().contains("free space"), "{error}");
+            assert_eq!(partial, Partial::Nothing);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fs::read(&target).unwrap(), b"the old copy");
+    assert_eq!(leftovers_local(&local), 0);
+}

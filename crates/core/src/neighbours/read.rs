@@ -160,7 +160,7 @@ fn counted(answer: &str) -> Option<usize> {
 /// description, has come.
 fn blocks<'a>(answer: &'a str, starts: &[&str], end: &str) -> Result<Vec<Vec<&'a str>>, String> {
     let mut blocks: Vec<Vec<&str>> = Vec::new();
-    let mut dashed = false;
+    let (mut dashed, mut described) = (false, false);
     let (mut before, mut empty) = ("", false);
     for line in answer.lines().map(str::trim) {
         if line.is_empty() {
@@ -175,13 +175,15 @@ fn blocks<'a>(answer: &'a str, starts: &[&str], end: &str) -> Result<Vec<Vec<&'a
                     true
                 }
                 Some(_) if dashed => after_dashes,
-                Some(block) => empty && block.iter().any(|line| value_of(line, end).is_some()),
+                Some(_) => empty && described,
             };
             if new {
+                described = false;
                 blocks.push(Vec::new());
             }
         }
         if let Some(block) = blocks.last_mut() {
+            described |= value_of(line, end).is_some();
             block.push(line);
         }
         (before, empty) = (line, false);

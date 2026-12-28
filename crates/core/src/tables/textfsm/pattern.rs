@@ -8,9 +8,53 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How often `fancy-regex` may go back in one match before it gives up.
 const STEPS: usize = 1_000_000;
+
+/// The sizes a pattern may have once compiled: it counts as the first that is
+/// enough. The last is what the `regex` crate allows.
+const SIZES: [usize; 3] = [64 << 10, 1 << 20, 10 << 20];
+/// What a pattern that cannot be used counts as: finding that out takes time.
+const REFUSED: usize = 1 << 20;
+
+/// How much room the patterns of a template or an index have left, all
+/// together.
+#[derive(Debug)]
+pub(in crate::tables) struct Room(AtomicUsize);
+
+impl Default for Room {
+    fn default() -> Self {
+        Self(AtomicUsize::new(512 << 20))
+    }
+}
+
+impl Room {
+    /// For the patterns that are shipped.
+    pub(in crate::tables) fn endless() -> Self {
+        Self(AtomicUsize::new(usize::MAX))
+    }
+
+    /// Whether a pattern was refused for want of room.
+    pub(in crate::tables) fn is_full(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == 0
+    }
+
+    /// All of it is gone once something does not fit.
+    fn take(&self, size: usize) -> bool {
+        let mut left = self.0.load(Ordering::Relaxed);
+        while let Err(now) = self.0.compare_exchange_weak(
+            left,
+            left.saturating_sub(size),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            left = now;
+        }
+        left > size
+    }
+}
 
 #[derive(Debug)]
 pub(in crate::tables) enum Pattern {
@@ -35,24 +79,36 @@ impl Found<'_> {
 }
 
 impl Pattern {
-    /// `python`, to be matched from the start of a text, as `re.match` does.
-    pub(in crate::tables) fn new(python: &str) -> Result<Self, String> {
-        let refused = |error: &str| format!("the pattern `{python}` cannot be used: {error}");
+    /// `python`, to be matched from the start of a text, as `re.match` does,
+    /// if `room` has enough left for it.
+    pub(in crate::tables) fn new(python: &str, room: &Room) -> Result<Self, String> {
+        let refused = |error: &str| {
+            let start: String = python.chars().take(200).collect();
+            let more = if start.len() < python.len() {
+                "…"
+            } else {
+                ""
+            };
+            format!("the pattern `{start}{more}` cannot be used: {error}")
+        };
+        if room.is_full() {
+            return Err(refused("all the patterns together are too large"));
+        }
         let converted = convert(python);
         if converted.named {
             return Err(refused(r"it names a character with `\N`"));
         }
         let anchored = format!(r"\A(?:{})", converted.text);
-        if !converted.fancy {
-            if let Ok(regex) = regex::Regex::new(&anchored) {
-                return Ok(Self::Plain(regex));
+        let mut why = String::new();
+        for size in SIZES {
+            match compiled(&anchored, converted.fancy, size) {
+                Ok(pattern) if room.take(size) => return Ok(pattern),
+                Ok(_) => return Err(refused("all the patterns together are too large")),
+                Err(error) => why = error,
             }
         }
-        fancy_regex::RegexBuilder::new(&anchored)
-            .backtrack_limit(STEPS)
-            .build()
-            .map(Self::Fancy)
-            .map_err(|error| refused(&error.to_string()))
+        room.take(REFUSED);
+        Err(refused(&why))
     }
 
     /// The numbers and names of the named groups.
@@ -90,6 +146,24 @@ impl Pattern {
                 .collect()
         }))
     }
+}
+
+/// `pattern`, if it takes no more than `size` once compiled.
+fn compiled(pattern: &str, fancy: bool, size: usize) -> Result<Pattern, String> {
+    if !fancy {
+        let plain = regex::RegexBuilder::new(pattern).size_limit(size).build();
+        match plain {
+            Ok(regex) => return Ok(Pattern::Plain(regex)),
+            Err(error @ regex::Error::CompiledTooBig(_)) => return Err(error.to_string()),
+            Err(_) => {}
+        }
+    }
+    fancy_regex::RegexBuilder::new(pattern)
+        .backtrack_limit(STEPS)
+        .delegate_size_limit(size)
+        .build()
+        .map(Pattern::Fancy)
+        .map_err(|error| error.to_string())
 }
 
 struct Converted {

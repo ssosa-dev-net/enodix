@@ -628,6 +628,11 @@ files. Until you say yes, the app does not even look whether the file is there.
   said yes in the app.
 - **Settings → Approvals on this computer** lists your yes and takes it
   back.
+- A link in the workspace folder that leads out of it is not followed: the job
+  is refused and says where the link leads. If you mean that place, choose it
+  itself. A link that stays inside the workspace works, and so does one outside
+  it. If the path leads somewhere else by the time the job runs, nothing is sent
+  or written.
 - The whole path goes into `_jobs.yaml`, which everybody who has the
   workspace can read. A path that is not whole (`images\x.bin`) is refused.
 
@@ -644,7 +649,8 @@ unless you ticked **Hosts left out do not count as a failure**.
 **New…** asks for a name, what it runs (a saved job, or the config backup),
 on which hosts (the job's own or every host, a folder, or a saved filter)
 and when. **Review the plan** then shows what each run will do, as
-`enodix-cli` will plan it: the hosts that run and how many at a time, the
+`enodix-cli` will plan it: the hosts that run and how many at a time, every
+line each one is sent (or the file it gets, or that is fetched from it), the
 ones left out and why, and hosts whose key is not trusted yet (a scheduled
 run never trusts a key: connect once from a terminal first). Production
 hosts and the lines the command guard asks about are left out unless you

@@ -29,13 +29,17 @@ use serde::Serialize;
 
 mod pattern;
 
-pub(super) use pattern::Pattern;
+pub(super) use pattern::{Pattern, Room};
 
 /// The most characters of a value's or a state's name.
 const MAX_NAME: usize = 48;
 /// The most rows of a table: no command shows as many, and a template must not
 /// fill the memory.
 const MAX_ROWS: usize = 200_000;
+/// The most memory of a table.
+pub(super) const MAX_TABLE: usize = 256 << 20;
+/// The longest a rule may be with the patterns of its values.
+const MAX_RULE: usize = 256 << 10;
 
 const LINE_OPS: [&str; 3] = ["Continue", "Next", "Error"];
 const RECORD_OPS: [&str; 4] = ["Clear", "Clearall", "Record", "NoRecord"];
@@ -86,10 +90,12 @@ pub enum ReadError {
     TooLong { line: usize },
     #[error("it makes more than {MAX_ROWS} rows")]
     TooMany,
+    #[error("it makes a table that is too large")]
+    TooLarge,
 }
 
 /// A cell of a [`Table`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(untagged)]
 pub enum Cell {
     Text(String),
@@ -104,10 +110,29 @@ impl Cell {
             Self::List(items) => items.is_empty(),
         }
     }
+
+    /// The memory it takes, about.
+    pub(super) fn size(&self) -> usize {
+        let item = |item: &Item| match item {
+            Item::Text(text) => text.len(),
+            Item::Groups(groups) => groups
+                .iter()
+                .map(|(name, text)| {
+                    let text = text.as_ref().map_or(0, String::len);
+                    2 * size_of::<String>() + name.len() + text
+                })
+                .sum(),
+        };
+        let held = match self {
+            Self::Text(text) => text.len(),
+            Self::List(items) => items.iter().map(|i| size_of::<Item>() + item(i)).sum(),
+        };
+        size_of::<Self>() + held
+    }
 }
 
 /// An entry of a [`Cell::List`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(untagged)]
 pub enum Item {
     Text(String),
@@ -120,6 +145,13 @@ pub enum Item {
 pub struct Table {
     pub header: Vec<String>,
     pub rows: Vec<Vec<Cell>>,
+}
+
+impl Table {
+    /// The memory its rows take, about.
+    pub(super) fn size(&self) -> usize {
+        self.rows.iter().flatten().map(Cell::size).sum()
+    }
 }
 
 /// A template, ready to read texts.
@@ -184,7 +216,8 @@ impl Template {
             .split('\n')
             .enumerate()
             .map(|(index, line)| (index + 1, line.trim_end()));
-        let values = values(&mut lines)?;
+        let room = Room::default();
+        let values = values(&mut lines, &room)?;
         let by_name: HashMap<&str, String> = values
             .iter()
             .map(|value| {
@@ -219,7 +252,7 @@ impl Template {
                     let message = "a rule starts with one or two spaces and a `^`";
                     return Err(TemplateError::at(line, message));
                 }
-                rules.push(rule(line, text.trim(), &values, &by_name)?);
+                rules.push(rule(line, text.trim(), &values, &by_name, &room)?);
             }
             states.insert(name.to_string(), rules);
         }
@@ -245,6 +278,7 @@ impl Template {
             template: self,
             held: self.values.iter().map(|_| Held::default()).collect(),
             rows: Vec::new(),
+            size: 0,
         };
         let mut state = &self.states["Start"];
         let mut ended = None;
@@ -292,6 +326,8 @@ struct Run<'t> {
     /// As [`Template::values`].
     held: Vec<Held>,
     rows: Vec<Vec<Cell>>,
+    /// The memory the rows take, about.
+    size: usize,
 }
 
 impl<'t> Run<'t> {
@@ -350,6 +386,7 @@ impl<'t> Run<'t> {
                             break;
                         }
                         row[index] = cell.clone();
+                        self.size += text.len();
                     }
                 }
                 Choice::List => {
@@ -396,7 +433,12 @@ impl<'t> Run<'t> {
         let empty = || Cell::Text(String::new());
         let row = self.held.iter();
         let row = row.map(|held| held.now.clone().unwrap_or_else(empty));
-        self.rows.push(row.collect());
+        let row: Vec<Cell> = row.collect();
+        self.size += row.iter().map(Cell::size).sum::<usize>();
+        if self.size > MAX_TABLE {
+            return Err(ReadError::TooLarge);
+        }
+        self.rows.push(row);
         self.clear();
         Ok(())
     }
@@ -448,6 +490,7 @@ fn comment(line: &str) -> bool {
 /// The `Value` lines at the top, up to the first empty one.
 fn values<'a>(
     lines: &mut impl Iterator<Item = (usize, &'a str)>,
+    room: &Room,
 ) -> Result<Vec<Value>, TemplateError> {
     let mut values: Vec<Value> = Vec::new();
     for (line, text) in lines {
@@ -464,7 +507,7 @@ fn values<'a>(
                 TemplateError::at(line, "an empty line is missing after the last `Value`")
             });
         };
-        let value = value(declared).map_err(|message| TemplateError::at(line, message))?;
+        let value = value(declared, room).map_err(|message| TemplateError::at(line, message))?;
         if values.iter().any(|other| other.name == value.name) {
             let message = format!("the value `{}` is there twice", value.name);
             return Err(TemplateError::at(line, message));
@@ -475,7 +518,7 @@ fn values<'a>(
 }
 
 /// `declared`: what comes after `Value `.
-fn value(declared: &str) -> Result<Value, String> {
+fn value(declared: &str, room: &Room) -> Result<Value, String> {
     let (first, rest) = declared
         .split_once(' ')
         .ok_or("a `Value` has a name and a pattern")?;
@@ -513,7 +556,7 @@ fn value(declared: &str) -> Result<Value, String> {
     if !regex.starts_with('(') || !closed {
         return Err(format!("the pattern `{regex}` is not in brackets"));
     }
-    let pattern = Pattern::new(regex)?;
+    let pattern = Pattern::new(regex, room)?;
     let grouped = choices.contains(&Choice::List) && pattern.has_names();
     Ok(Value {
         name: name.to_string(),
@@ -528,6 +571,7 @@ fn rule(
     text: &str,
     values: &[Value],
     by_name: &HashMap<&str, String>,
+    room: &Room,
 ) -> Result<Rule, TemplateError> {
     static MATCH_ACTION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(?P<match>.*)\s->(?P<action>.*)").unwrap());
@@ -555,7 +599,7 @@ fn rule(
     } else {
         substitute(matched, by_name).map_err(error)?
     };
-    let pattern = Pattern::new(&regex).map_err(error)?;
+    let pattern = Pattern::new(&regex, room).map_err(error)?;
     let fills = pattern
         .names()
         .filter_map(|(group, name)| {
@@ -623,6 +667,9 @@ fn substitute(text: &str, by_name: &HashMap<&str, String>) -> Result<String, Str
         };
         let found = by_name.get(name.as_str());
         whole.push_str(found.ok_or_else(|| format!("there is no value `{}`", name.as_str()))?);
+        if whole.len() > MAX_RULE {
+            return Err("it is too long with the patterns of its values".into());
+        }
     }
     whole.push_str(&text[from..]);
     Ok(whole)

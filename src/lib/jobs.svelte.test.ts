@@ -99,3 +99,33 @@ test("the lists of runs are read again once runs were deleted by age", async () 
   await shell.emit("runs-deleted", 3);
   expect(liveJobs.revision).toBe(before + 1);
 });
+
+test("a running host's long output keeps its last lines, and all of it at the end", () => {
+  const live = job();
+  const host = "Site/r1.yaml";
+  const chunk = "0123456789abcde\n".repeat(4096);
+  let sent = "";
+  for (let n = 0; n < 40; n += 1) {
+    const text = `part ${n}\n${chunk}`;
+    sent += text;
+    apply(live, { kind: "output", host, text });
+  }
+  expect(live.outputs[host].length).toBeLessThan(sent.length / 2);
+  expect(live.outputs[host]).toMatch(/^\(The start is left out/);
+  expect(live.outputs[host].endsWith(`part 39\n${chunk}`)).toBe(true);
+  apply(live, {
+    kind: "finished",
+    hosts: [
+      {
+        id: host,
+        name: "r1",
+        state: { kind: "done" },
+        output: sent,
+        backup: null,
+        exit_status: null,
+        bytes: null,
+      },
+    ],
+  });
+  expect(live.outputs[host]).toBe(sent);
+});

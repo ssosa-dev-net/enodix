@@ -48,6 +48,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use crate::approvals::Approvals;
 pub use crate::approvals::{ArgumentFile, ProxyCommandKey};
 use crate::policy::{self, ProxyCommands};
+use crate::python::RunFolder;
 
 use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, OpenError, ProxyFailure};
 
@@ -389,7 +390,9 @@ impl ProxyCommand {
 /// Why `program` (a full path) may not run: a batch file (`.bat`, `.cmd`,
 /// which Windows runs through `cmd.exe`, a shell), or a program in one of
 /// `refused` (the workspace's folders). Both compared after symbolic links
-/// are followed.
+/// are followed, the second also before: a program is started by the path it
+/// is written as, and may read what lies around that (a Python its virtual
+/// environment).
 pub(crate) fn refuse_program(program: &Path, refused: &[PathBuf]) -> Result<(), String> {
     let batch = |path: &Path| {
         path.extension()
@@ -405,7 +408,13 @@ pub(crate) fn refuse_program(program: &Path, refused: &[PathBuf]) -> Result<(), 
             program.display()
         ));
     }
-    if let Some(folder) = inside(&real, refused) {
+    let folder = inside(&real, refused).or_else(|| {
+        program
+            .ancestors()
+            .skip(1)
+            .find_map(|above| inside(&app_folder(above), refused))
+    });
+    if let Some(folder) = folder {
         return Err(format!(
             "the program {} is inside a folder the workspace holds or names ({}), where whoever writes the workspace could replace it: install it elsewhere",
             program.display(),
@@ -415,13 +424,11 @@ pub(crate) fn refuse_program(program: &Path, refused: &[PathBuf]) -> Result<(), 
     Ok(())
 }
 
-/// The folder a proxy command starts in: the user's home folder (on
-/// Windows, else the user's own temporary folder), never the app's current
-/// folder, which may be the workspace (`python -m relay`, `node relay`, a
-/// default configuration file and a library looked up there would load
-/// whatever the workspace holds). One inside the workspace's folders is
-/// passed over; on Unix the shared `/tmp` never stands in, so a home
-/// inside the workspace refuses the command.
+/// The folder a secret manager's client starts in: the user's home folder
+/// (on Windows, else the user's own temporary folder), never the app's
+/// current folder, which may be the workspace. One inside the workspace's
+/// folders is passed over; on Unix the shared `/tmp` never stands in, so a
+/// home inside the workspace refuses the client.
 pub(crate) fn working_folder(refused: &[PathBuf]) -> Result<PathBuf, String> {
     let home =
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
@@ -434,6 +441,19 @@ pub(crate) fn working_folder(refused: &[PathBuf]) -> Result<PathBuf, String> {
         .ok_or_else(|| {
             "there is no folder outside the workspace to start it in (the home folder is inside it): open the workspace from elsewhere".into()
         })
+}
+
+/// The folder a proxy command starts in: a new, empty one of its own. What
+/// a command finds from where it starts (`python -m netops.relay`, `node
+/// relay`, a default configuration file) is in no approval, and the home
+/// folder often holds the workspace.
+fn empty_folder(refused: &[PathBuf]) -> Result<RunFolder, String> {
+    let folder = RunFolder::new()
+        .map_err(|error| format!("no folder could be made to start it in: {error}"))?;
+    if inside(&app_folder(folder.path()), refused).is_some() {
+        return Err("there is no folder outside the workspace to start it in (the temporary folder is inside it): open the workspace from elsewhere".into());
+    }
+    Ok(folder)
 }
 
 /// The folders of `path` (written as a `PATH` is) that a program may look
@@ -652,8 +672,9 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
             let at = start + at;
             // A drive letter's `:` (Windows only): one letter, alone at the
             // piece's start or after an option's dashes and one glued
-            // letter (`C:\x`, `-FC:\x`), then a separator. `--config:/x`
-            // and `host:/x` are cut there.
+            // letter (`C:\x`, `-FC:\x`), then a separator. A blank starts
+            // anew, for a command line (`C:\a.exe C:\x`, [`named_paths`]).
+            // `--config:/x` and `host:/x` are cut there.
             let drive_colon = cfg!(windows)
                 && c == ':'
                 && at > start
@@ -661,6 +682,7 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
                 && is_sep(at + 1)
                 && {
                     let before = &arg[start..at - 1];
+                    let before = before.rsplit(char::is_whitespace).next().unwrap_or(before);
                     let option = before.trim_start_matches('-');
                     option.is_empty()
                         || (option.len() < before.len()
@@ -714,6 +736,37 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
     Ok(paths)
 }
 
+/// The absolute paths `arg` names, once files may be looked at
+/// ([`arg_paths`]): a blank belongs to a path only when a file or folder is
+/// there by the name that holds it (`/home/me/my keys`). Else the argument
+/// is a command line for the program to run (`ProxyCommand=/bin/sh /x/relay
+/// %h`), and each of its words is read as an argument.
+fn named_paths(arg: &str) -> Result<Vec<&str>, String> {
+    let blanks = |text: &str| text.chars().filter(|c| c.is_whitespace()).count();
+    let whole = arg_paths(arg)?;
+    let in_paths: usize = whole
+        .iter()
+        .filter(|path| {
+            Path::new(path)
+                .ancestors()
+                .filter(|part| {
+                    let name = part.file_name().unwrap_or_default();
+                    blanks(&name.to_string_lossy()) > 0
+                })
+                .all(Path::exists)
+        })
+        .map(|path| blanks(path))
+        .sum();
+    if in_paths == blanks(arg) {
+        return Ok(whole);
+    }
+    let mut paths = Vec::new();
+    for word in arg.split_whitespace() {
+        paths.extend(arg_paths(word)?);
+    }
+    Ok(paths)
+}
+
 /// Whether `text` (in [`comparable`] form) holds the folder `folder`
 /// (also in that form) as a whole: followed by a `/` or the end, so
 /// `c:/wsx` does not hold `c:/ws`.
@@ -733,8 +786,9 @@ fn holds_folder(text: &str, folder: &str) -> bool {
 /// text alone ([`arg_paths`]): a network or device path, a `file:` URL, a
 /// relative path, and an argument in which a workspace folder's path
 /// appears (whatever is glued before it); then an absolute path inside
-/// one of those folders (existing or not): whoever writes the workspace
-/// could replace what it names.
+/// one of those folders (existing or not), and one of a folder that holds
+/// one of them: whoever writes the workspace could replace what it names, or
+/// what is found below it.
 fn fingerprint(
     program: &Path,
     argv: &[String],
@@ -742,7 +796,7 @@ fn fingerprint(
 ) -> Result<(String, Vec<ArgumentFile>), String> {
     let named: Vec<Vec<&str>> = argv
         .iter()
-        .map(|arg| arg_paths(arg))
+        .map(|arg| named_paths(arg))
         .collect::<Result<_, _>>()?;
     let sha256 = file_hash(program, MAX_PROGRAM).map_err(|error| match error {
         Hashed::TooLarge => format!(
@@ -785,6 +839,16 @@ fn fingerprint(
             let real = real_path(Path::new(named), Path::new("/"));
             if let Some(folder) = inside(&real, refused) {
                 return Err(refusal(arg, &folder));
+            }
+            let above = [real.clone()];
+            if let Some(folder) = refused
+                .iter()
+                .find(|folder| inside(&app_folder(folder), &above).is_some())
+            {
+                return Err(format!(
+                    "the argument {arg} names a folder that holds one of the workspace's ({}), where whoever writes the workspace could replace what the command finds: name the file or folder it needs",
+                    folder.display()
+                ));
             }
             let path = real.display().to_string();
             // Only a regular file: never a device or a pipe, which could
@@ -985,6 +1049,8 @@ struct Running {
     exited: Mutex<Option<String>>,
     /// Set once it was ended and waited for.
     stopped: std::sync::atomic::AtomicBool,
+    /// The folder it started in, removed after it ended.
+    _folder: Option<RunFolder>,
 }
 
 impl Running {
@@ -1325,7 +1391,7 @@ pub(crate) async fn open(
         .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
     refuse_program(&program, &command.refused_folders)
         .map_err(|reason| failed(ProxyFailure::CommandRefused(reason)))?;
-    let folder = working_folder(&command.refused_folders)
+    let folder = empty_folder(&command.refused_folders)
         .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
     let (sha256, files) = fingerprint_of(&program, &argv, &command.refused_folders)
         .await
@@ -1414,7 +1480,7 @@ pub(crate) async fn open(
             key.program
         ))));
     }
-    let mut stream = start(&program, &argv, &folder, allowed()?)
+    let mut stream = start(&program, &argv, folder, allowed()?)
         .await
         .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
     stream.key = Some(key);
@@ -1449,22 +1515,22 @@ pub(crate) async fn open(
     }
 }
 
-/// Starts `program` with `argv` in `folder` ([`working_folder`]), its
+/// Starts `program` with `argv` in `folder` ([`empty_folder`]), its
 /// three streams piped (see the module).
 async fn start(
     program: &Path,
     argv: &[String],
-    folder: &Path,
+    folder: RunFolder,
     _allowed: ProxyCommands,
 ) -> Result<CommandStream, String> {
     let program = program.to_path_buf();
     let argv = argv.to_vec();
-    let folder = folder.to_path_buf();
+    let starts_in = folder.path().to_path_buf();
     let started = tokio::task::spawn_blocking(move || {
         let mut command = std::process::Command::new(&program);
         crate::python::leave_the_bundle(&mut command);
         command
-            .current_dir(&folder)
+            .current_dir(&starts_in)
             .args(&argv)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1480,7 +1546,10 @@ async fn start(
     let stdin = tree.child.stdin.take();
     let stdout = tree.child.stdout.take();
     let stderr = tree.child.stderr.take();
-    let running = Arc::new(Running::default());
+    let running = Arc::new(Running {
+        _folder: Some(folder),
+        ..Running::default()
+    });
     let ended = |tree: crate::process::Tree, error: io::Error| {
         end(tree, Arc::new(Running::default()));
         error.to_string()
@@ -1698,7 +1767,83 @@ mod tests {
         assert!(refuse_program(&roundabout, std::slice::from_ref(&workspace)).is_err());
         let outside = temp.path().join("relay.exe");
         std::fs::write(&outside, "x").unwrap();
+        #[cfg(unix)]
+        {
+            // By the path it is written as too, wherever a link leads.
+            let link = tools.join("relay");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(refuse_program(&link, std::slice::from_ref(&workspace)).is_err());
+            let around = temp.path().join("around");
+            std::os::unix::fs::symlink(&tools, &around).unwrap();
+            assert!(
+                refuse_program(&around.join("relay"), std::slice::from_ref(&workspace)).is_err()
+            );
+        }
         assert!(refuse_program(&outside, &[workspace]).is_ok());
+    }
+
+    /// An argument that is a command line itself is read word by word; a
+    /// path with a blank in it stays one path.
+    #[test]
+    fn a_command_line_in_an_argument_is_read_word_by_word() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let real = std::fs::canonicalize(temp.path()).unwrap();
+        let workspace = real.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("relay.sh"), "x").unwrap();
+        let spaced = real.join("my keys");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let program = real.join("relay.exe");
+        std::fs::write(&program, "x").unwrap();
+        let script = spaced.join("relay.sh");
+        std::fs::write(&script, "x").unwrap();
+        let plain = real.join("relay.sh");
+        std::fs::write(&plain, "x").unwrap();
+        let refused = [workspace];
+        let covers = |arg: String| fingerprint(&program, &[arg], &refused);
+
+        // As a user writes it: Windows gives real paths with a prefix.
+        let written = |path: &Path| {
+            let text = path.display().to_string();
+            text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+        };
+        let (program_path, at) = (written(&program), written(&real));
+        for arg in [
+            format!("ProxyCommand={program_path} ~/ws/relay.sh"),
+            format!("ProxyCommand={program_path} {at}/./ws/relay.sh"),
+            format!("https://proxy.example/x {at}/./ws/relay.sh"),
+        ] {
+            assert!(covers(arg.clone()).is_err(), "{arg}");
+        }
+
+        let files = |arg: String| -> Vec<PathBuf> {
+            let (_, files) = covers(arg).unwrap();
+            files.iter().map(|file| PathBuf::from(&file.path)).collect()
+        };
+        assert_eq!(
+            files(format!(
+                "ProxyCommand={program_path} {} bastion",
+                written(&plain)
+            )),
+            [program.clone(), plain]
+        );
+        assert_eq!(files(format!("-F{}", written(&script))), [script]);
+        // Not there yet, as a socket or a log may be.
+        assert!(files(format!("-S{}", written(&spaced.join("new")))).is_empty());
+        assert!(files("ProxyCommand=ssh -W 10.0.0.7:22 bastion".into()).is_empty());
+    }
+
+    /// A folder that holds the workspace leads to its files too.
+    #[test]
+    fn a_folder_that_holds_the_workspace_is_refused_in_an_argument() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let program = temp.path().join("relay.exe");
+        std::fs::write(&program, "x").unwrap();
+        let arg = format!("--chdir={}", temp.path().display());
+        let reason = fingerprint(&program, &[arg], &[workspace]).unwrap_err();
+        assert!(reason.contains("holds one of the workspace's"), "{reason}");
     }
 
     /// An absolute path of the workspace's, glued to an option or a

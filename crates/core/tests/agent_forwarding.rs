@@ -86,6 +86,128 @@ async fn a_forwarded_agent_answers_the_device_with_its_keys() {
     output_ending_with(&mut events, format!("{AGENT_KEYS}2\r\n").as_bytes()).await;
 }
 
+/// The first message each connection to an agent brings, by connection: a
+/// socket in front of `agent` that hands everything on.
+#[cfg(unix)]
+fn in_front_of(agent: &TestAgent, folder: &TempDir) -> (std::path::PathBuf, FirstMessages) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let path = folder.path().join("front.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let agent = agent.path().to_path_buf();
+    let first = FirstMessages::default();
+    let kept = first.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut agent = tokio::net::UnixStream::connect(&agent).await.unwrap();
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let length = client.read_u32().await.unwrap();
+                let mut message = vec![0; length as usize];
+                client.read_exact(&mut message).await.unwrap();
+                kept.lock().unwrap().push(message.clone());
+                agent.write_u32(length).await.unwrap();
+                agent.write_all(&message).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut agent).await;
+            });
+        }
+    });
+    (path, first)
+}
+
+#[cfg(unix)]
+type FirstMessages = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+/// The agent is told which server a forwarded connection comes from, so
+/// that it can hold a key to the hosts the key was added for.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_forwarded_connection_is_bound_to_its_server_first() {
+    let server = TestSshServer::start().await;
+    let agent = TestAgent::start(&[server.client_key().clone()]).await;
+    let folder = TempDir::new().unwrap();
+    let (path, first) = in_front_of(&agent, &folder);
+    let manager = support::manager();
+    let target = SshTarget {
+        username: USERNAME.into(),
+        auth: SshAuth::Agent(SshAgent::At(path)),
+        agent_forwarding: true,
+        ..server.target()
+    };
+    let (id, mut events) = connected_to(&manager, target).await;
+    let before = first.lock().unwrap().len();
+
+    manager.write(id, b"agent\r".to_vec()).unwrap();
+    output_ending_with(&mut events, format!("{AGENT_KEYS}1\r\n").as_bytes()).await;
+
+    let first = first.lock().unwrap();
+    assert_eq!(first.len(), before + 1);
+    let mut bind = vec![27, 0, 0, 0, 24];
+    bind.extend_from_slice(b"session-bind@openssh.com");
+    assert_eq!(first[before][..bind.len()], bind);
+    assert_eq!(first[before].last(), Some(&1), "it is a forwarded one");
+}
+
+/// An agent that hangs up when told of the server, as one that does not know
+/// the request may, is still reached.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_that_hangs_up_on_being_told_the_server_is_forwarded() {
+    let server = TestSshServer::start().await;
+    let agent = TestAgent::start(&[server.client_key().clone()]).await;
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("agent");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let behind = agent.path().to_path_buf();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut agent = tokio::net::UnixStream::connect(&behind).await.unwrap();
+            tokio::spawn(async move {
+                let mut start = [0; 5];
+                client.read_exact(&mut start).await.unwrap();
+                if start[4] == 27 {
+                    return;
+                }
+                agent.write_all(&start).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut agent).await;
+            });
+        }
+    });
+    let manager = support::manager();
+    let target = SshTarget {
+        username: USERNAME.into(),
+        auth: SshAuth::Agent(SshAgent::At(path)),
+        agent_forwarding: true,
+        ..server.target()
+    };
+    let (id, mut events) = connected_to(&manager, target).await;
+    manager.write(id, b"agent\r".to_vec()).unwrap();
+    output_ending_with(&mut events, format!("{AGENT_KEYS}1\r\n").as_bytes()).await;
+}
+
+/// A device gets so many connections to the agent at once; when one ends,
+/// there is room again.
+#[tokio::test]
+async fn a_device_gets_only_so_many_connections_to_the_agent() {
+    let server = TestSshServer::start().await;
+    let agent = TestAgent::start(&[server.client_key().clone()]).await;
+    let manager = support::manager();
+    let (_id, _events) = connected(&manager, &server, &agent, true).await;
+
+    let mut open = Vec::new();
+    for _ in 0..32 {
+        open.push(server.open_agent().await.unwrap());
+    }
+    assert!(server.open_agent().await.is_err());
+
+    open.pop().unwrap().close().await.unwrap();
+    let until = std::time::Instant::now() + WAIT;
+    while server.open_agent().await.is_err() {
+        assert!(std::time::Instant::now() < until, "there is never room");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn the_agent_is_not_forwarded_unless_asked() {
     let server = TestSshServer::start().await;

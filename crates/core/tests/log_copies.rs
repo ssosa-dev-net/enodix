@@ -2188,3 +2188,27 @@ async fn a_syslog_connection_the_server_closed_is_made_again() {
     let mut second = streams.recv_timeout(LONG).unwrap();
     is_the_log(&setup, &until_finished(|| framed(&mut second).unwrap()));
 }
+
+/// A record that a link in the log folder leads to is not this folder's.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_record_behind_a_link_is_not_copied() {
+    let setup = setup();
+    let private = setup.root.parent().unwrap().join("private");
+    fs::create_dir_all(&private).unwrap();
+    fs::create_dir_all(&setup.root).unwrap();
+    fs::write(private.join("2026-01-01.jsonl"), "private\n").unwrap();
+    std::os::unix::fs::symlink(&private, setup.root.join(RECORD_FOLDER)).unwrap();
+    setup.copies.set(Some(setup.base.clone()), None);
+    setup.copies.catch_up(&setup.root);
+    setup.copies.wait(Duration::from_secs(3));
+    let mut left = setup.copied_to();
+    while let Some(path) = left.pop() {
+        if path.is_dir() {
+            left.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            let copied = fs::read(&path).unwrap();
+            assert!(!copied.starts_with(b"private"), "{}", path.display());
+        }
+    }
+}

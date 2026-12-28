@@ -1624,8 +1624,11 @@ impl HostRunner {
         self.state(HostState::Running);
 
         let first = self.wait_for(events, &patterns, false, Expect::First).await;
-        // The login is over: what the device shows from now is its own.
-        self.login_secret = None;
+        // The login is over: what the device shows from now is its own. But
+        // for a login that failed, whose last line may still be its echo.
+        if matches!(first, Ok(Shown::Prompt)) {
+            self.login_secret = None;
+        }
         let heard = self.login_heard.take();
         match first {
             Ok(Shown::Prompt) => {
@@ -1639,7 +1642,7 @@ impl HostRunner {
             Ok(Shown::PrivilegePrompt) => {
                 return failed(format!(
                     "the device asked {:?} after logging in, before its first prompt; a job never answers login questions",
-                    self.text.current_line().trim()
+                    self.without_logins(self.text.current_line()).trim()
                 ))
             }
             Err(error) => {
@@ -1648,13 +1651,13 @@ impl HostRunner {
                     NoPrompt::TimedOut if heard.is_some_and(|heard| heard.refused(&last)) => {
                         format!(
                             "the device refused the login (its last line is {:?}): check the username and password of the host's credential profile",
-                            last.trim()
+                            self.without_logins(last).trim()
                         )
                     }
                     NoPrompt::TimedOut if self.answered_login => format!(
                         "no prompt after logging in: the device showed nothing more for {}, and its last line is {:?} (were its login questions answered from the credential profile, and does the platform {}'s prompt pattern match?)",
                         span(self.options.command_timeout),
-                        self.text.current_line().trim(),
+                        self.without_logins(last).trim(),
                         host.platform
                     ),
                     NoPrompt::TimedOut => format!(
@@ -2162,8 +2165,11 @@ impl HostRunner {
         // Only the answer to the question can be its echo. What the device
         // shows afterwards is the user's: a configuration that holds the
         // same text as the secret is kept as it is, not with part of it
-        // replaced.
-        self.typed_secret = None;
+        // replaced. Without an answer the host ends, and its last line may
+        // still be that echo.
+        if shown.is_ok() {
+            self.typed_secret = None;
+        }
         let entered = match shown {
             Ok(Shown::Prompt) if self.text.current_line().trim() == before => Err(refused()),
             Ok(Shown::Prompt) => Ok(()),
@@ -2656,11 +2662,9 @@ impl HostRunner {
         .then(Instant::now);
     }
 
-    fn add_output(&mut self, mut text: String) {
-        if text.is_empty() {
-            return;
-        }
-        // Complete lines: an echoed secret is whole in one of them.
+    /// `text` without the password or enable secret that was typed and may
+    /// still be echoed.
+    fn without_logins(&self, mut text: String) -> String {
         for secret in [&self.typed_secret, &self.login_secret]
             .into_iter()
             .flatten()
@@ -2670,7 +2674,15 @@ impl HostRunner {
                 text = text.replace(secret, HIDDEN_SECRET);
             }
         }
-        text = self.hide_step_secrets(text);
+        text
+    }
+
+    fn add_output(&mut self, mut text: String) {
+        if text.is_empty() {
+            return;
+        }
+        // Complete lines: an echoed secret is whole in one of them.
+        text = self.hide_step_secrets(self.without_logins(text));
         if self.echo.is_some() {
             text = self.hide_echo(text);
         }
@@ -2866,9 +2878,9 @@ fn config_shown(shown: &str, prompt: &str, command: &str, ignored: Option<&Regex
         lines.remove(0);
     }
     cut_past_prompt(&mut lines, prompt, ignored);
-    while lines.first().is_some_and(|line| line.trim().is_empty()) {
-        lines.remove(0);
-    }
+    // At once: a device may send millions of them.
+    let blank = lines.iter().take_while(|line| line.trim().is_empty());
+    lines.drain(..blank.count());
     while lines.last().is_some_and(|line| {
         line.trim().is_empty() || ignored.is_some_and(|ignored| ignored.is_match(line))
     }) {
@@ -3205,4 +3217,20 @@ pub(crate) fn login_question_refused(prompt: &LoginPrompt) -> String {
         (None, false) => format!(" ({})", prompt.name),
     };
     format!("the login asked {questions}{from}; a job never answers login questions")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_lines_before_a_configuration_cost_no_time() {
+        let shown = format!("{}hostname r1\n\n", "\n".repeat(1_000_000));
+        let begun = std::time::Instant::now();
+        assert_eq!(
+            config_shown(&shown, "r1#", "show run", None),
+            "hostname r1\n"
+        );
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10));
+    }
 }

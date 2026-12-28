@@ -397,6 +397,88 @@ fn a_relative_repository_path_is_refused() {
     assert!(reason.contains("not a full path"), "{reason}");
 }
 
+/// Whoever writes to the repository around an allowed folder can put files
+/// in it that make a repository of the folder itself, settings and hooks
+/// included: nothing is committed there and none of them runs.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_holds_files_of_gits_own_is_no_repository() {
+    use std::os::unix::fs::PermissionsExt;
+    if !git_installed() {
+        return;
+    }
+    for own in ["netops/configs", "netops"] {
+        let temp = TempDir::new().unwrap();
+        let (repo, folder, store) = outer(&temp, &Approvals::in_memory());
+        allow(&store, &folder);
+        committed(back_up_r1(&store));
+
+        let ran = temp.path().join("ran");
+        let own = repo.join(own);
+        for name in ["objects", "refs/heads", "hooks"] {
+            fs::create_dir_all(own.join(name)).unwrap();
+        }
+        fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let settings = format!(
+            "[core]\nbare = false\nworktree = {}\n[user]\nname = T\nemail = t@example.com\n",
+            repo.display()
+        );
+        fs::write(own.join("config"), settings).unwrap();
+        for hook in ["pre-commit", "post-index-change"] {
+            let hook = own.join("hooks").join(hook);
+            fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        kept(&store, "r1", "hostname r1\nend\n");
+        let reason = failed(back_up_r1(&store));
+        assert!(reason.contains("git's own folder"), "{reason}");
+        assert!(!ran.exists());
+        assert!(store.outer_repository(&folder).is_err());
+        assert_eq!(commits(&repo), 2);
+    }
+}
+
+/// A folder that became a link, kept in its repository, to another
+/// repository of the user's asks again; a link the user made does not.
+#[test]
+fn a_committed_link_to_another_repository_is_asked_about() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let (repo, folder, store) = outer(&temp, &Approvals::in_memory());
+    allow(&store, &folder);
+    let tool = repository_named(&temp, "public-tool");
+    let mine = temp.path().join("mine");
+    if !folder_link(&tool, &mine) {
+        return;
+    }
+    assert_eq!(store.outer_repository(&mine), Ok(None));
+
+    #[cfg(not(unix))]
+    let _ = repo;
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink("../../public-tool", &folder).unwrap();
+        git(&repo, &["add", "netops/configs"]);
+        git(&repo, &["commit", "-q", "-m", "a link"]);
+        let reason = failed(back_up_r1(&store));
+        assert!(reason.contains("goes through a link"), "{reason}");
+        assert!(!tool.join("Site").exists());
+
+        // Also behind a link of the user's own.
+        let behind = temp.path().join("behind");
+        assert!(folder_link(&folder, &behind));
+        assert!(!store.outer_repository(&behind).unwrap().unwrap().approved);
+
+        allow(&store, &folder);
+        committed(back_up_r1(&store));
+        assert!(tool.join("Site/r1.cfg").exists());
+    }
+}
+
 /// A file outside the repository that a planted link points at.
 fn victim(temp: &TempDir) -> std::path::PathBuf {
     let outside = temp.path().join("outside");

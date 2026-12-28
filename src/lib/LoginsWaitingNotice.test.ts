@@ -263,3 +263,38 @@ test("a host edited outside since this computer first saw it reads as the core s
     "r1 at 10.0.0.1 named no profile when this computer first saw it and would now be sent the login of the profile prod",
   );
 });
+
+test("the jump hosts of a telnet login are said when they differ", () => {
+  const at = (jumps: string[] | undefined) => ({
+    address: "10.0.0.1",
+    port: 23,
+    jumps,
+  });
+  const text = (was: string[] | undefined, now: string[] | undefined) =>
+    addressChangeText({
+      ...toTelnet,
+      name: "r1",
+      wasWay: null,
+      was: at(was),
+      now: at(now),
+    });
+  expect(text([], ["10.0.0.9"])).toBe(
+    "r1 was 10.0.0.1 port 23 directly and is now 10.0.0.1 port 23 through the jump host 10.0.0.9",
+  );
+  expect(text(["10.0.0.9", "10.0.0.8"], [])).toBe(
+    "r1 was 10.0.0.1 port 23 through the jump hosts 10.0.0.9, 10.0.0.8 and is now 10.0.0.1 port 23 directly",
+  );
+  expect(text(undefined, ["10.0.0.9"])).toBe("");
+});
+
+test("a host that moved with no question asked says why it asks now", () => {
+  expect(
+    addressChangeText({
+      ...otherProfile,
+      profileChanged: false,
+      firstSecret: true,
+    }),
+  ).toBe(
+    "r1 at 10.0.0.1 was not confirmed when it changed, as its login sent no secret then, and would now be sent one of the profile prod",
+  );
+});

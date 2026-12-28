@@ -85,8 +85,11 @@ const REVIEW_REFUSED: &[&str] = &[
 ];
 
 /// The review's PowerShell escapes and their kin: refused, since a quote or
-/// a backslash inside single quotes is not safe in every shell.
+/// a backslash inside single quotes is not safe in every shell, nor a `;` on
+/// a command line that reads no quotes.
 const QUOTE_ESCAPES: &[&str] = &[
+    "/a;id",
+    "flash:; id #",
     "/it's",
     "/'; id; echo '",
     "/a'$(id)'",
@@ -123,15 +126,13 @@ fn quoted_paths() -> Vec<String> {
             "/var/tmp/a-b_c.1",
             "/a b ",
             "~/x",
-            "/a;id;",
             "/$(id)$(id)",
             "/`id`",
-            "/a$IFS;id",
-            "/x;id #",
+            "/a$IFS$(id)",
+            "/x$(id) #",
             "/@(id)",
-            "/a`;id",
             "/a`$(id)",
-            "/x{;id}",
+            "/x{$(id)}",
             "/x$(id)",
         ]
         .map(str::to_owned),
@@ -416,7 +417,7 @@ fn a_quote_and_a_backslash_are_refused_naming_them() {
     }
     assert_eq!(
         scp_path("/it's").unwrap_err().to_string(),
-        "SCP cannot take this path: character 4 is \"'\" (U+0027), and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and . _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~, since a shell on the device could read anything else as part of a command"
+        "SCP cannot take this path: character 4 is \"'\" (U+0027), and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and . _ : / - # $ ( ) * + , = ? @ [ ] ` { } ~, since a shell on the device could read anything else as part of a command"
     );
 }
 

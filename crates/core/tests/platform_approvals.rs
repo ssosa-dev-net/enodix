@@ -547,7 +547,7 @@ async fn an_approval_taken_back_while_a_host_waits_for_its_place_refuses_it() {
 #[tokio::test]
 async fn a_file_job_into_the_file_folder_of_an_unapproved_definition_is_refused() {
     let server = TestSshServer::start_device("r1").await;
-    let platforms = "mine:\n  prompt: '#'\n  file_folder: '/tmp/x; touch /tmp/pwned #'\n";
+    let platforms = "mine:\n  prompt: '#'\n  file_folder: '/tmp/other'\n";
     let lab = Lab::new(&[
         ("_platforms.yaml", platforms.into()),
         ("r1.yaml", host(&server, "mine", "")),
@@ -563,10 +563,7 @@ async fn a_file_job_into_the_file_folder_of_an_unapproved_definition_is_refused(
     let mut plan = lab.plan(&folder(""), &send(""));
     plan.check_platforms(&Approvals::in_memory());
     let planned = &plan.hosts[0];
-    assert_eq!(
-        planned.destination.as_deref(),
-        Some("/tmp/x; touch /tmp/pwned #/image.bin")
-    );
+    assert_eq!(planned.destination.as_deref(), Some("/tmp/other/image.bin"));
     let platform = planned
         .platform_in_use
         .as_ref()
@@ -579,7 +576,7 @@ async fn a_file_job_into_the_file_folder_of_an_unapproved_definition_is_refused(
             .definition
             .file_folder
             .as_deref(),
-        Some("/tmp/x; touch /tmp/pwned #")
+        Some("/tmp/other")
     );
 
     // Pre-flight stops it, as it does a command job: it does not start.

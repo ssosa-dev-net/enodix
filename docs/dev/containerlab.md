@@ -496,10 +496,12 @@ And for the platform checks (`nxos` not verified: no image yet):
 | `junos`   | `junos`    | `show system processes extensive` |                                      | `set ...`     |
 
 The device passwords are the images' own defaults for SR Linux, cEOS, the
-CSR 1000v and cJunos Evolved (the topology does not change them; see the
-containerlab documentation of each kind) and, for FRR (root and vtysh),
-whatever `ENODIX_LAB_PASSWORD` was when the lab was deployed. None is
-written in the repository.
+CSR 1000v and cJunos Evolved (see the containerlab documentation of each
+kind; `lab/configs/ceos1.cfg` sets cEOS's again, and a second login of its
+own) and, for FRR (root and vtysh), whatever `ENODIX_LAB_PASSWORD` was when
+the lab was deployed. Anybody who reaches the lab server reaches cEOS's
+telnet with them on port 2323: deploy the lab only on a server of a private
+network.
 
 ## Built-in platforms on real devices
 

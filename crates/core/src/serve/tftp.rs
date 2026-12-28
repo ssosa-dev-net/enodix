@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::net::UdpSocket;
-use tokio::sync::{oneshot, watch, Notify, Semaphore};
+use tokio::sync::{oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use super::life::{now_millis, Life};
@@ -115,9 +115,12 @@ const FIRST_ANSWER_RETRY: Duration = Duration::from_secs(1);
 /// transfer it replaces to end.
 const REPLACED_WAIT: Duration = Duration::from_millis(500);
 
+/// How long a transfer may go unanswered before a request that finds every
+/// place taken may have its place.
+const SILENT_AFTER: Duration = Duration::from_millis(500);
+
 /// Why a transfer a newer request replaced ended.
-const REPLACED: &str =
-    "a newer request from the same address replaced it before the device answered";
+const REPLACED: &str = "a newer request took its place before the device answered";
 
 /// How many times a packet is sent again before the transfer is given up.
 pub const RETRIES: u32 = 5;
@@ -490,6 +493,7 @@ struct Unanswered {
     id: u64,
     /// The device's port it answers.
     port: u16,
+    since: Instant,
     replace: Arc<Replace>,
     /// Resolves once it has ended and given back its places.
     ended: oneshot::Receiver<()>,
@@ -766,6 +770,25 @@ async fn take_request(
             }
         }
     }
+    // Every place taken: the oldest transfer whose device has had time to
+    // answer and did not makes room.
+    if permit.is_none() && !per_address_full() {
+        let silent = {
+            let mut state = shared.lock();
+            let oldest = state
+                .unanswered
+                .iter()
+                .filter(|(_, pending)| pending.since.elapsed() >= SILENT_AFTER)
+                .min_by_key(|(_, pending)| pending.id)
+                .map(|(address, _)| *address);
+            oldest.and_then(|address| state.unanswered.remove(&address))
+        };
+        if let Some(silent) = silent {
+            silent.replace.replace();
+            let _ = tokio::time::timeout(REPLACED_WAIT, silent.ended).await;
+            permit = slots.clone().try_acquire_owned().ok();
+        }
+    }
     let Some(permit) = permit else {
         let (_, packet) = refuse(
             ERR_UNDEFINED,
@@ -792,6 +815,7 @@ async fn take_request(
         Unanswered {
             id,
             port: peer.port(),
+            since: Instant::now(),
             replace: replace.clone(),
             ended: ended_rx,
         },
@@ -808,24 +832,26 @@ async fn take_request(
     let slot = AddressSlot {
         shared: shared.clone(),
         address,
+        _permit: permit,
     };
     transfers.spawn(async move {
         let outcome = transfer(&shared, local, peer, &request, id, stop, slot, pending).await;
         shared.update(id, outcome);
         shared.lock().transfers -= 1;
-        drop(permit);
         shared.changed();
         // A request that replaces this one goes on now.
         drop(ended_tx);
     });
 }
 
-/// A transfer's place in [`MAX_TRANSFERS_PER_ADDRESS`], given back when
-/// dropped: as the transfer ends, or as soon as the device is done with it
-/// (an upload's last acknowledgement sent, see [`receive_file`]).
+/// A transfer's place in [`MAX_TRANSFERS_PER_ADDRESS`] and
+/// [`MAX_TRANSFERS`], given back when dropped: as the transfer ends, or as
+/// soon as the device is done with it (an upload's last acknowledgement sent,
+/// see [`receive_file`]).
 struct AddressSlot {
     shared: Arc<Shared>,
     address: IpAddr,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for AddressSlot {

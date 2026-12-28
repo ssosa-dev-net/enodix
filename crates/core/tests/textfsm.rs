@@ -235,3 +235,30 @@ fn lines_end_as_in_python() {
     let found: Vec<String> = rows(template, text).concat();
     assert_eq!(found, ["a", "b", "c", "d", "e"]);
 }
+
+#[test]
+fn a_table_that_would_fill_the_memory_is_refused() {
+    let template = Template::new(
+        "Value Filldown NAME (\\S+)\nValue Required PORT (\\d+)\n\nStart\n  ^name ${NAME}\n  ^${PORT} -> Record\n",
+    )
+    .unwrap();
+    let text = format!("name {}\n{}", "x".repeat(16_000), "1\n".repeat(50_000));
+    let error = template.read(&text, LIMIT).unwrap_err();
+    assert_eq!(error, ReadError::TooLarge);
+    // The same rows with a short name are a table.
+    let text = format!("name x\n{}", "1\n".repeat(50_000));
+    assert_eq!(template.read(&text, LIMIT).unwrap().rows.len(), 50_000);
+}
+
+#[test]
+fn a_template_that_grows_without_end_is_refused() {
+    let long = "x".repeat(20_000);
+    let error = refused(&format!(
+        "Value A ({long})\n\nStart\n  ^{}\n",
+        "$A".repeat(20_000)
+    ));
+    assert!(error.contains("too long"), "{error}");
+    let rules: String = (0..100).map(|n| format!("  ^{n}\\w{{99}}\n")).collect();
+    let error = refused(&format!("Value A (x)\n\nStart\n{rules}"));
+    assert!(error.contains("together are too large"), "{error}");
+}

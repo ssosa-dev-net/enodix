@@ -157,7 +157,8 @@ gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --env release --repo <owner>/en
 The release script itself takes the key and its password out of its
 environment before it builds anything, and gives them to one program only,
 `tauri signer sign`, run on the finished installer: the build (every crate's
-build script, the npm tools) never sees them.
+build script, the npm tools) is not given them. They run on the same
+machine, though, so what the lock files pin is part of what is trusted.
 
 ### If the updater key is lost or leaks
 

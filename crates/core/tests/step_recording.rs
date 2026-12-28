@@ -22,6 +22,7 @@ use enodix_core::steps::{
     Answer, Permission, RecordError, Recordings, RunEnd, RunEvent, Step, StepRuns, Steps, Wait,
 };
 use enodix_core::template::Variables;
+use support::raw::RawDevice;
 use support::{
     device_prompt, known_hosts, next_state, output_ending_with, unprivileged_prompt, EchoStyle,
     TestSshServer, CONFIRM, CONFIRMED, CONTINUE, ENABLE_QUESTION, ENABLE_SECRET, WAIT,
@@ -601,6 +602,78 @@ async fn a_password_typed_ahead_is_not_judged_by_the_line_before() {
             Some("echo ssh -l admin 10.0.0.1".into()),
             Some("{{secret}}".into())
         ]
+    );
+}
+
+/// What the device still echoes when the next line comes, or the recording
+/// stops, is in no wait: a secret in it would be saved with the steps.
+#[tokio::test]
+async fn an_echo_that_has_not_ended_is_in_no_wait() {
+    // Whole, in part, and broken by the device where its own line is full.
+    for echo in [
+        "username bob secret Hunter2",
+        "username bob secret Hun",
+        "username bob secret Hu\r\nnter2",
+    ] {
+        for next in [Some("show clock\r"), None] {
+            let device = RawDevice::answering(b"r1# ", &[echo.as_bytes()]).await;
+            let manager = SessionManager::new(known_hosts());
+            let target = SessionTarget::Raw(device.telnet_target());
+            let (id, mut events) = manager.open(target, SIZE);
+            assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+            assert_eq!(next_state(&mut events).await, SessionState::Connected);
+            let recordings = Recordings::new();
+            recordings.start(&manager, id, None).unwrap();
+            let shown = consume(events);
+            shown.wait_for("r1# ", 1).await;
+            typed(&manager, &recordings, id, "username bob secret Hunter2\r");
+            shown.wait_for(echo, 1).await;
+            if let Some(next) = next {
+                typed(&manager, &recordings, id, next);
+            }
+            let recorded = recordings.stop(id).unwrap();
+            let kept = serde_json::to_string(&recorded).unwrap();
+            assert!(!kept.contains("Hu"), "{echo:?} {next:?}: {kept}");
+            assert!(!kept.contains("nter2"), "{echo:?} {next:?}: {kept}");
+            assert_eq!(recorded.steps.steps[0].wait, whole_line("r1#"));
+        }
+    }
+}
+
+/// A path of another system is masked as any line, not as RouterOS's.
+#[tokio::test]
+async fn a_line_that_starts_with_a_slash_is_masked_too() {
+    let lines = [
+        (
+            "/system aaa authentication admin-user password NewPass1",
+            "/system aaa authentication admin-user password {{secret}}",
+        ),
+        (
+            "/configure system security user bob password NewPass1",
+            "/configure system security user bob password {{secret_2}}",
+        ),
+        (
+            "/system snmp community NewPass1",
+            "/system snmp community {{secret_3}}",
+        ),
+        (
+            "/interface wireless set 0 wpa2-pre-shared-key=NewPass1 comment=key",
+            "/interface wireless set 0 wpa2-pre-shared-key={{secret_4}} comment=key",
+        ),
+        ("/ppp secret print", "/ppp secret print"),
+    ];
+    let (_server, manager, id, shown) = device(false).await;
+    let recordings = Recordings::new();
+    recordings.start(&manager, id, None).unwrap();
+    for (at, (line, _)) in lines.iter().enumerate() {
+        typed(&manager, &recordings, id, &format!("{line}\r"));
+        shown.wait_for("r1# ", at + 1).await;
+    }
+    let recorded = recordings.stop(id).unwrap();
+    let sends = recorded.steps.steps.iter().map(|s| s.send.clone().unwrap());
+    assert_eq!(
+        sends.collect::<Vec<_>>(),
+        lines.map(|(_, expected)| expected.to_string())
     );
 }
 

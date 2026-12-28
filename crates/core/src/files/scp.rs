@@ -139,8 +139,10 @@ pub const SCP_PATH_MAX: usize = 4096;
 /// break, all refused. Not among them: `'` (it would end the quotes; `'\''`
 /// works for `sh` and lets PowerShell out), `\` (an escape inside single
 /// quotes to fish), `!` (history inside single quotes to csh and tcsh, and
-/// to an interactive bash or zsh), `" & | < > ^ %` (`cmd.exe`).
-pub const SCP_QUOTED: &str = " #$()*+,;=?@[]`{}~";
+/// to an interactive bash or zsh), `" & | < > ^ %` (`cmd.exe`), `;` (it ends
+/// a command on the command lines of some devices, which may not read
+/// quotes).
+pub const SCP_QUOTED: &str = " #$()*+,=?@[]`{}~";
 
 /// Why a path cannot go on SCP's command line ([`scp_path`]).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -166,7 +168,7 @@ pub enum UnsafePath {
 
 /// The characters a path may hold besides letters, digits and spaces, as
 /// the refusal lists them.
-const SCP_SHOWN: &str = ". _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~";
+const SCP_SHOWN: &str = ". _ : / - # $ ( ) * + , = ? @ [ ] ` { } ~";
 
 /// A refused path, and why SFTP, which takes any name, was not used when
 /// the refusal comes after a fall back.
@@ -215,12 +217,12 @@ fn bare(character: char) -> bool {
 /// How `path` goes on SCP's command line: as it is when every character is
 /// one of `A-Z a-z 0-9 . _ : / -` (`flash:image.bin`, `bootflash:/x`,
 /// `/var/tmp/x`); in single quotes when it also holds characters of
-/// [`SCP_QUOTED`] (a space, `;`, `$`...), which every shell then reads as
+/// [`SCP_QUOTED`] (a space, `#`, `$`...), which every shell then reads as
 /// part of the one word, and a device that does not read quotes refuses
 /// in its own words. Refused, never changed: an empty path, one over
 /// [`SCP_PATH_MAX`] bytes, one starting with `-`, and one holding any other
 /// character ([`UnsafePath::Character`], the first one): a control
-/// character, `' \ ! " & | < > ^ %`, and any character outside ASCII (an
+/// character, `' \ ! ; " & | < > ^ %`, and any character outside ASCII (an
 /// invisible one, a typographic quote, a full-width form Windows may map to
 /// an ASCII quote, a letter with an accent).
 ///
@@ -281,8 +283,12 @@ impl ScpError {
     }
 }
 
-/// The device's words, with the hint the app has for them.
+/// The most characters of a device's refusal that are shown.
+const REFUSAL_SHOWN: usize = 4096;
+
+/// The device's words, fit to be shown, with the hint the app has for them.
 fn refused(message: String) -> ScpError {
+    let message = crate::session::device_text(&message, REFUSAL_SHOWN, true);
     let hint = message
         .contains("Administratively disabled")
         .then_some(IOS_SCP_OFF);

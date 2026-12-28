@@ -258,6 +258,53 @@ async fn one_jump_host() {
     assert_eq!(router.forwarded(), 0);
 }
 
+/// A port carries so many connections at once; when one ends, there is room
+/// again.
+#[tokio::test]
+async fn a_port_takes_no_more_connections_than_it_may_carry() {
+    let bastion = TestSshServer::start().await;
+    let router = TestSshServer::start_device("r1").await;
+    let (_temp, ws) = workspace(&[
+        ("_folder.yaml", "credential_profile: lab\n".into()),
+        ("bastion.yaml", host(bastion.port(), "")),
+        ("r1.yaml", host(router.port(), "jump_host: bastion.yaml\n")),
+    ]);
+    let store = store(&ws);
+    let options = TunnelOptions {
+        connections: 2,
+        ..TunnelOptions::default()
+    };
+    let (tunnels, events) = open(&ws, &store, support::known_hosts(), &["r1.yaml"], options).await;
+    let port = port(&tunnels, "r1.yaml");
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        first_line(&mut socket, Duration::from_secs(10))
+            .await
+            .expect("carried");
+        held.push(socket);
+    }
+
+    let mut further = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    closed(&mut further).await;
+    event_within(&events, Duration::from_secs(10), |event| {
+        matches!(event, TunnelEvent::Failed { reason, .. } if reason.contains("2 connections already"))
+    })
+    .await;
+    assert_eq!(bastion.forwarded(), 2);
+
+    drop(held.pop());
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        if matches!(socket.read(&mut [0; 8]).await, Ok(1..)) {
+            break;
+        }
+        assert!(Instant::now() < until, "there is never room again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_chain_of_two_jump_hosts() {
     let core = TestSshServer::start().await;

@@ -220,23 +220,18 @@ fn once_written(path: &Path) -> fs::File {
         .expect("the file opens")
 }
 
-/// The file written beside `path` first, before it takes its place.
-fn written_first(path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.enodix-tmp", path.display()))
-}
-
 #[test]
 fn the_exported_hosts_are_written_before_the_app_quits() {
     let (app, _, temp) = opened();
     let path = temp.path().join("hosts.csv");
-    file_that_does_not_answer(&written_first(&path));
+    file_that_does_not_answer(&path);
     let all = json!({ "name": "", "conditions": [] });
     let exported = app
         .main_thread()
         .send("hosts_export", json!({ "filter": all, "path": path }));
     let mut text = String::new();
     let answer = quitting_waits_for(&app, "hosts_export", &exported, || {
-        text = fs::read_to_string(written_first(&path)).unwrap();
+        text = fs::read_to_string(&path).unwrap();
     });
     assert_eq!(answer.unwrap()["hosts"], 1);
     assert!(text.contains("core-sw1"), "{text}");
@@ -246,13 +241,13 @@ fn the_exported_hosts_are_written_before_the_app_quits() {
 fn a_saved_scrollback_is_written_before_the_app_quits() {
     let (app, _, temp) = opened();
     let path = temp.path().join("core-sw1.txt");
-    file_that_does_not_answer(&written_first(&path));
+    file_that_does_not_answer(&path);
     // More than the disk takes before it is slow.
     let text = "interface is up\n".repeat(50_000);
     let saved = app
         .main_thread()
         .send("scrollback_save", json!({ "path": path, "text": text }));
-    let mut disk = once_written(&written_first(&path));
+    let mut disk = once_written(&path);
     let mut written = String::new();
     let answer = quitting_waits_for(&app, "scrollback_save", &saved, || {
         disk.read_to_string(&mut written).unwrap();

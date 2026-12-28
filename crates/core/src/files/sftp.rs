@@ -879,9 +879,31 @@ impl Sftp {
     /// a stream. [`RemoteWriter::finish`] waits for the device to have
     /// taken everything written.
     pub async fn create(&self, path: &str) -> Result<RemoteWriter, FileError> {
+        self.create_with(path, Metadata::empty()).await
+    }
+
+    /// [`Self::create`], asking the device for the permission bits `mode`
+    /// (0o777) from the start.
+    pub(crate) async fn create_as(&self, path: &str, mode: u32) -> Result<RemoteWriter, FileError> {
+        let attributes = Metadata {
+            permissions: Some(mode & 0o777),
+            ..Metadata::empty()
+        };
+        self.create_with(path, attributes).await
+    }
+
+    async fn create_with(
+        &self,
+        path: &str,
+        attributes: Metadata,
+    ) -> Result<RemoteWriter, FileError> {
         let shared = &self.shared;
+        let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+        let opening = shared
+            .session
+            .open_with_flags_and_attributes(path, flags, attributes);
         let file = shared
-            .guard(shared.session.create(path))
+            .guard(opening)
             .await
             .map_err(|error| shared.failed(error, path, || format!("create {path}")))?;
         Ok(RemoteWriter {

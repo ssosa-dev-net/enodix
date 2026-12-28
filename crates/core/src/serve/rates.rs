@@ -31,7 +31,8 @@ pub(crate) enum Rate {
 
 impl Rates {
     /// At most `most_per_address` from one address in `window`, and
-    /// `most_per_second` a second from all.
+    /// `most_per_second` a second from all: what an address sends past its
+    /// own limit takes nothing of the others' share.
     pub(crate) fn new(most_per_address: u32, window: Duration, most_per_second: u32) -> Self {
         Self {
             per_address: HashMap::new(),
@@ -47,8 +48,6 @@ impl Rates {
         if now.duration_since(self.second.0) >= Duration::from_secs(1) {
             self.second = (now, 0);
         }
-        self.second.1 += 1;
-        let over_all = self.second.1 > self.most_per_second;
         if !self.per_address.contains_key(&address)
             && self.per_address.len() >= MAX_TRACKED_ADDRESSES
         {
@@ -69,9 +68,25 @@ impl Rates {
                 first: entry.1 == self.most_per_address + 1,
             };
         }
-        if over_all {
+        self.second.1 += 1;
+        if self.second.1 > self.most_per_second {
             return Rate::Drop { first: false };
         }
         Rate::Take
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_over_its_own_limit_uses_nothing_of_the_others_share() {
+        let mut rates = Rates::new(20, Duration::from_secs(60), 50);
+        let (busy, other) = (IpAddr::from([192, 0, 2, 1]), IpAddr::from([192, 0, 2, 2]));
+        for _ in 0..1000 {
+            rates.count(busy);
+        }
+        assert!(rates.count(other) == Rate::Take);
     }
 }

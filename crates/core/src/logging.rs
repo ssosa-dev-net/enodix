@@ -46,6 +46,7 @@ mod check;
 mod copies;
 #[cfg(any(test, fuzzing))]
 pub(crate) mod fuzzed;
+mod held;
 mod integrity;
 mod ledger;
 mod machine;
@@ -495,6 +496,8 @@ pub struct SessionLog {
     creating: Option<Creating>,
     /// The most output waiting to be written, in bytes.
     queue_limit: usize,
+    /// It gives up when the disk has less than this free.
+    disk_reserve: u64,
     /// The zone of the time before each line.
     zone: LogTimeZone,
     /// Whether the file starts with a header and ends with a footer.
@@ -618,6 +621,12 @@ impl std::fmt::Debug for Creating {
     }
 }
 
+/// What a log leaves free on its disk ([`SessionLog::with_disk_reserve`]).
+const DISK_RESERVE: u64 = 64 << 20;
+
+/// How much a log writes before it looks at the disk's free space again.
+const LOOK_EVERY: u64 = 1 << 20;
+
 /// How much of one session's output may wait to be written before its log
 /// gives up (a disk or share that cannot keep up must not hold the session
 /// back, #155).
@@ -646,6 +655,7 @@ impl SessionLog {
             sink: None,
             creating: None,
             queue_limit: QUEUE_LIMIT,
+            disk_reserve: DISK_RESERVE,
             zone: LogTimeZone::default(),
             header: true,
             host: None,
@@ -962,6 +972,15 @@ impl SessionLog {
     #[must_use]
     pub fn with_queue_limit(mut self, bytes: usize) -> Self {
         self.queue_limit = bytes;
+        self
+    }
+
+    /// The same log, giving up ("Not logging") when less than `bytes` are
+    /// free on its disk: what a device sends must not fill it. The default is
+    /// 256 MiB, looked at after each MiB written.
+    #[must_use]
+    pub fn with_disk_reserve(mut self, bytes: u64) -> Self {
+        self.disk_reserve = bytes;
         self
     }
 
@@ -1764,6 +1783,8 @@ struct Writer {
     /// The text file's name.
     name: String,
     plain: PlainText,
+    /// The bytes written since the disk's free space was looked at.
+    since_look: u64,
     reporter: Arc<LogReporter>,
 }
 
@@ -1807,6 +1828,7 @@ impl Starting {
             log: self.log,
             name: opened.name,
             plain: PlainText::with_columns(self.columns),
+            since_look: 0,
             reporter: self.reporter,
         };
         writer.run();
@@ -2115,7 +2137,24 @@ impl Writer {
                 .map_err(|error| LogFailure::new(&path, &error))?;
         }
         let lines = device_text(&self.plain.push(&message.bytes));
+        let raw = self.raw.as_ref().map_or(0, |_| message.bytes.len());
+        self.leave_room(lines.len() + raw)?;
         self.write_text(&lines, message.stamped.then_some(message.at))
+    }
+
+    /// Fails when `more` bytes are to be written and the disk is nearly full.
+    fn leave_room(&mut self, more: usize) -> Result<(), LogFailure> {
+        self.since_look += more as u64;
+        if self.since_look < LOOK_EVERY {
+            return Ok(());
+        }
+        self.since_look = 0;
+        let free = crate::serve::names::free_space(&self.log.folder());
+        if free.is_none_or(|free| free >= self.log.disk_reserve) {
+            return Ok(());
+        }
+        let why = "the disk is nearly full, and what is left is not for the log";
+        Err(LogFailure::new(&self.path(), &io::Error::other(why)))
     }
 
     /// Why the next output goes into a new file, if it does: a new day has
@@ -2266,7 +2305,8 @@ fn device_text(lines: &str) -> String {
         return lines.to_owned();
     }
     lines
-        .split_inclusive('\n')
+        // Some programs begin a line at these too.
+        .split_inclusive(['\n', '\u{2028}', '\u{2029}'])
         .map(|line| {
             if line.trim_start_matches(shows_nothing).starts_with(APP_MARK) {
                 format!(" {line}")
@@ -2280,7 +2320,8 @@ fn device_text(lines: &str) -> String {
 /// Whether `c` takes no room where it stands: a control or format
 /// character (general category Cc or Cf: zero-width spaces and joiners,
 /// direction marks and embeddings, the byte order mark, tags), a combining
-/// joiner or variation selector, or a filler that draws nothing.
+/// joiner or variation selector, a filler that draws nothing, or one that
+/// Unicode sets aside to be ignored where it is not known.
 fn shows_nothing(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -2303,15 +2344,13 @@ fn shows_nothing(c: char) -> bool {
                 | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
                 | '\u{FFA0}'
-                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{FFF0}'..='\u{FFFB}'
                 | '\u{110BD}'
                 | '\u{110CD}'
                 | '\u{13430}'..='\u{1343F}'
                 | '\u{1BCA0}'..='\u{1BCA3}'
                 | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0001}'
-                | '\u{E0020}'..='\u{E007F}'
-                | '\u{E0100}'..='\u{E01EF}'
+                | '\u{E0000}'..='\u{E0FFF}'
         )
 }
 
@@ -2637,7 +2676,7 @@ enum Escape {
     /// A control sequence (`ESC [`), with its parameter bytes so far.
     Csi(String),
     /// A string (OSC `ESC ]`, ended by BEL or ST; DCS, SOS, PM, APC ended
-    /// by ST), and whether an ESC just came.
+    /// by ST; any broken off by CAN or SUB), and whether an ESC just came.
     Text { osc: bool, esc: bool },
 }
 
@@ -2777,11 +2816,29 @@ impl PlainText {
         }
     }
 
+    /// As the terminal's own parser does (xterm.js): what it shows, the log
+    /// must hold.
     fn char(&mut self, c: char, out: &mut String) {
-        match std::mem::take(&mut self.escape) {
+        let escape = std::mem::take(&mut self.escape);
+        // CAN, SUB and the 8-bit controls break off any sequence or string,
+        // and the latter act.
+        if matches!(c, '\u{18}' | '\u{1a}' | '\u{80}'..='\u{9f}') {
+            return self.plain(c, out);
+        }
+        // The other control characters act within a sequence, which goes on.
+        let acts = c < '\u{20}' && c != '\u{1b}';
+        match escape {
             Escape::None => self.plain(c, out),
+            Escape::Esc | Escape::Intermediate if acts => {
+                self.plain(c, out);
+                self.escape = escape;
+            }
             Escape::Esc => {
                 self.escape = match c {
+                    '\u{1b}' => Escape::Esc,
+                    // Index and next line.
+                    'D' => return self.line_feed(out),
+                    'E' => return self.next_line(out),
                     '[' => Escape::Csi(String::new()),
                     ']' => Escape::Text {
                         osc: true,
@@ -2797,11 +2854,11 @@ impl PlainText {
                     _ => Escape::None,
                 }
             }
-            Escape::Intermediate => {
-                if matches!(c, '\u{20}'..='\u{2f}') {
-                    self.escape = Escape::Intermediate;
-                }
-            }
+            Escape::Intermediate => match c {
+                '\u{20}'..='\u{2f}' => self.escape = Escape::Intermediate,
+                '\u{1b}' => self.escape = Escape::Esc,
+                _ => {}
+            },
             Escape::Csi(mut params) => match c {
                 '\u{20}'..='\u{3f}' => {
                     // Device output decides how long a sequence is: one
@@ -2811,12 +2868,10 @@ impl PlainText {
                     }
                     self.escape = Escape::Csi(params);
                 }
-                '\u{40}'..='\u{7e}' => self.control(c, &params),
+                '\u{40}'..='\u{7e}' => self.control(c, &params, out),
                 // ESC breaks the sequence off and starts another.
                 '\u{1b}' => self.escape = Escape::Esc,
-                // Another control character still acts, as in a terminal,
-                // and the sequence goes on.
-                c if c < '\u{20}' => {
+                _ if acts => {
                     self.plain(c, out);
                     self.escape = Escape::Csi(params);
                 }
@@ -2832,7 +2887,7 @@ impl PlainText {
                     }
                 } else if c == '\u{1b}' {
                     self.escape = Escape::Text { osc, esc: true };
-                } else if !(osc && c == '\u{7}') && c != '\u{9c}' {
+                } else if !(osc && c == '\u{7}') {
                     self.escape = Escape::Text { osc, esc: false };
                 }
             }
@@ -2857,7 +2912,9 @@ impl PlainText {
                     esc: false,
                 }
             }
-            '\n' => self.line_feed(out),
+            // Vertical tab, form feed and index too.
+            '\n' | '\u{b}' | '\u{c}' | '\u{84}' => self.line_feed(out),
+            '\u{85}' => self.next_line(out),
             '\r' => self.column = 0,
             '\u{8}' => self.backspace(),
             '\t' => self.put('\t', out),
@@ -2875,6 +2932,12 @@ impl PlainText {
         } else {
             self.down(1);
         }
+    }
+
+    /// [`Self::line_feed`], to the start of the row.
+    fn next_line(&mut self, out: &mut String) {
+        self.line_feed(out);
+        self.column = 0;
     }
 
     /// Moves the cursor `by` rows down, at most to the line's last.
@@ -2937,7 +3000,7 @@ impl PlainText {
     }
 
     /// A control sequence's final character.
-    fn control(&mut self, last: char, params: &str) {
+    fn control(&mut self, last: char, params: &str, out: &mut String) {
         // Private sequences (`ESC [ ? ...`) only set modes.
         if params.starts_with(['?', '<', '=', '>']) {
             return;
@@ -2963,6 +3026,11 @@ impl PlainText {
             }
             // zsh ends an edited line with it.
             'B' => self.down(count()),
+            'E' if last_row => self.next_line(out),
+            'E' => {
+                self.down(count());
+                self.column = 0;
+            }
             'C' => self.column = self.column.saturating_add(count()).min(self.columns - 1),
             'D' if wraps => {
                 self.column = self.column.min(self.columns - 1).saturating_sub(count());
@@ -3116,5 +3184,22 @@ fn workspace_name(workspace: &Workspace) -> String {
         "workspace".into()
     } else {
         portable(&name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_line_of_the_device_s_passes_for_one_of_the_app_s() {
+        for before in ["", "\u{200b}", "\u{fffa}", "\u{e0041}"] {
+            let line = format!("{before}{APP_MARK} closed\n");
+            assert_eq!(device_text(&line), format!(" {line}"));
+        }
+        for end in ["\n", "\u{2028}", "\u{2029}"] {
+            let lines = format!("a{end}{APP_MARK} closed\n");
+            assert_eq!(device_text(&lines), format!("a{end} {APP_MARK} closed\n"));
+        }
     }
 }

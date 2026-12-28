@@ -240,8 +240,31 @@ trusted only through a certificate authority (the plugin cannot hand that to a
 library), a host behind jump hosts that could not be tunnelled, and any host
 when `enodix-cli` is older than 0.7.0 (it reports no keys; install the
 matching version). Connect to the host once in the app and trust and remember
-its key. Telnet and serial hosts have no host key and keep their login as
-before.
+its key. Telnet and serial hosts have no host key and keep their login.
+
+A host whose login a library would send another way than the app does gets
+none either, with the reason in `enodix.login_withheld` and a warning:
+
+- a telnet host behind a jump host: only SSH is tunnelled, and the host's own
+  address goes around the jump host;
+- a host reached by telnet over TLS (`telnet_tls`): the libraries speak telnet
+  in clear only;
+- a raw TCP host: the app sends no login there itself;
+- an SSH host whose `platform` makes Netmiko connect without SSH, such as
+  `cisco_ios_telnet`: name the SSH platform.
+
+`True` or a list in `allow_unchecked_host_keys` does not cover these; a
+mapping that names the plugin for the host does.
+
+A host loaded without a login (`credentials=False`, or no credential profile)
+still gets the options that check its key, with no username or password in
+them, so your script's own login goes to the device the app knows. Nornir
+takes a host's extras in place of those of its groups and the defaults: add
+your own (an enable `secret`, say) to the host's.
+
+The inventory and the logins are read one after the other. A host whose place
+changed in between is refused, as the login was checked for another place:
+load the inventory again.
 
 To give the login to a host with no trusted key, or to a plugin that does not
 check, on purpose, name it in `allow_unchecked_host_keys`: a list of host ids

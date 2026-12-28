@@ -86,6 +86,7 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
+use zeroize::Zeroizing;
 
 /// The runtime the shell runs on: the system's webview, or, in the shell's
 /// own tests, Tauri's mock runtime (#70): every command and channel as the
@@ -896,6 +897,9 @@ enum ConnectTarget {
         workspace: MadeFor,
         id: HostId,
         credentials: Option<Prompted>,
+        /// Where the form that asked for `credentials` said they go.
+        #[serde(default)]
+        shown: Option<ShownPlace>,
     },
     /// A host of the open workspace, by telnet (whatever its protocol
     /// setting): the device asks for the login in the terminal.
@@ -954,6 +958,13 @@ impl From<QuickLoginArg> for QuickLogin {
 struct Prompted {
     username: String,
     password: String,
+}
+
+/// The address a login form showed, and the port, once it knew it.
+#[derive(Deserialize)]
+struct ShownPlace {
+    address: String,
+    port: Option<u16>,
 }
 
 /// An open workspace as the interface receives it.
@@ -2077,6 +2088,8 @@ async fn edit_off_main<T: Send + 'static>(
 /// this call only.
 #[tauri::command]
 async fn vault_unlock(app: AppHandle, password: String) -> Result<(), VaultFailure> {
+    // Overwritten once used, here and below.
+    let password = Zeroizing::new(password);
     off_app(app, move |app| {
         vault_unlock_now(app.clone(), app.state::<Shell>(), password)
     })
@@ -2086,7 +2099,7 @@ async fn vault_unlock(app: AppHandle, password: String) -> Result<(), VaultFailu
 fn vault_unlock_now(
     app: AppHandle,
     shell: State<'_, Shell>,
-    password: String,
+    password: Zeroizing<String>,
 ) -> Result<(), VaultFailure> {
     shell.credentials.unlock(&password)?;
     let _ = app.emit(VAULT_CHANGED_EVENT, VaultStatus::Unlocked);
@@ -2146,6 +2159,7 @@ async fn vault_turn_on(
     password: String,
     repeated: String,
 ) -> Result<VaultStatus, VaultFailure> {
+    let (password, repeated) = (Zeroizing::new(password), Zeroizing::new(repeated));
     off_app(app, move |app| {
         let turned = vault_turn_on_now(app.state::<Shell>(), password, repeated);
         // One that fails may have left it on (some entries stay in the
@@ -2170,8 +2184,8 @@ fn tell_vault(app: &AppHandle, now: VaultStatus) -> VaultStatus {
 
 fn vault_turn_on_now(
     shell: State<'_, Shell>,
-    password: String,
-    repeated: String,
+    password: Zeroizing<String>,
+    repeated: Zeroizing<String>,
 ) -> Result<VaultStatus, VaultFailure> {
     shell.credentials.turn_on(&password, &repeated)?;
     Ok(shell.credentials.status())
@@ -2201,6 +2215,8 @@ async fn vault_change_password(
     password: String,
     repeated: String,
 ) -> Result<(), VaultFailure> {
+    let current = Zeroizing::new(current);
+    let (password, repeated) = (Zeroizing::new(password), Zeroizing::new(repeated));
     off_main(app, move |shell| {
         Ok(shell
             .credentials
@@ -2213,6 +2229,7 @@ async fn vault_change_password(
 /// everything back to the keychain.
 #[tauri::command]
 async fn vault_turn_off(app: AppHandle, password: String) -> Result<VaultStatus, VaultFailure> {
+    let password = Zeroizing::new(password);
     off_app(app, move |app| {
         let now = vault_turn_off_now(app.state::<Shell>(), password)?;
         Ok(tell_vault(app, now))
@@ -2222,7 +2239,7 @@ async fn vault_turn_off(app: AppHandle, password: String) -> Result<VaultStatus,
 
 fn vault_turn_off_now(
     shell: State<'_, Shell>,
-    password: String,
+    password: Zeroizing<String>,
 ) -> Result<VaultStatus, VaultFailure> {
     shell.credentials.turn_off(&password)?;
     Ok(shell.credentials.status())
@@ -2693,18 +2710,26 @@ async fn workspace_folder_access(app: AppHandle) -> Result<FolderAccess, String>
 }
 
 /// The user said yes: the open workspace's folder may use the credential
-/// profiles stored under its identifier (#93). Tells every window.
+/// profiles stored under its identifier `id`, the one the card named (#93):
+/// refused when it has another one by now. Tells every window.
 #[tauri::command]
 fn workspace_folder_approve(
     app: AppHandle,
     shell: State<'_, Shell>,
     workspace: MadeFor,
+    id: String,
 ) -> Result<(), String> {
     {
         // Held: the agent answers for the workspace approved only while it is
         // the open one.
         let guard = shell.hold_workspace();
         let workspace = workspace.among(guard.as_ref())?;
+        if workspace.id() != Some(id.as_str()) {
+            return Err(
+                "the workspace has another identifier now, so nothing was approved: read the card again"
+                    .into(),
+            );
+        }
         shell
             .places
             .approve_folder(workspace)
@@ -4353,6 +4378,7 @@ async fn session_open(
             workspace,
             id,
             credentials,
+            shown,
         } => {
             let typed = credentials
                 .map(|Prompted { username, password }| TypedLogin { username, password });
@@ -4362,6 +4388,7 @@ async fn session_open(
                 &workspace,
                 id,
                 HostWay::Ssh { typed },
+                shown.as_ref(),
                 &name,
                 &title,
                 ticket.as_deref(),
@@ -4373,6 +4400,7 @@ async fn session_open(
             &workspace,
             id,
             HostWay::Telnet,
+            None,
             &name,
             &title,
             ticket.as_deref(),
@@ -4383,6 +4411,7 @@ async fn session_open(
             &workspace,
             id,
             HostWay::Raw,
+            None,
             &name,
             &title,
             ticket.as_deref(),
@@ -4393,6 +4422,7 @@ async fn session_open(
             &workspace,
             id,
             HostWay::Serial,
+            None,
             &name,
             &title,
             ticket.as_deref(),
@@ -4532,7 +4562,8 @@ fn local_start(
 
 /// A session to the host `id` of the workspace `made_for`, if it is the open
 /// one, reached `way`, with its options and record, as the host is now; and
-/// the workspace, held since before its login was read.
+/// the workspace, held since before its login was read. Refused when a login
+/// was typed for the host at the place `shown` and it is at another now.
 #[allow(clippy::too_many_arguments)]
 fn host_made<'a>(
     shell: &'a Shell,
@@ -4540,6 +4571,7 @@ fn host_made<'a>(
     made_for: &MadeFor,
     id: HostId,
     way: HostWay,
+    shown: Option<&ShownPlace>,
     name: &str,
     title: &str,
     ticket: Option<&str>,
@@ -4547,6 +4579,11 @@ fn host_made<'a>(
     let guard = shell.hold_workspace();
     let workspace = made_for.among(guard.as_ref())?;
     let profiles = shell.profiles(workspace);
+    if let Some(shown) = shown {
+        profiles
+            .still_at(&id, &shown.address, shown.port)
+            .map_err(|error| error.to_string())?;
+    }
     let session = profiles
         .host_session(&id, way)
         .map_err(|error| error.to_string())?;

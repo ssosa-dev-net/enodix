@@ -31,6 +31,7 @@
 //! the user of the computer, who can run another program.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -42,7 +43,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::logging::{user_folder, SyslogAddress};
-use crate::session::{inside, real_path, JumpSharing, X11Kind};
+use crate::session::{app_folder, real_path, JumpSharing, X11Kind};
 
 mod places;
 mod settings;
@@ -343,6 +344,55 @@ impl fmt::Display for Mistake {
     }
 }
 
+/// Whether `real`, a real path, is `folder` or in it, a whole name at a time
+/// and only by names the system takes for the same: here a match allows.
+fn is_within(real: &Path, folder: &Path) -> bool {
+    let folder = match cfg!(windows) {
+        // Real paths have no other separator.
+        true => PathBuf::from(folder.to_string_lossy().replace('/', r"\")),
+        false => folder.to_path_buf(),
+    };
+    let folder = app_folder(&folder);
+    let mut real = parts_of(real).into_iter();
+    parts_of(&folder).iter().all(|part| {
+        real.next()
+            .is_some_and(|there| same_file_name(&there, part))
+    })
+}
+
+/// The parts of `path`; those of a real path on Windows (`\\?\C:\...`,
+/// `\\?\UNC\server\share`) as if it were written plainly.
+fn parts_of(path: &Path) -> Vec<OsString> {
+    let text = path.to_string_lossy();
+    let plain = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => PathBuf::from(format!(r"\\{rest}")),
+        None => match text.strip_prefix(r"\\?\") {
+            Some(rest) => PathBuf::from(rest),
+            None => path.to_path_buf(),
+        },
+    };
+    let parts = plain.components();
+    parts.map(|part| part.as_os_str().to_owned()).collect()
+}
+
+#[cfg(windows)]
+fn same_file_name(a: &OsStr, b: &OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+    let [a, b]: [Vec<u16>; 2] = [a, b].map(|name| name.encode_wide().collect());
+    let (Ok(a_length), Ok(b_length)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return false;
+    };
+    // SAFETY: both are read for the lengths given, and live until it returns.
+    let compared = unsafe { CompareStringOrdinal(a.as_ptr(), a_length, b.as_ptr(), b_length, 1) };
+    compared == CSTR_EQUAL
+}
+
+#[cfg(not(windows))]
+fn same_file_name(a: &OsStr, b: &OsStr) -> bool {
+    a == b
+}
+
 /// Each of `accounts` once.
 fn distinct<'a>(accounts: impl Iterator<Item = &'a Account>) -> Vec<Account> {
     let mut found: Vec<Account> = Vec::new();
@@ -630,10 +680,12 @@ impl Policy {
         let Some(Rule::SetTo(folders)) = self.rule(Setting::WorkspaceFolders) else {
             return Ok(OpenWorkspace(()));
         };
-        let allowed: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
         // Followed to where it is, also on a share: it is about to be opened.
         let here = real_path(root, &std::env::current_dir().unwrap_or_default());
-        if inside(&here, &allowed).is_some() {
+        if folders
+            .iter()
+            .any(|folder| is_within(&here, Path::new(folder)))
+        {
             return Ok(OpenWorkspace(()));
         }
         let (named, more) = folders.split_at(folders.len().min(FOLDERS_NAMED));

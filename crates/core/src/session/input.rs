@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 /// The most input a session keeps that the device has not taken yet.
 /// Input past it is refused ([`super::SessionError::InputFull`]).
@@ -58,6 +58,7 @@ impl InputQueue {
                     return Ok(Input {
                         bytes,
                         held: Held(Some((self.clone(), size))),
+                        withdrawn: None,
                     });
                 }
                 Err(now) => held = now,
@@ -132,6 +133,8 @@ impl Drop for Held {
 pub(super) struct Input {
     pub(super) bytes: Vec<u8>,
     held: Held,
+    /// True once it must not reach the device any more.
+    withdrawn: Option<watch::Receiver<bool>>,
 }
 
 impl Input {
@@ -141,7 +144,21 @@ impl Input {
         Self {
             bytes,
             held: Held::default(),
+            withdrawn: None,
         }
+    }
+
+    /// The same input, dropped unsent if `withdrawn` says so before the
+    /// session comes to write it.
+    pub(super) fn unless(mut self, withdrawn: Option<watch::Receiver<bool>>) -> Self {
+        self.withdrawn = withdrawn;
+        self
+    }
+
+    pub(super) fn is_withdrawn(&self) -> bool {
+        self.withdrawn
+            .as_ref()
+            .is_some_and(|withdrawn| *withdrawn.borrow())
     }
 
     /// The same input in another form (another encoding, telnet's
@@ -150,6 +167,7 @@ impl Input {
         Self {
             bytes: change(self.bytes),
             held: self.held,
+            withdrawn: self.withdrawn,
         }
     }
 

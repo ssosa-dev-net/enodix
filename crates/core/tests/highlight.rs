@@ -683,3 +683,15 @@ fn a_rule_that_cannot_be_read_is_not_saved_over() {
         }
     }
 }
+
+/// A count of any letter is large once compiled, and still a rule.
+#[test]
+fn a_pattern_with_a_long_count_of_letters_is_a_rule() {
+    for pattern in [
+        r"[\w.-]{1,63}",
+        r"\b\w{1,8}\s+\w{1,8}\s+\w{1,8}\b",
+        r"user \w{3,32} logged",
+    ] {
+        assert_eq!(enodix_core::highlight::check_pattern(pattern), Ok(()));
+    }
+}

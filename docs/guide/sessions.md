@@ -293,7 +293,8 @@ What happens at connect depends on the host:
   agent fails, the app says why and offers a password login instead.
 
 A device's login banner (its legal notice, usually) is the first thing in the
-terminal, as the device sent it, and is kept in the session log.
+terminal, as the device sent it, and is kept in the session log. Past 256 KB of
+banner text from one device, the rest is left out, and a line says so.
 
 When a connection fails, a bar under the terminal says what stopped it and
 what to check (the address, the port, the username and password, a firewall,
@@ -963,9 +964,9 @@ password or a key. A reconnection starts a new file with its own header.
 A session opens and works without waiting for its log: if the disk or share
 takes long to create the file, the output is kept and written once the file is
 there, unless the session closes first (it waits 3 seconds for its log). If the
-disk or share is too slow to keep up, the file cannot be created, or a write
-fails, the log gives up: the session goes on, says **Not logging**, and the
-rest of it is not logged. The log, if there is one, then has no footer; instead
+disk or share is too slow to keep up, the file cannot be created, a write
+fails, or less than 64 MB of the disk is free, the log gives up: the session
+goes on, says **Not logging**, and the rest of it is not logged. The log, if there is one, then has no footer; instead
 its last line says so, as soon as the disk answers again: `§ --- the log gave
 up at <time>: <why>; <n> bytes of output waiting to be written were dropped,
 and nothing after them is in this log ---`. A log the disk had not finished
@@ -1473,7 +1474,9 @@ ipv6:                   # a built-in rule's name changes that rule
 Your rules come first, then the built-in ones (`state-down`,
 `state-warning`, `state-up`, `ipv4`, `ipv6`, `interface`). Where two matches
 overlap, the earlier rule wins. Palette colour names follow the theme.
-Patterns use the Rust `regex` syntax: no look-around, no back-references.
+Patterns use the Rust `regex` syntax: no look-around, no back-references. A
+pattern has at most 10,000 characters, and a workspace at most 200 rules of its
+own; a rule over a limit is left out and listed as a problem.
 
 ## Jump hosts
 
@@ -1635,7 +1638,12 @@ or without an extension), which would open the device; a bare `NUL`
 argument is fine. A file an argument names (a script, a CA file, a key) is
 hashed into the approval, so when that file changes the app asks again,
 and jobs, config backups and script tunnels fail on that host until you
-approve the command again. Such a file may be up to 16 MiB. A value put in
+approve the command again. Such a file may be up to 16 MiB. An argument that
+is a command line itself (`-o "ProxyCommand=..."`) is checked word by word in
+the same way, so the path of a program named there must have no space. The
+program starts in an empty folder of its own, not in your
+home folder, so a script or a configuration file must be named by its full
+path (`node /home/me/relay.mjs`, not `node relay.mjs`). A value put in
 for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and
 `. _ : [ ] -`; a port: digits; a user: letters, digits and `. _ @ -`) and
 must not start an argument with `-`; any other is refused rather than
@@ -1717,8 +1725,8 @@ yet waits in the app, and it gets all of it. The app cannot slow the device
 down meanwhile, so there is a limit. A connection ends when more than 32 MiB
 wait (8 MiB for a remote forward) and the program reads nothing for a minute,
 or when more than 256 MiB wait, however it reads. When more than 512 MiB wait
-over all of the session's forwards, those past their first limit end too. The
-program then sees a connection reset, never an ordinary end, and the list
+over all of the session's forwards, those with more than an eighth of their
+first limit waiting end too. The program then sees a connection reset, never an ordinary end, and the list
 under **Forwarding n** says why.
 
 The program also sees a connection reset when the SSH connection is lost, or
@@ -1731,6 +1739,9 @@ connection through it failed if one did ("the device could not reach
 10.0.0.1 port 443 (it does not allow forwarding)"); **Stop** closes one, and it
 opens again when the session reconnects. A port another program holds fails
 that forward alone, and says so.
+
+A local or dynamic forward carries up to 512 connections at once. Further
+ones are closed until one ends, and the list says so.
 
 The forwards hold up neither the prompt nor each other. Local and dynamic
 ones listen as soon as the session connects. A remote one needs the device's
@@ -2066,7 +2077,8 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   trailing dot or blank, or more than 236 bytes is skipped (YMODEM, the
   TFTP server and the Files tab use the same rule), and the bar lists it; the
   other files still
-  come. A file never replaces one already there: `config.txt` becomes
+  come. A name that begins with a dot is saved with `_` before it:
+  `.profile` becomes `_.profile`. A file never replaces one already there: `config.txt` becomes
   `config (2).txt`. A device that asks to run a command on your computer
   (ZMODEM can) has the transfer cancelled.
 - **Resuming.** Sending, a device that already has the start of the file
@@ -2090,7 +2102,8 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   minute the transfer stops. The buttons wait half a second after a
   question appears, so a double click on the one before cannot answer it.
   A file is skipped when the disk would not keep 16 MiB free with what is
-  still to come of it (a file of no stated size needs up to 64 MiB). A device that states no size and sends more
+  still to come of it (a file of no stated size needs up to 64 MiB, and ends
+  the transfer once only 16 MiB are free). A device that states no size and sends more
   than the total ends the transfer, and what it sent of that file is
   removed even with the resume box ticked. When the device names how
   many files it sends, the bar counts them ("file 3 of 12").
@@ -2133,7 +2146,11 @@ closing the tab while the question is open closes the session.
 
 The device never gets the private keys, but anyone with administrator
 rights on it can ask your agent to sign with them while you are connected.
-Forward it only to devices you trust. While a session forwards the agent,
+Forward it only to devices you trust. The device can only list the keys and
+ask for signatures: it cannot add or remove a key or lock the agent. The
+agent is told which device the requests come from, so a key added for certain
+hosts (`ssh-add -h`) is used for those only. A device gets at most 32
+connections to the agent at once. While a session forwards the agent,
 its header shows **Agent forwarded**.
 
 The agent forwarded is the one the host's profile logs in with, if it uses

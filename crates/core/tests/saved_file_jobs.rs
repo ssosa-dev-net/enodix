@@ -417,3 +417,71 @@ fn a_path_with_a_control_character_is_no_job() {
         assert!(problem.message.contains("control character"), "{problem:?}");
     }
 }
+
+/// A link kept in the workspace that leads out of it is somebody else's
+/// choice of a file or folder here: neither read nor written through. One
+/// that stays inside, or is outside the workspace, is the user's own way to
+/// put it.
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_out_of_the_workspace_is_not_followed() {
+    use std::os::unix::fs::symlink;
+    let mut lab = lab("");
+    let approvals = Approvals::in_memory();
+    let private = lab.temp.path().join("private");
+    fs::create_dir(&private).unwrap();
+    fs::write(private.join("key"), "key").unwrap();
+    let images = lab.root().join("images");
+    fs::create_dir(&images).unwrap();
+    let image = images.join("ios.bin");
+    fs::write(&image, "image").unwrap();
+
+    let send_it = SavedJob::new("Send", send(&image.to_string_lossy()), folder("Site"));
+    approvals
+        .save_job(&mut lab.workspace, None, &send_it)
+        .unwrap();
+    let into = lab.root().join("crashes");
+    let fetch_it = SavedJob::new(
+        "Fetch",
+        JobStep::FetchFile {
+            path: "/crash.txt".into(),
+            folder: into.to_string_lossy().into_owned(),
+            overwrite: false,
+        },
+        folder("Site"),
+    );
+    approvals
+        .save_job(&mut lab.workspace, None, &fetch_it)
+        .unwrap();
+    assert!(plan_saved(&lab, &approvals, "Send").is_ok());
+    assert!(plan_saved(&lab, &approvals, "Fetch").is_ok());
+
+    // The approved paths turn into links out of the workspace.
+    fs::remove_file(&image).unwrap();
+    symlink("../../private/key", &image).unwrap();
+    symlink("../private", &into).unwrap();
+    for name in ["Send", "Fetch"] {
+        let refused = plan_saved(&lab, &approvals, name).unwrap_err().to_string();
+        assert!(
+            refused.contains("a link in the workspace folder"),
+            "{refused}"
+        );
+        assert!(refused.contains("private"), "{refused}");
+    }
+
+    // Links that stay inside.
+    fs::remove_file(&image).unwrap();
+    fs::remove_file(&into).unwrap();
+    fs::write(images.join("ios-17.bin"), "image").unwrap();
+    symlink("ios-17.bin", &image).unwrap();
+    symlink("images", &into).unwrap();
+    assert!(plan_saved(&lab, &approvals, "Send").is_ok());
+    assert!(plan_saved(&lab, &approvals, "Fetch").is_ok());
+
+    // One of the user's own, outside the workspace.
+    let own = lab.temp.path().join("latest.bin");
+    symlink(private.join("key"), &own).unwrap();
+    let mine = SavedJob::new("Own", send(&own.to_string_lossy()), folder("Site"));
+    approvals.save_job(&mut lab.workspace, None, &mine).unwrap();
+    assert!(plan_saved(&lab, &approvals, "Own").is_ok());
+}

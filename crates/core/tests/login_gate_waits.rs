@@ -273,6 +273,27 @@ async fn a_console_that_hangs_after_the_password_does_not_fail_the_others_of_a_j
     }
 }
 
+/// A console that echoes what it was given on a line it never ends: why the
+/// login failed names that line, without the password.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_echoed_on_the_last_line_is_in_no_reason() {
+    let echo = format!("\r\nlogging in with {PASSWORD}");
+    let device =
+        RawDevice::answering(b"\r\nUsername: ", &[b"\r\nPassword: ", echo.as_bytes()]).await;
+    let lab = site(&[telnet(device.port())], &[]);
+    lab.put(with_password("lab", PASSWORD));
+    let options = JobOptions {
+        command_timeout: Duration::from_secs(2),
+        ..JobOptions::default()
+    };
+    let ran = check(&support::manager(), &lab, options).await;
+    let HostState::Failed { reason } = states(&ran)[0] else {
+        panic!("{:?}", states(&ran));
+    };
+    assert!(reason.contains("logging in with"), "{reason}");
+    assert!(!reason.contains(PASSWORD), "{reason}");
+}
+
 /// Consoles with `login on-success log` and no `logging synchronous`: a log
 /// message right after the first prompt, and no prompt after it (#513). The
 /// device took the password all the same, so nobody is kept waiting or left

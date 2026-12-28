@@ -13,6 +13,7 @@ use super::{
 };
 use crate::import::{SyncClears, SyncMark};
 use crate::names;
+use crate::plain_file;
 
 /// The values an import sets on a host. `None` leaves a field as it is;
 /// `Some` of blank text clears it.
@@ -279,7 +280,7 @@ impl Entries {
                 for entry in list {
                     let entry = entry?;
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    if entry.path().is_file() {
+                    if plain_file::is_file(&entry.path()) {
                         if let Some(stem) = yaml_stem(&name) {
                             entries.hosts.insert(names::folded(stem), name.clone());
                         }
@@ -472,14 +473,23 @@ impl Workspace {
 
     /// Creates the folders of `path` that are not there yet.
     fn ensure_folders(&self, path: &str, state: &mut ImportWrite<'_>) -> Result<(), EditError> {
-        if path.is_empty() || self.root.join(path).is_dir() {
+        if path.is_empty() {
             return Ok(());
         }
         let mut current = String::new();
         for name in path.split('/') {
             let next = join(&current, name);
             let dir = self.root.join(&next);
-            if !dir.is_dir() {
+            let there = fs::symlink_metadata(&dir);
+            // Its hosts would be written where the workspace does not read
+            // them, perhaps outside it.
+            if there.as_ref().is_ok_and(|there| there.is_symlink()) {
+                return Err(EditError::Invalid(format!(
+                    "{next} is a link, and hosts are not written through one: put a folder in \
+                     its place, or import into another folder"
+                )));
+            }
+            if !there.is_ok_and(|there| there.is_dir()) {
                 fs::create_dir(&dir).map_err(io_error(&next))?;
                 state.wrote = true;
                 state.created_folders.push(next.clone());

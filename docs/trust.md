@@ -44,8 +44,9 @@ name](#the-move-from-the-former-name).
   and some programs load files from the folder they start in by
   themselves: Python imports modules from there unless it is given `-I`
   or `-P`. With a workspace from someone else, a shell of your own that
-  does so runs their code. For a batch file the app turns off
-  `cmd.exe`'s habit of looking for commands in the current folder first.
+  does so runs their code. For the Command Prompt and for a batch file the
+  app turns off `cmd.exe`'s habit of looking for commands in the current
+  folder first: a program that is there is started as `.\name`.
   The update check is the one connection it makes on its own; unsigned
   pre-releases and builds of your own have no release server and check
   nothing. One exception existed up to 0.4.1: if Windows is signed in to
@@ -98,7 +99,8 @@ it). If that file cannot be read, no folder counts as approved. Likewise a
 host's address is written in its file, so the app keeps, per workspace
 and host, where its stored login last went and with what: the address and
 port, the proxy, whether over TLS, the way (SSH, a telnet or serial login
-answered from the profile) and the profile's name. A stored password (or
+answered from the profile), the profile's name and, for telnet in clear, the
+jump hosts on the way. A stored password (or
 the enable secret a job types) is not sent when any of these changed until
 you confirm it ("r1 was 10.0.0.1 and is now 203.0.113.9", "r1 at 10.0.0.1
 logged in with the profile lab and would now be sent the login of the
@@ -110,7 +112,9 @@ workspace is opened here, its hosts are taken as they are: what each one
 is then (where its login would go, the way, TLS, the profile it names) is
 kept and compared like a place a login went to, so a host edited outside
 the app before its first login asks too. The hosts the app itself adds are
-kept the same way, and the ones it renames keep theirs. Both are kept in
+kept the same way, and the ones it renames keep theirs. A host that moved
+while its login sent no secret (a key, the SSH agent) went on without a
+question: the first login that would send one there asks. Both are kept in
 `<data folder>\login-places.json`, never in the workspace.
 
 The workspace's YAML files hold only a profile's name
@@ -477,7 +481,8 @@ a share that does not answer.
     what the SSH library (russh) keeps of a password while it sends it and
     of a decrypted private key once it is loaded, the operating system's
     and the keychain's own buffers, and the text the interface had while
-    you typed it (a JavaScript string). These are let go, not overwritten.
+    you typed it (a JavaScript string) and passed it to the app, a master
+    password included. These are let go, not overwritten.
   - A job running when the vault is locked finishes the hosts it has
     already connected to. Such a host keeps its own copy of its login
     (an enable secret it has still to type included) until it finishes;
@@ -767,7 +772,9 @@ offer it (port 992 unless the host sets one). How the device is checked:
   its full path, the SHA-256 of its contents, and the subject and
   fingerprint of each authority in it, before anything is connected.
   **Approve and remember** keeps the approval of that path with those
-  contents in `approvals.json`, like the workspace's other risky settings;
+  contents in `approvals.json`, like the workspace's other risky settings.
+  It counts for every host that names the file, also one that starts to
+  later, and the card says so;
   **Use once** uses it for this session; **Cancel** does not connect. When
   the file changes (a `git pull`), you are asked again. A job never
   approves a CA file; connect once in a terminal first.
@@ -778,7 +785,8 @@ offer it (port 992 unless the host sets one). How the device is checked:
   names. A relative path is read from the workspace's folder and must stay
   in it: `..`, a drive or a root, or a symbolic link or junction on the way
   is refused. A full path names a file on this computer, approved the same
-  way.
+  way; a link on it that leads to a network share is refused too. Only a
+  plain file of at most 4 MB is read.
 - A certificate you trusted for the host before always wins over a CA
   file: another certificate is refused as changed (below), even if an
   approved authority signed it.
@@ -976,7 +984,10 @@ A stored login that waits for your yes in the app (its host moved to
 another address, port or way of logging in, names another profile, or this
 computer has not seen its host file) is not handed to a script: it is
 refused with the reason until you accept it in the app or with
-`enodix-cli logins accept`.
+`enodix-cli logins accept`. A script is handed the enable secret with the
+login, so a moved host asks for that too, whether or not the app would enter
+enable mode there. A script job leaves such a host out, and in a folder that
+is not approved for its workspace's identifier it gets no named secret either.
 
 A script's own connections check the device's host key against the keys
 the app trusts when the Python package sets them up: through a tunnel, and
@@ -1055,8 +1066,9 @@ or ask about them. The repository's own `.git/config` can name programs for
 `git` to run as well, such as a filter or a signing program.
 
 So whoever can write to the repository's `.git` folder decides what runs as
-you at the next backup. Hooks do not come with a clone or a pull, and `git` by
-default refuses a repository that belongs to another user. A pull can still
+you at the next backup. Hooks do not come with a clone or a pull: the app has
+`git` use only a `.git` folder, and refuses a folder whose own files look like
+one. `git` by default refuses a repository that belongs to another user. A pull can still
 change what runs if you pointed `core.hooksPath` at a folder inside the
 repository, or if a hook of yours runs a script or reads settings kept in it.
 Otherwise, what is left is a repository of yours in a folder that others can
@@ -1064,6 +1076,7 @@ write to.
 
 A folder that lies inside another repository commits into that one, and what is
 committed goes wherever you push it. No workspace can choose such a folder. The
+same holds for a folder that a link kept in one repository leads to. The
 app tells you, and commits nothing there until you allowed that folder of that
 repository on this computer
 ([A folder inside another repository](guide/config-backups.md#a-folder-inside-another-repository)).
@@ -1114,7 +1127,7 @@ with other text, at most 1024 bytes at once).
 | A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts, proxy or proxy command; for a host with Legacy crypto on, [logs in to it](#tunnels-that-log-in-to-the-device) |
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
 | A port forward                         | You, by approving it in the session's pane or the Port forwards tab (for the session or tab, or always) | Listens on a loopback address only (`127.0.0.1` unless it names another); reaches what the device reaches |
-| Agent forwarding                       | You, with a host whose agent forwarding is on, once approved          | The device can ask your SSH agent to sign through the session   |
+| Agent forwarding                       | You, with a host whose agent forwarding is on, once approved          | The device can ask your SSH agent for its list of keys and to sign, on at most 32 connections at once; nothing else, such as removing or adding a key |
 | X11 forwarding                         | You, with a host whose X11 forwarding is on, once approved            | The device's programs reach the X server of this computer, over `127.0.0.1` or its local socket |
 | A remote port forward (`R`)            | You, by approving it in the session's pane or the Port forwards tab (for the session or tab, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
 | The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address** |
@@ -1295,25 +1308,29 @@ anything. So:
   path and stays allowed.
 - **Never a file the workspace could replace.** A program inside the
   workspace's folder, or the log folder it suggests, is refused, approved
-  or not (symbolic links followed): whoever writes the workspace could
+  or not (symbolic links followed, and one inside the workspace that leads
+  out of it refused too): whoever writes the workspace could
   swap it. So is an argument in which the path of one of those folders
   appears as a whole folder (glued to an option or not, either slash, any
   case on Windows; `C:\wsx` is not inside `C:\ws`), or that names a path
   inside one, whether the file or the folder exists yet or not (an
   interpreter's script, a configuration): the approved interpreter would
-  run whatever the workspace puts there. So is a batch file (`.bat`,
+  run whatever the workspace puts there. So is an argument that names a
+  folder in which the workspace's folder lies (`--chdir=/home/me` with the
+  workspace in `/home/me/netops`). An argument that is a command line itself
+  (`-o "ProxyCommand=/bin/sh /home/me/relay.sh %h"`) is checked word by word,
+  by all of these rules. So is a batch file (`.bat`,
   `.cmd`, by its path or found through `PATHEXT`): Windows runs it through
   `cmd.exe`, a shell. A plain word such as `bastion` is never a path,
   whatever exists by that name, so the app and `enodix-cli` key the same
   command the same way.
-- **It starts in a folder of its own.** The program starts in your home
-  folder, never the app's current folder, which may be the workspace. If
-  the home folder is inside the workspace, it starts in the system's
-  temporary folder on Windows (which is yours alone there); on Linux and
-  macOS, where `/tmp` is shared with every user, it is refused instead
-  (open the workspace from elsewhere). So `python -m relay`, `node relay`,
-  a default configuration file or a library looked up in the current
-  folder is never the workspace's.
+- **It starts in a folder of its own.** The program starts in a new, empty
+  folder that only you can write, made in the system's temporary folder and
+  removed when the program has ended: never the app's current folder, which
+  may be the workspace, nor your home folder, which may hold it. So
+  `python -m relay`, `node relay`, a default configuration file or a library
+  looked up in the current folder is never the workspace's. If the temporary
+  folder is inside the workspace, the command is refused.
 - **What it cannot cover.** There is a short window between the last
   check of the program and its files and the start, in which a program
   running as you could still swap them; and an interpreter that reads its
@@ -1496,6 +1513,7 @@ device still asks for its own login on its SSH port; a service you named
 with `--port` (an HTTPS API, say) is reached as if from the last jump host.
 The tunnel ends when the script that started it ends. The jump hosts'
 logins stay in the tunnel's memory meanwhile, also after a lock of the vault.
+A port carries at most 256 connections at once; further ones are closed.
 
 In a script job the app started, `enodix-cli tunnel` asks the app over the
 credential agent, and the app opens the ports, over its [shared
@@ -2420,7 +2438,8 @@ taken as its first and use the logins without asking.
   network share or a device path (`\\server\share`, `//server/share`,
   `\\?\UNC\...`, `\\.\...`) is refused from its text and never looked at,
   approved or not: looking would send your Windows login to whatever server
-  the workspace named. Its anti-idle text (`anti_idle_send`) is typed into
+  the workspace named. For the same reason a link in the workspace that leads
+  to a network share is not opened: it is listed as a problem. Its anti-idle text (`anti_idle_send`) is typed into
   a device as if you typed it, Enter included, so a session types it only
   once you agreed to that exact text on this computer: a card in the
   session's pane asks before it connects, writes control characters out
@@ -2474,8 +2493,8 @@ taken as its first and use the logins without asking.
   become paths on SCP's command line for a device without SFTP: a path is
   sent bare only when it is made of `A-Z a-z 0-9 . _ : / -`, in single
   quotes when it also holds a space or one of
-  `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, and refused before connecting for
-  any other character (`'`, `\`, `!`, `" & | < > ^ %`, a line break,
+  `` # $ ( ) * + , = ? @ [ ] ` { } ~ ``, and refused before connecting for
+  any other character (`'`, `\`, `!`, `;`, `" & | < > ^ %`, a line break,
   anything outside ASCII, a leading `-`: see
   [Files on a device](guide/files.md#a-device-with-scp-only)). A
   platform's file folder is held to that rule when the workspace is
@@ -2537,7 +2556,9 @@ taken as its first and use the logins without asking.
   rename it on the device first. So is a name with a character that shows
   as nothing or turns the text around (U+202E can make `cfg.exe` read as
   `exe.gfc`). ZMODEM and YMODEM receives skip such a file by the same rule
-  and list it, and the TFTP, SFTP and FTP servers refuse it.
+  and list it, and the TFTP, SFTP and FTP servers refuse it. A name that
+  begins with a dot, as the settings of a shell do, is saved by a ZMODEM
+  or YMODEM receive with `_` before it.
 - **What a device sends with ZMODEM, YMODEM or XMODEM.** Only you start a
   receive, but then the device decides what comes. A receive takes 1 GiB
   and 100 files and asks before more; a file of no stated size, as every

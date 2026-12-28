@@ -211,6 +211,8 @@ pub struct ExportedSettings {
     pub credential_profile: Option<String>,
     /// The jump host as written.
     pub jump_host: Option<String>,
+    /// A telnet host reached over TLS: its login goes to it in no other way.
+    pub telnet_tls: bool,
     pub legacy_crypto: bool,
     /// Seconds.
     pub connect_timeout: u32,
@@ -514,11 +516,44 @@ fn exported_host(workspace: &Workspace, resolved: &ResolvedHost) -> ExportedHost
         jump_chain_error,
         way_error,
         legacy_login,
-        proxy: (protocol != Protocol::Serial)
-            .then(|| workspace.first_hop(resolved).proxy_route())
-            .flatten()
-            .map(|proxy| proxy.to_string()),
+        proxy: exported_proxy(workspace, resolved),
     }
+}
+
+/// Where a host's login was checked to go as it was handed to a script, as
+/// the export writes these fields: a script that read the inventory before
+/// tells by it that the workspace was changed in between.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LoginRoute {
+    pub protocol: Protocol,
+    pub address: String,
+    pub port: Option<u16>,
+    pub telnet_tls: bool,
+    pub jump_host: Option<String>,
+    pub proxy: Option<String>,
+}
+
+impl LoginRoute {
+    pub fn of(workspace: &Workspace, id: &HostId) -> Option<Self> {
+        let resolved = workspace.resolve_host(id)?;
+        let settings = exported_settings(&resolved);
+        Some(Self {
+            protocol: settings.protocol,
+            address: resolved.host.address.clone(),
+            port: settings.port,
+            telnet_tls: settings.telnet_tls,
+            jump_host: settings.jump_host,
+            proxy: exported_proxy(workspace, &resolved),
+        })
+    }
+}
+
+/// The proxy of the first hop to `resolved`; none for a serial host.
+fn exported_proxy(workspace: &Workspace, resolved: &ResolvedHost) -> Option<String> {
+    (resolved.settings.protocol.value != Protocol::Serial)
+        .then(|| workspace.first_hop(resolved).proxy_route())
+        .flatten()
+        .map(|proxy| proxy.to_string())
 }
 
 fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
@@ -537,6 +572,7 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
             .as_ref()
             .map(|profile| profile.value.clone()),
         jump_host: settings.jump_host.as_ref().map(|jump| jump.value.clone()),
+        telnet_tls: protocol == Protocol::Telnet && settings.telnet_tls.value,
         legacy_crypto: settings.legacy_crypto.value,
         connect_timeout: settings.connect_timeout.value,
         keepalive: settings.keepalive.as_ref().map(|keepalive| keepalive.value),

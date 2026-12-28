@@ -847,7 +847,7 @@
           ? `${how}: the device cancelled the transfer${receivedText(status)}${skippedText(status)}${keptText(status)}`
           : `${how}: transfer cancelled${receivedText(status)}${skippedText(status)}${keptText(status)}`;
       case "failed":
-        return `${how}: ${status.state.reason}${skippedText(status)}${keptText(status)}`;
+        return `${how}: ${status.state.reason}${receivedText(status)}${skippedText(status)}${keptText(status)}`;
     }
   }
 

@@ -115,6 +115,9 @@ export interface LoginPlace {
   via?: string | null;
   /** Over TLS (telnet over TLS, #343); absent: not. */
   tls?: boolean;
+  /** The jump hosts on the way of a telnet login in clear, in order;
+   * absent: not compared, or not recorded. */
+  jumps?: string[] | null;
 }
 
 /** The ways a stored login goes. */
@@ -147,7 +150,15 @@ export interface AddressChange {
   /** `was` and `wasProfile` are what the host was when this computer first
    * saw it (#343): nothing has gone to it yet. */
   wasSighted?: boolean;
+  /** Where it was, but it moved there while its login sent no secret, so
+   * nobody was asked; now it would. */
+  firstSecret?: boolean;
 }
+
+/** Whether both record the jump hosts on the way, and they differ. */
+export const otherJumps = (was: LoginPlace, now: LoginPlace) =>
+  Boolean(was.jumps && now.jumps) &&
+  was.jumps!.join("\n").toLowerCase() !== now.jumps!.join("\n").toLowerCase();
 
 /** The changes a login to `host` waits on (#93). */
 export interface AddressChanges {
@@ -187,18 +198,23 @@ export function addressChangeText(change: AddressChange): string {
   const via = (place: LoginPlace) => place.via?.trim().toLowerCase() ?? null;
   const proxies = via(was) !== via(change.now);
   const tls = Boolean(was.tls) !== Boolean(change.now.tls);
+  const jumps = otherJumps(was, change.now);
   const place = (place: LoginPlace, way: LoginWay) => {
     const at = placeText(place, way, ports, ways, tls);
-    return !proxies
-      ? at
-      : place.via
-        ? `${at} through the proxy ${place.via}`
-        : `${at} directly`;
+    const through: string[] = [];
+    if (jumps && place.jumps?.length)
+      through.push(
+        `the jump host${place.jumps.length > 1 ? "s" : ""} ${place.jumps.join(", ")}`,
+      );
+    if (proxies && place.via) through.push(`the proxy ${place.via}`);
+    if (through.length > 0) return `${at} through ${through.join(" and ")}`;
+    return proxies || jumps ? `${at} directly` : at;
   };
   const same =
     was.port === change.now.port &&
     !tls &&
     !proxies &&
+    !jumps &&
     was.address.trim().toLowerCase() ===
       change.now.address.trim().toLowerCase();
   const moved = ways || !same;
@@ -206,7 +222,10 @@ export function addressChangeText(change: AddressChange): string {
   let text = moved
     ? `${kind}${change.name} was ${place(was, wasWay)}${first} and is now ${place(change.now, way)}`
     : "";
-  if (!change.profileChanged) return text;
+  if (!change.profileChanged)
+    return change.firstSecret && !moved
+      ? `${kind}${change.name} at ${place(change.now, way)} was not confirmed when it changed, as its login sent no secret then, and would now be sent one of the profile ${change.profile}`
+      : text;
   const who = moved
     ? "; it"
     : `${kind}${change.name} at ${place(change.now, way)}`;
@@ -261,9 +280,10 @@ export function folderAccess() {
   return invoke<FolderAccess>("workspace_folder_access");
 }
 
-/** The user said yes: the open workspace's folder may use them (#93). */
-export function approveFolder(workspace: WorkspaceRoot) {
-  return invoke<void>("workspace_folder_approve", { workspace });
+/** The user said yes: the open workspace's folder may use them (#93), those
+ * of the identifier `id` the card named. Refused if it has another by now. */
+export function approveFolder(workspace: WorkspaceRoot, id: string) {
+  return invoke<void>("workspace_folder_approve", { workspace, id });
 }
 
 export function listProfiles() {

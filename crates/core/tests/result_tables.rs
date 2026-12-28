@@ -471,3 +471,34 @@ fn a_table_is_saved_for_a_spreadsheet() {
         ]
     );
 }
+
+#[test]
+fn a_device_that_prints_its_own_prompt_is_still_read_in_time() {
+    let mut output = String::new();
+    for n in 0..60_000 {
+        output.push_str(&format!("r1#word{n}\n"));
+    }
+    output.push_str("r1#\n");
+    let lab = Kept::new(&[("r1", "ios", output)], &[]);
+    let begun = std::time::Instant::now();
+    let tables = lab.tables(None);
+    assert!(begun.elapsed() < std::time::Duration::from_secs(60));
+    assert_eq!(tables.untabled.len(), 5_000);
+    assert_eq!(tables.unread.len(), 1, "{:?}", tables.unread);
+}
+
+#[test]
+fn an_index_whose_patterns_are_too_large_is_said() {
+    let rows = r"mine.textfsm, .*, cisco_ios, \w{99}".to_string() + "\n";
+    let lab = Kept::new(
+        &[("r1", "ios", session("r1#", &[("show clock", "12:00")]))],
+        &[("_templates/index", &rows.repeat(200))],
+    );
+    let problems = lab.tables(None).problems;
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("patterns are too large")),
+        "{problems:?}"
+    );
+}

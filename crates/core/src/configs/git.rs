@@ -86,7 +86,8 @@ impl GitRepositories {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OuterRepository {
-    /// The folder, links followed.
+    /// The folder, links followed (but for one that a link kept in another
+    /// repository leads to: as the user named it).
     pub folder: String,
     /// The top folder of the repository it is in; `folder` itself when that
     /// is a submodule.
@@ -323,8 +324,13 @@ impl ConfigStore {
             if !self.approvals.git_folder_approved(key) {
                 let what = if key.folder == key.repository {
                     "is a submodule of another git repository,".into()
-                } else {
+                } else if Path::new(&key.folder).starts_with(&key.repository) {
                     format!("is inside another git repository, {},", key.repository)
+                } else {
+                    format!(
+                        "goes through a link, kept in one git repository, into another, {},",
+                        key.repository
+                    )
                 };
                 return Err(format!(
                     "{} {what} and committing there has not been allowed: allow it in the app, \
@@ -582,7 +588,8 @@ fn refusal_text(refusal: NameRefusal) -> String {
 struct Place {
     /// The canonical folder the hosts' files are written to.
     root: PathBuf,
-    /// Set when `root` is not the top of its work tree.
+    /// Set when `root` is not the top of its work tree, or was chosen by
+    /// another repository: a submodule, or a link kept there leads to it.
     outer: Option<GitFolderKey>,
 }
 
@@ -599,8 +606,13 @@ fn check_repository(git: &Git) -> Result<Place, String> {
     if !repository.is_dir() {
         return Err(format!("{} is not a folder", repository.display()));
     }
-    let installed = |error: &str| {
-        error.starts_with("git is not installed") || error.starts_with("git did not finish")
+    let own_git_folder = || {
+        format!(
+            "{} is taken for git's own folder, as it or a folder around it holds HEAD, objects \
+             and refs: what is in such a folder decides which programs git runs. Remove those \
+             files, or choose another folder",
+            repository.display()
+        )
     };
     match git.run(&["rev-parse", "--is-inside-work-tree"], None) {
         Ok(answer) if answer.trim() == "true" => {}
@@ -610,7 +622,8 @@ fn check_repository(git: &Git) -> Result<Place, String> {
                 repository.display()
             ))
         }
-        Err(error) if installed(&error) => return Err(error),
+        Err(error) if did_not_answer(&error) => return Err(error),
+        Err(error) if error.contains(BARE_REPOSITORY) => return Err(own_git_folder()),
         Err(_) => {
             return Err(format!(
                 "{} is not a git repository (run git init there first)",
@@ -624,6 +637,10 @@ fn check_repository(git: &Git) -> Result<Place, String> {
         fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))
     };
     let root = canonical(repository)?;
+    // For a git too old to know that setting.
+    if root.starts_with(canonical(&git.folder("--absolute-git-dir")?)?) {
+        return Err(own_git_folder());
+    }
     // A subfolder of some other repository (a home folder's dotfiles, say)
     // commits into that one.
     let top = canonical(Path::new(top))?;
@@ -637,6 +654,12 @@ fn check_repository(git: &Git) -> Result<Place, String> {
                 repository: folder.clone(),
                 folder,
             })
+        } else if is_committed_link(git)? {
+            // So may the links in it be chosen, and where they lead.
+            Some(GitFolderKey {
+                folder: exact_text(repository)?,
+                repository: exact_text(&root)?,
+            })
         } else {
             None
         }
@@ -647,6 +670,49 @@ fn check_repository(git: &Git) -> Result<Place, String> {
         })
     };
     Ok(Place { root, outer })
+}
+
+/// Git's setting for which folders without a `.git` it takes for a repository.
+const BARE_REPOSITORY: &str = "safe.bareRepository";
+
+/// Whether `error` is of a `git` that could not be asked.
+fn did_not_answer(error: &str) -> bool {
+    error.starts_with("git is not installed") || error.starts_with("git did not finish")
+}
+
+/// Whether the folder is reached through a link that is itself a file of a
+/// git repository: whoever writes to that one chooses where it leads.
+fn is_committed_link(git: &Git) -> Result<bool, String> {
+    let mut path = git.repository.to_path_buf();
+    // More than any system follows.
+    for _ in 0..64 {
+        let mut on_the_way = PathBuf::new();
+        let link = path.components().find_map(|part| {
+            on_the_way.push(part);
+            let about = on_the_way.symlink_metadata().ok()?;
+            about.file_type().is_symlink().then(|| on_the_way.clone())
+        });
+        let Some(link) = link else {
+            return Ok(false);
+        };
+        let (Some(folder), Some(name)) = (link.parent(), link.file_name()) else {
+            return Ok(false);
+        };
+        let around = Git {
+            repository: folder,
+            timeout: git.timeout,
+        };
+        match around.run(&["ls-files", "--", &name.to_string_lossy()], None) {
+            Ok(files) if !files.is_empty() => return Ok(true),
+            Err(error) if did_not_answer(&error) => return Err(error),
+            // The user's own link, in a repository or not.
+            _ => {}
+        }
+        let to = fs::read_link(&link).map_err(|error| format!("{}: {error}", link.display()))?;
+        let rest = path.strip_prefix(&link).unwrap_or(Path::new(""));
+        path = folder.join(to).join(rest);
+    }
+    Ok(true)
 }
 
 /// Whether the work tree is a submodule. Git names the repository around it
@@ -941,6 +1007,9 @@ impl Git<'_> {
             // it locks the index. Empty, as an old git would run a program
             // called `false`.
             .args(["-c", "core.fsmonitor="])
+            // Only a `.git` makes a repository, never files that a
+            // repository can hold itself and so came with a pull.
+            .args(["-c", &format!("{BARE_REPOSITORY}=explicit")])
             .arg("-C")
             .arg(self.repository)
             .args(args)

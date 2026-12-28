@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
+use crate::files::local_room::LocalRoom;
 use crate::names::numbered;
 use crate::platform::invisible;
 
@@ -348,6 +349,10 @@ pub(crate) struct Upload {
     wanted: String,
     part: String,
     file: Option<File>,
+    /// How far the file reaches.
+    end: u64,
+    /// Looked at as the file grows: others may be growing beside it.
+    room: LocalRoom,
     finished: bool,
     partials: Partials,
     /// Its entry in `partials`.
@@ -379,12 +384,15 @@ pub(crate) fn begin_upload(
         match platform::create_new(root, &folder, &part) {
             Ok(file) => {
                 let id = partials.add(&folder, &part);
+                let room = LocalRoom::growing(folder.path());
                 return Ok(Upload {
                     folder,
                     prefix: folders.iter().map(|f| f.to_string()).collect(),
                     wanted: last.to_string(),
                     part,
                     file: Some(file),
+                    end: 0,
+                    room,
                     finished: false,
                     partials: partials.clone(),
                     id,
@@ -399,10 +407,7 @@ pub(crate) fn begin_upload(
 
 impl Upload {
     pub(crate) fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        match self.file.as_mut() {
-            Some(file) => file.write_all(data),
-            None => Err(io::Error::other("the upload is closed")),
-        }
+        self.write_at(self.end, data)
     }
 
     /// Writes `data` at `offset` (SFTP: a client may write out of order).
@@ -410,10 +415,16 @@ impl Upload {
         match self.file.as_mut() {
             Some(file) => {
                 file.seek(SeekFrom::Start(offset))?;
-                file.write_all(data)
+                file.write_all(data)?;
             }
-            None => Err(io::Error::other("the upload is closed")),
+            None => return Err(io::Error::other("the upload is closed")),
         }
+        let end = self.end.max(offset.saturating_add(data.len() as u64));
+        let grown = end - self.end;
+        self.end = end;
+        self.room
+            .wrote(grown)
+            .map_err(|_| io::Error::other("the disk is nearly full"))
     }
 
     /// The whole file gets its name: the one asked for, or `name (n)` if
@@ -841,18 +852,14 @@ mod platform {
 
     pub(super) fn free_space(path: &Path) -> Option<u64> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut free = 0u64;
-        // SAFETY: a NUL-ended path and a pointer to a u64; the totals are
-        // not asked for.
+        let (mut free, mut size) = (0u64, 0u64);
+        // SAFETY: a NUL-ended path and pointers to two u64; the free space
+        // of all users is not asked for.
         let ok = unsafe {
-            GetDiskFreeSpaceExW(
-                wide.as_ptr(),
-                &mut free,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut size, std::ptr::null_mut())
         };
-        (ok != 0).then_some(free)
+        // A disk of no size at all does not say.
+        (ok != 0 && size != 0).then_some(free)
     }
 }
 
@@ -1132,6 +1139,10 @@ mod platform {
         if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
             return None;
         }
+        // A file system of no size at all does not say.
+        if stat.f_blocks == 0 {
+            return None;
+        }
         Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
     }
 }
@@ -1139,6 +1150,21 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever was free as it began: other uploads may have filled the
+    /// disk since.
+    #[test]
+    fn an_upload_ends_when_the_disk_is_nearly_full() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let mut upload = begin_upload(&root, "r1.cfg", 0, &Partials::default()).unwrap();
+        upload.room = LocalRoom::growing_with(&root, |_| Some(0));
+        let block = vec![0; 256 * 1024];
+        let refused = (0..8).find_map(|_| upload.write(&block).err()).unwrap();
+        assert_eq!(refused.to_string(), "the disk is nearly full");
+        drop(upload);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
 
     #[test]
     fn a_path_is_a_name_inside_the_folder() {

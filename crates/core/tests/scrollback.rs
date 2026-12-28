@@ -50,3 +50,19 @@ fn a_missing_folder_is_refused_with_its_name() {
 
     assert!(error.to_string().contains("does not exist"), "{error}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_link_beside_the_file_is_never_written_through() {
+    let folder = TempDir::new().unwrap();
+    let file = folder.path().join("console.txt");
+    let other = folder.path().join("other");
+    fs::write(&other, "not to be touched\n").unwrap();
+    std::os::unix::fs::symlink(&other, folder.path().join("console.txt.enodix-tmp")).unwrap();
+
+    save_text(&file, "show version\n").unwrap();
+
+    assert_eq!(fs::read_to_string(&other).unwrap(), "not to be touched\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "show version\n");
+    assert!(!fs::symlink_metadata(&file).unwrap().is_symlink());
+}

@@ -335,7 +335,8 @@ anyone who can write the workspace) can point a stored login at another
 machine. The app remembers, on this computer, where each host's stored
 login last went and with what: the address and port, the proxy, whether
 over TLS, the way (SSH, or a telnet or serial login answered from the
-profile) and the profile. A change in any of them is asked about as a
+profile), the profile and, for telnet in clear, the jump hosts on the way. A
+change in any of them is asked about as a
 changed address is:
 
 - **A profile with a password** (or an enable secret) asks before it is
@@ -345,20 +346,26 @@ changed address is:
   profile is checked the same way.
 - **A profile with a private key or the SSH agent** connects without asking
   (the device gets nothing it can use again), and the host-key card says
-  where the host was when it asks about the new address's key.
-- **The automatic reconnect** stops when the address changed while it
-  waited, and says why; press Enter to connect, and be asked as above.
+  where the host was when it asks about the new address's key. Should a login
+  there send a secret later (you turned **Enter enable mode** on, or the
+  profile has a password now), that one asks first.
+- **The automatic reconnect** stops when the address, or the jump hosts on the
+  way, changed while it waited, and says why; press Enter to connect, and be asked as above.
 - **A password you typed** for a session, or in a Files or Port forwards
   tab, is asked about the same way when you reconnect by hand after the
   host's address changed. The yes is for
   that password only: the host's own profile, if it has one, still asks
-  before its first login there.
+  before its first login there. A login typed in the form of a host that is
+  at another address by the time you press **Connect** is not sent: connect
+  to it again, and the form names the new one.
 - **A job** skips such a host, with the reason: connect to it once from the
   Hosts view, or confirm it in the card at the bottom of the window.
 - **A telnet or serial login answered from the profile** (the host's
   **Answer the login** setting) is checked the same way, by its own place:
   the telnet address and port, or the serial port ("sw1 was the serial port
-  COM3 and is now the serial port COM4"). Its place is kept apart from the
+  COM3 and is now the serial port COM4"). Telnet in clear has nothing that
+  proves the device at the other end, so its jump hosts count too: one added,
+  replaced, moved or removed asks first. Its place is kept apart from the
   host's SSH one, so reaching a host both ways is no move. The checked
   place is where the session connects: through a console server with a
   login of its own, the stored username and password go to the console

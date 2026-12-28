@@ -136,6 +136,49 @@ async fn a_long_banner_with_control_sequences_is_shown_whole() {
     );
 }
 
+/// A banner has an end: one far longer than any notice is left out, and the
+/// login goes on.
+#[tokio::test]
+async fn a_banner_without_measure_is_left_out_and_said_so() {
+    let server = TestSshServer::start().await;
+    server.quirks().auth_banner(&"\n".repeat(200_000));
+    let manager = support::manager();
+
+    let (_id, mut events) = open_terminal(&manager, server.target());
+    let (shown, event) = shown_while_opening(&mut events).await;
+
+    assert_eq!(
+        text(&shown),
+        "\x1b[0m\x1b[2m--- the rest of the login banner is too long and is left out ---\x1b[0m\r\n"
+    );
+    assert!(
+        matches!(event, SessionEvent::State(SessionState::Connected)),
+        "{event:?}"
+    );
+}
+
+/// The jump host's name is a file's in the workspace: it does not drive the
+/// terminal.
+#[tokio::test]
+async fn a_jump_hosts_name_is_shown_without_control_characters() {
+    let bastion = TestSshServer::start().await;
+    bastion.quirks().auth_banner("Bastion\n");
+    let router = TestSshServer::start().await;
+    let manager = support::manager();
+    let target = SshTarget {
+        jump_hosts: vec![jump_host("a\x1b]0;b\x07\r\nc.yaml", &bastion)],
+        ..router.target()
+    };
+
+    let (_id, mut events) = open_terminal(&manager, target);
+    let (shown, _) = shown_while_opening(&mut events).await;
+
+    assert_eq!(
+        text(&shown),
+        "\x1b[2m--- login banner of the jump host a ]0;b   c.yaml ---\x1b[0m\r\nBastion\r\n"
+    );
+}
+
 #[tokio::test]
 async fn without_the_option_the_banner_is_left_out_as_jobs_need() {
     let server = TestSshServer::start().await;

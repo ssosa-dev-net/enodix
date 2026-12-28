@@ -24,7 +24,7 @@ use super::{
 use crate::names;
 use crate::workspace::import::check_import_name;
 use crate::workspace::{
-    bad_address, join, CustomField, HostId, Settings, Workspace, HOST_EXTENSION,
+    bad_address, join, CustomField, HostId, Settings, Workspace, HOST_EXTENSION, MOST_FOLDER_LEVELS,
 };
 
 /// One saved session of another tool.
@@ -462,6 +462,11 @@ impl Folders {
                 }
             };
             existing = child;
+            if current.split('/').count() > MOST_FOLDER_LEVELS {
+                return Err(format!(
+                    "its folder is more than {MOST_FOLDER_LEVELS} folders deep"
+                ));
+            }
         }
         Ok(current)
     }

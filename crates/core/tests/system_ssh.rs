@@ -268,6 +268,7 @@ fn the_session_checks_the_host_key_strictly_against_the_file_alone() {
         "-o HostKeyAlias=10.0.0.7",
         "-o CheckHostIP=no",
         "-o UpdateHostKeys=no",
+        "-o EscapeChar=none",
     ] {
         assert!(line.contains(expected), "{expected}: {line}");
     }

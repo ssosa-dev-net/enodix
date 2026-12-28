@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     host_from_document, io_error, join, read_mapping, yaml_stem, EditError, HostId, Workspace,
-    FOLDER_SETTINGS_FILE,
+    FOLDER_SETTINGS_FILE, MOST_FOLDER_LEVELS,
 };
 
 /// What git users put in a folder to keep it when it is empty.
@@ -137,7 +137,12 @@ impl Workspace {
             // Not followed: a link to a folder is one file here.
             let kind = entry.file_type().map_err(io_error(&entry_path))?;
             if kind.is_dir() {
-                self.count_folder(&entry.path(), &entry_path, shown, contents)?;
+                if entry_path.matches('/').count() < MOST_FOLDER_LEVELS {
+                    self.count_folder(&entry.path(), &entry_path, shown, contents)?;
+                } else {
+                    // Not looked into, so there may be something in it.
+                    contents.nothing_to_lose = false;
+                }
                 continue;
             }
             contents.files += 1;
@@ -149,7 +154,7 @@ impl Workspace {
                 continue;
             }
             contents.nothing_to_lose = false;
-            if !shown || name.starts_with('_') || entry.path().is_dir() {
+            if !shown || name.starts_with('_') || crate::plain_file::is_dir(&entry.path()) {
                 continue;
             }
             if let Some(stem) = yaml_stem(&name) {

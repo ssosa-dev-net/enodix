@@ -16,7 +16,8 @@
 //! file pre-flight read (#137): its hashes are read once at the start, a
 //! host whose file changed (size or modification time) since pre-flight is
 //! sent nothing, and one whose sent bytes hash otherwise fails, what was
-//! sent left on the device. Cancel stops the run:
+//! sent left on the device (of a pinned file, #159, over SFTP: removed
+//! before it takes its place). Cancel stops the run:
 //! hosts not started end cancelled, a running transfer is cancelled through
 //! the engine, which deals with its partial file.
 
@@ -36,11 +37,11 @@ use super::{
 use crate::approvals::Approvals;
 use crate::files::{
     check, hash_file, Done, FileConnection, Files, Hashes, Link, Outcome, Partial, Presence,
-    Status, Transfer, TransferError, TransferId, TransferWatch, Transfers, UploadCheck,
+    Protocol, Status, Transfer, TransferError, TransferId, TransferWatch, Transfers, UploadCheck,
     Verification,
 };
 use crate::known_hosts::KnownHosts;
-use crate::session::{JobJumps, JumpUse, NegotiatedAlgorithms};
+use crate::session::{real_path, JobJumps, JumpUse, NegotiatedAlgorithms};
 use crate::workspace::HostId;
 
 /// Why a host fails when its device cannot say whether the file is there.
@@ -151,10 +152,17 @@ fn planned_hashes(file: &PlannedFile) -> Result<Hashes, Reference> {
             None => Ok(()),
             Some(how) => Err(Reference::Changed(how)),
         },
+        // Pinned, it is sent only as the bytes that were planned.
+        Err(error) if file.sha256.is_some() => Err(Reference::Changed(format!(
+            "it could not be read again: {error}"
+        ))),
         Err(error) => Err(Reference::Unreadable(error.to_string())),
     };
     unchanged()?;
-    let hashes = hash_file(&file.path).map_err(|error| Reference::Unreadable(error.to_string()))?;
+    let hashes = hash_file(&file.path).map_err(|error| match file.sha256.is_some() {
+        true => Reference::Changed(format!("it could not be read again: {error}")),
+        false => Reference::Unreadable(error.to_string()),
+    })?;
     unchanged()?;
     // Its content pinned when it was planned (#159): the same size and
     // time do not make other bytes the planned file.
@@ -171,8 +179,8 @@ fn planned_hashes(file: &PlannedFile) -> Result<Hashes, Reference> {
 }
 
 /// How the local file, as `metadata` describes it, differs from the one
-/// pre-flight read (its size or its modification time); `None` if it
-/// does not.
+/// pre-flight read (its size, its modification time or where its path
+/// leads); `None` if it does not. Looks at the disk.
 fn differs(file: &PlannedFile, metadata: &std::fs::Metadata) -> Option<String> {
     let size = metadata.len();
     if size != file.size {
@@ -184,6 +192,9 @@ fn differs(file: &PlannedFile, metadata: &std::fs::Metadata) -> Option<String> {
     let modified = metadata.modified().ok();
     if modified.is_some() && file.modified.is_some() && modified != file.modified {
         return Some("it was written to since pre-flight (its modification time changed)".into());
+    }
+    if real_path(&file.path, &std::env::current_dir().unwrap_or_default()) != file.real {
+        return Some("its path leads to another file than at pre-flight".into());
     }
     None
 }
@@ -621,12 +632,28 @@ impl Sender {
         cancel: &mut watch::Receiver<bool>,
     ) -> (HostState, Option<u64>) {
         let remote = remote(host);
-        // A file gone is the engine's to say (it names the file).
-        if let Ok(metadata) = tokio::fs::metadata(&self.file.path).await {
-            if let Some(how) = differs(&self.file, &metadata) {
-                close_connection(ready.connection).await;
-                return (failed(changed_before(&how)), None);
+        // SCP, and SFTP where the device cannot rename, write over the file
+        // there as they go, so a pinned file is read again whole; a copy
+        // beside it is compared before it takes its place. A file gone is the
+        // engine's to say (it names the file).
+        let whole = self.file.sha256.is_some()
+            && (self.overwrite || ready.link.protocol() == Protocol::Scp);
+        let file = self.file.clone();
+        let changed = tokio::task::spawn_blocking(move || match whole {
+            true => match planned_hashes(&file) {
+                Err(Reference::Changed(how)) => Some(how),
+                _ => None,
+            },
+            false => {
+                let metadata = std::fs::metadata(&file.path).ok()?;
+                differs(&file, &metadata)
             }
+        })
+        .await
+        .unwrap_or_else(|error| Some(error.to_string()));
+        if let Some(how) = changed {
+            close_connection(ready.connection).await;
+            return (failed(changed_before(&how)), None);
         }
         self.state(HostState::Running);
         self.line(&format!("Sending {} to {remote}.", self.file.name));
@@ -637,13 +664,14 @@ impl Sender {
         let check = self
             .approvals
             .gate_check(host.work.upload_check.clone(), host.work.listed.as_ref());
-        let (id, watch) = self.transfers.add(
-            key,
-            Transfer::upload(&self.file.path, remote)
-                .in_place(self.overwrite)
-                .ignore_space(self.ignore_space)
-                .checking(check),
-        );
+        let mut transfer = Transfer::upload(&self.file.path, remote)
+            .in_place(self.overwrite)
+            .ignore_space(self.ignore_space)
+            .checking(check);
+        if let Some(pinned) = &self.file.sha256 {
+            transfer = transfer.of_content(pinned.clone());
+        }
+        let (id, watch) = self.transfers.add(key, transfer);
         let transfers = self.transfers.clone();
         let outcome = await_outcome(&transfers, id, watch, cancel, |tick| match tick {
             Tick::Progress { done, total } => self.progress(done, total),

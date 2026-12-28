@@ -13,11 +13,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use regex::Regex;
 
-use super::textfsm::{Pattern, Template};
+use super::textfsm::{Pattern, Room, Template};
 
 /// The folder of a workspace with its own templates.
 pub const TEMPLATES_FOLDER: &str = "_templates";
@@ -47,7 +47,8 @@ static SHIPPED: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(||
     }
     files
 });
-static SHIPPED_INDEX: LazyLock<Vec<Row>> = LazyLock::new(|| rows(SHIPPED[INDEX]));
+static SHIPPED_INDEX: LazyLock<Vec<Row>> =
+    LazyLock::new(|| rows(SHIPPED[INDEX], &Arc::new(Room::endless())));
 
 /// The names of the templates shipped.
 pub fn shipped_templates() -> Vec<&'static str> {
@@ -76,6 +77,8 @@ struct Row {
     /// All of a command, with its last word as short as one likes, and with
     /// every word so.
     short: [OnceLock<Option<Pattern>>; 2],
+    /// What the patterns of the whole index have.
+    room: Arc<Room>,
 }
 
 #[derive(Debug)]
@@ -95,14 +98,14 @@ enum Field {
 }
 
 impl Field {
-    fn new(text: &str) -> Self {
+    fn new(text: &str, room: &Room) -> Self {
         let plain = |c: char| c.is_ascii_alphanumeric() || "_-".contains(c);
         match text {
             "" | ".*" => Self::Any,
             word if word.chars().all(plain) => Self::Word(word.to_string()),
             pattern => {
                 let whole = format!(r"(?i)(?:{})\z", completed(pattern));
-                Self::Pattern(Pattern::new(&whole).ok())
+                Self::Pattern(Pattern::new(&whole, room).ok())
             }
         }
     }
@@ -187,7 +190,7 @@ fn shortened(command: &str) -> String {
     text
 }
 
-fn rows(index: &str) -> Vec<Row> {
+fn rows(index: &str, room: &Arc<Room>) -> Vec<Row> {
     let mut columns: Vec<String> = ["Template", "Hostname", "Platform", "Command"]
         .map(str::to_string)
         .to_vec();
@@ -211,11 +214,12 @@ fn rows(index: &str) -> Vec<Row> {
         };
         rows.push(Row {
             templates: templates.split(':').map(str::to_string).collect(),
-            host: Field::new(cell("Hostname").unwrap_or_default()),
-            platform: Field::new(cell("Platform").unwrap_or_default()),
+            host: Field::new(cell("Hostname").unwrap_or_default(), room),
+            platform: Field::new(cell("Platform").unwrap_or_default(), room),
             command: command.to_string(),
             compiled: [OnceLock::new(), OnceLock::new()],
             short: [OnceLock::new(), OnceLock::new()],
+            room: Arc::clone(room),
         });
     }
     rows
@@ -232,15 +236,19 @@ impl Row {
             let flag = if any_case { "(?i)" } else { "" };
             let command = completed(&self.command);
             Some(Commands {
-                starts: Pattern::new(&format!("{flag}{command}")).ok()?,
-                whole: Pattern::new(&format!(r"{flag}(?:{command})\s*\z")).ok()?,
+                starts: Pattern::new(&format!("{flag}{command}"), &self.room).ok()?,
+                whole: Pattern::new(&format!(r"{flag}(?:{command})\s*\z"), &self.room).ok()?,
             })
         });
         compiled.as_ref()
     }
 
     fn is_for(&self, asked: &Asked<'_>, any_case: bool) -> bool {
-        let Some(command) = self.commands(any_case).filter(|_| self.is_about(asked)) else {
+        // Asked first: a pattern is made only for a line that may count.
+        if !self.is_about(asked) {
+            return false;
+        }
+        let Some(command) = self.commands(any_case) else {
             return false;
         };
         // What a `|` leaves of an output is not what the template was
@@ -266,7 +274,7 @@ impl Row {
                 }
                 _ => shortened(&self.command),
             };
-            Pattern::new(&format!(r"(?i)(?:{command})\s*\z")).ok()
+            Pattern::new(&format!(r"(?i)(?:{command})\s*\z"), &self.room).ok()
         };
         let pattern = &self.short[usize::from(every_word)];
         self.is_about(asked) && matches(pattern.get_or_init(short).as_ref(), &asked.command)
@@ -371,8 +379,9 @@ pub(super) struct Library {
     /// The names of its own templates.
     own: Vec<String>,
     index: Vec<Row>,
-    /// Why its own cannot be used as they are.
-    pub problems: Vec<String>,
+    room: Arc<Room>,
+    /// Why its own cannot be read.
+    problems: Vec<String>,
 }
 
 impl Library {
@@ -382,6 +391,7 @@ impl Library {
             folder: PathBuf::new(),
             own: Vec::new(),
             index: Vec::new(),
+            room: Arc::default(),
             problems: Vec::new(),
         }
     }
@@ -411,7 +421,7 @@ impl Library {
             };
             if name == INDEX {
                 match library.read(INDEX) {
-                    Ok(text) => library.index = rows(&text),
+                    Ok(text) => library.index = rows(&text, &library.room),
                     Err(problem) => library.problems.push(problem),
                 }
             } else if name.ends_with(EXTENSION) {
@@ -420,6 +430,17 @@ impl Library {
         }
         library.own.sort();
         library
+    }
+
+    /// What is wrong with its own, once templates were looked for.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = self.problems.clone();
+        if self.room.is_full() {
+            problems.push(format!(
+                "{TEMPLATES_FOLDER}/{INDEX} is not used as a whole: its patterns are too large"
+            ));
+        }
+        problems
     }
 
     /// The text of the file `name` of the workspace's folder.
@@ -558,7 +579,7 @@ mod tests {
                 completed(&row.command).into_owned(),
                 shortened(&row.command),
             ] {
-                Pattern::new(&format!("(?i){command}")).unwrap();
+                Pattern::new(&format!("(?i){command}"), &Room::default()).unwrap();
             }
         }
     }
@@ -590,7 +611,10 @@ mod tests {
         // A line of the workspace's own is not taken for a command that a
         // shipped one has as it is typed.
         let mut library = Library::shipped();
-        library.index = rows("mine.textfsm, .*, cisco_ios, show interfaces statistics\n");
+        library.index = rows(
+            "mine.textfsm, .*, cisco_ios, show interfaces statistics\n",
+            &library.room,
+        );
         let title = |command: &str| {
             let found = library.find("", &["cisco_ios".to_string()], command);
             found.unwrap().title

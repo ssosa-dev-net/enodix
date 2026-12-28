@@ -1368,6 +1368,23 @@ async fn the_record_is_never_written_through_a_link() {
     assert_eq!(fs::read_to_string(&theirs).unwrap(), "mine\n");
 }
 
+/// Nor through a link in the place of its folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_record_is_never_written_into_a_linked_folder() {
+    let server = TestSshServer::start().await;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("logs");
+    let theirs = temp.path().join("theirs");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir(&theirs).unwrap();
+    std::os::unix::fs::symlink(&theirs, root.join(RECORD_FOLDER)).unwrap();
+    let logs = LogFolder::new(&root);
+    open(&server, logs.quick_log("r1")).await.close().await;
+    assert!(!wait_until_recorded(&root, Duration::from_millis(500)));
+    assert_eq!(fs::read_dir(&theirs).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn an_approved_retention_of_a_workspace_is_recorded_too() {
     let server = TestSshServer::start().await;

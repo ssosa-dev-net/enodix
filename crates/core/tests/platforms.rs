@@ -285,6 +285,9 @@ fn a_file_folder_the_scp_path_rule_refuses_is_an_error_and_the_definition_is_not
         "dollar:\n",
         "  prompt: x\n",
         "  file_folder: '/tmp/x; touch /tmp/pwned #'\n",
+        "hash:\n",
+        "  prompt: x\n",
+        "  file_folder: '/tmp/x #'\n",
         "quote:\n",
         "  prompt: x\n",
         "  file_folder: \"/tmp/it's\"\n",
@@ -303,7 +306,13 @@ fn a_file_folder_the_scp_path_rule_refuses_is_an_error_and_the_definition_is_not
         "  prompt: x\n",
         "  file_folder: '/var/tmp/new images'\n",
     ));
-    for (name, character) in [("amp", "&"), ("quote", "'"), ("accent", "ö"), ("ios", "|")] {
+    for (name, character) in [
+        ("amp", "&"),
+        ("dollar", ";"),
+        ("quote", "'"),
+        ("accent", "ö"),
+        ("ios", "|"),
+    ] {
         let error = listed(&workspace, name).error.clone().unwrap_or_default();
         assert!(
             error.contains("file_folder") && error.contains("SCP cannot take this path"),
@@ -332,8 +341,8 @@ fn a_file_folder_the_scp_path_rule_refuses_is_an_error_and_the_definition_is_not
             .any(|message| message.contains("`amp`") && message.contains("file_folder")),
         "{problems:#?}"
     );
-    // Quoted on the command line, so taken: `;` and `#` are in the rule.
-    for name in ["fine", "spaced", "dollar"] {
+    // Quoted on the command line, so taken: `#` is in the rule.
+    for name in ["fine", "spaced", "hash"] {
         assert_eq!(listed(&workspace, name).error, None, "{name}");
         assert!(matched(&workspace, name).is_some(), "{name}");
     }

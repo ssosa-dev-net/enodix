@@ -55,6 +55,8 @@ TARGETS_VARIABLE = "ENODIX_JOB_TARGETS"
 FORMAT = 1
 #: The facts NAPALM's ``get_facts`` gives that the app fills in.
 FACTS = ("vendor", "model", "serial_number", "os_version")
+#: The longest text kept of a fact or a reason: a device chooses what it says.
+MAX_TEXT = 500
 #: How many devices are asked at once.
 PARALLEL = 10
 #: How often the facts file is tried again when it cannot be replaced (50 ms
@@ -141,7 +143,7 @@ def facts_of(reported: Mapping[str, Any]) -> Dict[str, str]:
     facts = {}
     for key in FACTS:
         value = reported.get(key)
-        text = "" if value is None else str(value).strip()
+        text = "" if value is None else str(value).strip()[:MAX_TEXT]
         if text:
             facts[key] = text
     return facts
@@ -149,7 +151,7 @@ def facts_of(reported: Mapping[str, Any]) -> Dict[str, str]:
 
 def _reason(error: BaseException) -> str:
     text = str(error).strip().splitlines()
-    first = text[0] if text else ""
+    first = text[0][:MAX_TEXT] if text else ""
     name = type(error).__name__
     return f"{name}: {first}" if first else name
 

@@ -599,6 +599,9 @@ impl SystemSshTarget {
             ("GlobalKnownHostsFile", KNOWN_HOSTS_FILE),
             ("CheckHostIP", "no"),
             ("UpdateHostKeys", "no"),
+            // Every line is the device's: none that begins with `~` is a
+            // command to the client, which could open a forward.
+            ("EscapeChar", "none"),
         ] {
             push_option(&mut args, option, value);
         }

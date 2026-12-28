@@ -961,3 +961,12 @@ async fn what_is_kept_follows_a_host_that_moves() {
     assert!(why.contains("newer version"), "{why}");
     assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"format": 99}"#);
 }
+
+/// However many lines an entry has, each is looked at once.
+#[test]
+fn an_answer_with_one_endless_entry_is_read_quickly() {
+    let answer = "Local Intf: Gi1\n\nChassis id: 0000.0000.0001\n".repeat(200_000);
+    let begun = std::time::Instant::now();
+    let _ = neighbours::read(&asked("ios", Discovery::Lldp), &answer);
+    assert!(begun.elapsed() < std::time::Duration::from_secs(20));
+}

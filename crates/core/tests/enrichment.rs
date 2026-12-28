@@ -590,6 +590,15 @@ fn the_facts_file_is_read_for_the_jobs_hosts_only() {
         .as_deref()
         .unwrap()
         .contains("damaged"));
+    // A device chooses how much it says.
+    let long = "x".repeat(100_000);
+    let file = format!(
+        r#"{{"format": 1, "hosts": [{{"id": "a.yaml", "facts": {{"model": "{long}"}}}}, {{"id": "b.yaml", "error": "{long}"}}]}}"#
+    );
+    let read = CollectedFacts::parse(&file, &hosts, "-").hosts;
+    let model = read[0].facts.as_ref().unwrap().model.as_ref().unwrap();
+    assert_eq!(model.len(), 500);
+    assert_eq!(read[1].error.as_ref().unwrap().len(), 500);
     let temp = TempDir::new().unwrap();
     let missing = CollectedFacts::read(&temp.path().join("none.json"), &hosts, "no file");
     assert!(missing

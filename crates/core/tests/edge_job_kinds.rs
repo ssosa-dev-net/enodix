@@ -668,3 +668,46 @@ async fn a_pinned_file_rewritten_at_the_same_size_and_time_is_not_sent() {
     );
     assert!(!served.path().join("images/image.bin").exists());
 }
+
+/// Swapped while a host is sent it, a pinned file never takes its place on the
+/// device: the copy is removed and the file there stays (#159).
+#[tokio::test]
+async fn a_pinned_file_swapped_while_it_is_sent_does_not_replace_the_one_there() {
+    let (server, served) = sftp_server().await;
+    let there = served.path().join("images/image.bin");
+    fs::write(&there, "the old image").unwrap();
+    // Larger than the SSH window, so most of it is read after the change.
+    let size = 8 * 1024 * 1024;
+    server.sftp_quirks().hold_from(256 * 1024);
+    let lab = Lab::new(&[
+        ("_platforms.yaml", PLATFORMS.into()),
+        ("a.yaml", host(&server, "imaging", "")),
+    ]);
+    let local = lab.folder("local").join("image.bin");
+    fs::write(&local, bytes(size)).unwrap();
+    let mut step = send(&local, "");
+    if let JobStep::SendFile { overwrite, .. } = &mut step {
+        *overwrite = true;
+    }
+    let mut plan = lab.plan(&folder(""), &step);
+    plan.pin_file().unwrap();
+    let options = approved(&plan);
+    let job = job::start(&support::manager(), plan, options).unwrap();
+    let mut changed = false;
+    let ran = follow(job, WAIT * 3, |_, event| {
+        if let JobEvent::Progress { done, .. } = event {
+            if *done > 0 && !changed {
+                changed = true;
+                fs::write(&local, other_bytes(size)).unwrap();
+                server.sftp_quirks().release();
+            }
+        }
+    })
+    .await;
+    assert!(changed, "the file was being sent");
+    let reason = ran.failure("a.yaml");
+    assert!(reason.contains("it was not put in place"), "{reason}");
+    assert_eq!(fs::read(&there).unwrap(), b"the old image");
+    let left = fs::read_dir(served.path().join("images")).unwrap().count();
+    assert_eq!(left, 1, "no copy is left");
+}

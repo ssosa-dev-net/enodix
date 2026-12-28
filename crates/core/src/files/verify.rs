@@ -432,13 +432,13 @@ pub(crate) async fn run_over(
 }
 
 /// The first line of `text` the pattern `errors` matches, if it matches
-/// any.
+/// any, fit to be shown.
 pub(super) fn error_line(text: &str, errors: Option<&str>) -> Option<String> {
     let pattern = Regex::new(errors?).ok()?;
     text.lines()
         .map(str::trim)
         .find(|line| pattern.is_match(line))
-        .map(str::to_string)
+        .map(|line| crate::session::device_text(line, 200, false))
 }
 
 /// What asking the device for a file's checksum gave.

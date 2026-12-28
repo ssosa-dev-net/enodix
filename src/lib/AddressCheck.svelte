@@ -8,7 +8,12 @@
   // there", which keeps the new address for the next logins.
   import { onMount } from "svelte";
   import { giveToCard, onEscape } from "./keys";
-  import { addressChangeText, type AddressChange } from "./credentials";
+  import {
+    addressChangeText,
+    otherJumps,
+    type AddressChange,
+  } from "./credentials";
+  import { visible } from "./visible";
 
   interface Props {
     changes: AddressChange[];
@@ -59,7 +64,14 @@
       .replace(/^t/, "T"),
   );
   const heading = $derived(
-    changes.every((each) => each.was && !each.profileChanged && !each.wasWay)
+    changes.every(
+      (each) =>
+        each.was &&
+        !each.profileChanged &&
+        !each.wasWay &&
+        !each.firstSecret &&
+        !otherJumps(each.was, each.now),
+    )
       ? "The address changed since the last login"
       : changes.every((each) => each.way === "proxy" && !each.was)
         ? "A proxy login would go to a proxy for the first time"
@@ -77,17 +89,19 @@
     data-address-check
     {onkeydown}
   >
-    <h2>{heading}</h2>
+    <h2>{visible(heading)}</h2>
     <ul>
       {#each changes as change (`${change.host}\n${change.way ?? "ssh"}`)}
-        <li data-address-change={change.host}>{addressChangeText(change)}</li>
+        <li data-address-change={change.host}>
+          {visible(addressChangeText(change))}
+        </li>
       {/each}
     </ul>
     <p>
-      {sent} would go where it has not gone from this computer before. The workspace's
-      files say where a host is, which profile it logs in with and how, so a changed
-      file (a pull, another workspace) can send a password to another machine, or
-      in clear. Send it there only if you know why this changed.
+      {visible(sent)} would go where it has not gone from this computer before. The
+      workspace's files say where a host is, which profile it logs in with and how,
+      so a changed file (a pull, another workspace) can send a password to another
+      machine, or in clear. Send it there only if you know why this changed.
     </p>
     <div class="actions">
       <button data-address-check="stop" onclick={onstop}>Stop</button>

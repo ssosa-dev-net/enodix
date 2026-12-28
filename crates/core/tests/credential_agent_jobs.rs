@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
     AgentAccess, AgentApproval, AgentEndpoint, AgentServer, AgentStore, AgentToken, AuthDraft,
-    CredentialProfile, CredentialStore, ManagedDraft, MemoryStore, ProfileAuth, ProfileDraft,
-    Profiles, SecretLookups, SecretManager, SecretPrograms, SecretValue, AGENT_TOKEN_VARIABLE,
-    REFUSED,
+    CredentialProfile, CredentialStore, LoginPlaces, ManagedDraft, MemoryStore, ProfileAuth,
+    ProfileDraft, Profiles, SecretLookups, SecretManager, SecretPrograms, SecretValue,
+    AGENT_TOKEN_VARIABLE, REFUSED,
 };
 use enodix_core::job::{
     self, HostState, Job, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
@@ -207,6 +207,7 @@ impl Lab {
                 "address: 192.0.2.2\ncredential_profile: other\njump_host: Core/jump2.yaml\n"
                     .into(),
             ),
+            ("Plain/r3.yaml", "address: 192.0.2.3\n".into()),
             ("scripts/ask.py", "print('asks')\n".into()),
         ] {
             let file = root.join(path);
@@ -281,7 +282,10 @@ impl Lab {
     }
 
     fn plan(&self, folder: &str) -> JobPlan {
-        let profiles = Profiles::new(self.store.as_ref(), &self.workspace);
+        self.plan_with(Profiles::new(self.store.as_ref(), &self.workspace), folder)
+    }
+
+    fn plan_with(&self, profiles: Profiles<'_>, folder: &str) -> JobPlan {
         job::plan(
             &self.workspace,
             &profiles,
@@ -298,6 +302,10 @@ impl Lab {
     /// Starts a script job on `folder` whose interpreter runs the
     /// [`ASKER`], writing to `out`, asking `asks`, with `extra` variables.
     fn start(&self, folder: &str, out: &Path, asks: &str, extra: &[(&str, &Path)]) -> Job {
+        self.start_plan(self.plan(folder), out, asks, extra)
+    }
+
+    fn start_plan(&self, plan: JobPlan, out: &Path, asks: &str, extra: &[(&str, &Path)]) -> Job {
         fs::create_dir_all(out).unwrap();
         let python = FakePython::running(
             out,
@@ -324,7 +332,7 @@ impl Lab {
             }),
             ..JobOptions::default()
         };
-        job::start(&support::manager(), self.plan(folder), options).unwrap()
+        job::start(&support::manager(), plan, options).unwrap()
     }
 }
 
@@ -654,6 +662,71 @@ async fn names_and_jump_hosts_with_a_token_give_no_more_and_tell_nothing() {
     assert_eq!(got[4], "given jump-user");
     assert_eq!(got[5], "given t0ken");
     assert_eq!(got[6], "none");
+}
+
+/// The job of a folder the workspace's identifier was not approved at gets
+/// nothing stored under it, the named secrets included.
+#[tokio::test]
+async fn a_job_in_a_folder_that_is_not_approved_gets_no_secret() {
+    let lab = Lab::new();
+    let places = LoginPlaces::in_memory();
+    let first = lab.temp.path().join("first");
+    fs::create_dir_all(&first).unwrap();
+    fs::write(first.join("_workspace.yaml"), format!("id: {SCOPE}\n")).unwrap();
+    places
+        .note_folder(&Workspace::open(&first).unwrap())
+        .unwrap();
+    let asks = format!("secret {SCOPE} netbox-token");
+    for approved in [false, true] {
+        if approved {
+            places.approve_folder(&lab.workspace).unwrap();
+        }
+        let profiles = Profiles::new(lab.store.as_ref(), &lab.workspace);
+        let plan = lab.plan_with(profiles.with_places(places.clone()), "Plain");
+        let out = lab.temp.path().join(format!("approved-{approved}"));
+        let mut job = lab.start_plan(plan, &out, &asks, &[]);
+        assert_done(&finish(&mut job).await);
+        let got = answers(&out);
+        if approved {
+            assert_eq!(got, ["given t0ken"]);
+        } else {
+            refused(&got[0], "not approved");
+        }
+    }
+}
+
+/// A host whose login waits for the user's yes is left out of a script job,
+/// and the job's token does not give its profile.
+#[tokio::test]
+async fn a_job_does_not_give_a_login_that_waits_for_a_yes() {
+    let mut lab = Lab::new();
+    let places = LoginPlaces::in_memory();
+    places.note_hosts(&lab.workspace).unwrap();
+    let root = lab.workspace.root().to_path_buf();
+    fs::write(
+        root.join("Plain/r4.yaml"),
+        "address: 192.0.2.4\ncredential_profile: other\n",
+    )
+    .unwrap();
+    lab.workspace = Workspace::open(&root).unwrap();
+    let profiles = || Profiles::new(lab.store.as_ref(), &lab.workspace).with_places(places.clone());
+    let plan = lab.plan_with(profiles(), "Plain");
+    assert_eq!(plan.hosts.len(), 1);
+    assert!(matches!(
+        plan.skipped[0].reason,
+        job::SkipReason::AddressChanged { .. }
+    ));
+    let out = lab.temp.path().join("job");
+    let mut job = lab.start_plan(plan, &out, &format!("profile {SCOPE} other"), &[]);
+    assert_done(&finish(&mut job).await);
+    refused(
+        &answers(&out)[0],
+        "not the profile of one of the job's hosts",
+    );
+
+    let waiting = profiles().logins_waiting().unwrap();
+    assert!(profiles().accept_logins(&waiting).unwrap().is_empty());
+    assert_eq!(lab.plan_with(profiles(), "Plain").hosts.len(), 2);
 }
 
 /// Tokens of odd shapes, from outside any job: all refused.

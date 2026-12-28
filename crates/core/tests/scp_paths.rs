@@ -24,10 +24,9 @@ const HOST: &str = "router1";
 /// a shell reads it back as the one literal path (`tests/scp_shells.rs`
 /// runs them under real shells too).
 const QUOTED: &[&str] = &[
-    "flash:; id #",
+    "flash:$(id) #",
     "flash:$(id)",
     "/var/tmp/my file.bin",
-    "/a;id",
     "/a`id`",
     "/a$(id)",
     "/a${IFS}id",
@@ -75,9 +74,9 @@ fn the_devices_own_forms_and_plain_posix_paths_go_as_they_are() {
 
 #[test]
 fn a_path_with_the_quoted_characters_goes_in_single_quotes_as_one_word() {
-    assert_eq!(scp_path("flash:; id #").as_deref(), Ok("'flash:; id #'"));
+    assert_eq!(scp_path("flash:$(id) #").as_deref(), Ok("'flash:$(id) #'"));
     assert_eq!(scp_path("flash:$(id)").as_deref(), Ok("'flash:$(id)'"));
-    assert_eq!(SCP_QUOTED, " #$()*+,;=?@[]`{}~");
+    assert_eq!(SCP_QUOTED, " #$()*+,=?@[]`{}~");
     for path in QUOTED {
         let quoted = scp_path(path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
         assert_eq!(quoted, format!("'{path}'"), "{path:?}");
@@ -103,6 +102,7 @@ fn any_other_character_is_refused_and_named() {
         ("/it's", '\'', 4, "\"'\" (U+0027)"),
         (r"/a\b", '\\', 3, "\"\\\" (U+005C)"),
         ("/a!b", '!', 3, "\"!\" (U+0021)"),
+        ("/a;id", ';', 3, "\";\" (U+003B)"),
         ("/a&id", '&', 3, "\"&\" (U+0026)"),
         ("flash:x|id", '|', 8, "\"|\" (U+007C)"),
         ("/a>b", '>', 3, "\">\" (U+003E)"),
@@ -160,7 +160,7 @@ fn any_other_character_is_refused_and_named() {
         assert_eq!(
             error.to_string(),
             format!(
-                "SCP cannot take this path: character {position} is {described}, and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and . _ : / - # $ ( ) * + , ; = ? @ [ ] ` {{ }} ~, since a shell on the device could read anything else as part of a command"
+                "SCP cannot take this path: character {position} is {described}, and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and . _ : / - # $ ( ) * + , = ? @ [ ] ` {{ }} ~, since a shell on the device could read anything else as part of a command"
             )
         );
     }
@@ -281,7 +281,7 @@ async fn names_with_spaces_and_shell_characters_go_up_and_come_back() {
     let connection = connected(&server).await;
     for (path, on_disk) in [
         ("flash:my image.bin", "my image.bin"),
-        ("flash:; id #", "; id #"),
+        ("flash:$(id) #", "$(id) #"),
         ("flash:$(id)", "$(id)"),
         ("/a`id`", "a`id`"),
         ("/old (2) [a+b], c@d=e~.txt", "old (2) [a+b], c@d=e~.txt"),
@@ -424,13 +424,13 @@ async fn the_engine_refuses_the_path_over_scp_before_connecting_and_quotes_the_r
     assert_eq!(server.logins(), logins, "a refused path connected");
     assert_eq!(server.exec_commands(), Vec::<Vec<u8>>::new());
 
-    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "flash:; id #"));
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "flash:$(id) #"));
     assert!(matches!(outcome(watch).await, Outcome::Done(_)));
-    assert_eq!(last_exec(&server), b"scp -t 'flash:; id #'");
-    assert_eq!(fs::read(folder.path().join("; id #")).unwrap(), b"image");
-    let (_, watch) = transfers.add(HOST, Transfer::download("flash:; id #", &back));
+    assert_eq!(last_exec(&server), b"scp -t 'flash:$(id) #'");
+    assert_eq!(fs::read(folder.path().join("$(id) #")).unwrap(), b"image");
+    let (_, watch) = transfers.add(HOST, Transfer::download("flash:$(id) #", &back));
     assert!(matches!(outcome(watch).await, Outcome::Done(_)));
-    assert_eq!(last_exec(&server), b"scp -f 'flash:; id #'");
+    assert_eq!(last_exec(&server), b"scp -f 'flash:$(id) #'");
     assert_eq!(fs::read(&back).unwrap(), b"image");
 }
 

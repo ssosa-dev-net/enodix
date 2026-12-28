@@ -10,6 +10,8 @@
 //! as written. A filled-in value is inserted as it is; it is never read for
 //! variables itself.
 
+use std::collections::{HashMap, HashSet};
+
 /// Text with variables, parsed once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Template {
@@ -33,11 +35,13 @@ impl Template {
         let mut rest = text;
         while let Some(start) = rest.find(OPEN) {
             let after = &rest[start + OPEN.len()..];
-            let variable = after.find(CLOSE).and_then(|end| {
-                let name = after[..end].trim();
-                let valid = !name.is_empty() && !name.contains(['{', '}', '\n', '\r']);
-                valid.then_some((name, end))
-            });
+            // A name holds none of these, so the first of them ends it, or
+            // there is no variable here.
+            let end = after.find(['{', '}', '\n', '\r']);
+            let variable = end
+                .filter(|&end| after[end..].starts_with(CLOSE))
+                .map(|end| (after[..end].trim(), end))
+                .filter(|(name, _)| !name.is_empty());
             match variable {
                 Some((name, end)) => {
                     literal.push_str(&rest[..start]);
@@ -65,15 +69,11 @@ impl Template {
     /// The names of the variables, once each (ignoring case), in the order
     /// they first appear, as first written.
     pub fn variables(&self) -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
-        for part in &self.parts {
-            if let Part::Variable(name) = part {
-                if !names.iter().any(|seen| same_name(seen, name)) {
-                    names.push(name.clone());
-                }
-            }
-        }
-        names
+        let names = self.parts.iter().filter_map(|part| match part {
+            Part::Variable(name) => Some(name.clone()),
+            Part::Text(_) => None,
+        });
+        each_once(names)
     }
 
     /// The text with every variable replaced by its value in `values`; if
@@ -142,13 +142,29 @@ pub(crate) enum Filled {
 
 /// Whether two variable names are the same (case is ignored).
 pub(crate) fn same_variable(a: &str, b: &str) -> bool {
-    same_name(a.trim(), b.trim())
+    variable_key(a) == variable_key(b)
+}
+
+/// What two names of the same variable have in common.
+pub(crate) fn variable_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// `names` without those of a variable that was named before.
+pub(crate) fn each_once(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    names
+        .into_iter()
+        .filter(|name| seen.insert(variable_key(name)))
+        .collect()
 }
 
 /// Values for variables, by name (ignoring case).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Variables {
     values: Vec<(String, String)>,
+    /// Where in `values` each is, by its [`variable_key`].
+    places: HashMap<String, usize>,
 }
 
 impl Variables {
@@ -160,28 +176,23 @@ impl Variables {
     pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
         let name = name.into().trim().to_string();
         let value = value.into();
-        match self
-            .values
-            .iter_mut()
-            .find(|(seen, _)| same_name(seen, &name))
-        {
-            Some(entry) => *entry = (name, value),
-            None => self.values.push((name, value)),
+        let next = self.values.len();
+        match *self.places.entry(variable_key(&name)).or_insert(next) {
+            place if place == next => self.values.push((name, value)),
+            place => self.values[place] = (name, value),
         }
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.values
-            .iter()
-            .find(|(seen, _)| same_name(seen, name.trim()))
-            .map(|(_, value)| value.as_str())
+        let place = *self.places.get(&variable_key(name))?;
+        Some(self.values[place].1.as_str())
     }
 
     /// Takes the values of `other` for the names that have none here.
     pub fn fill_gaps(&mut self, other: &Variables) {
         for (name, value) in &other.values {
             if self.get(name).is_none() {
-                self.values.push((name.clone(), value.clone()));
+                self.set(name.as_str(), value.as_str());
             }
         }
     }
@@ -205,6 +216,46 @@ pub struct MissingVariables {
     pub names: Vec<String>,
 }
 
-fn same_name(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn braces_that_make_no_variable_are_kept() {
+        for (text, names) in [
+            ("{{{a}}}", vec!["a"]),
+            ("{{ a {{b}} }}", vec!["b"]),
+            ("{{a}b}} {{}} {{c", vec![]),
+            ("{{a\nb}} {{A}} {{a}}", vec!["A"]),
+        ] {
+            let template = Template::parse(text);
+            assert_eq!(template.variables(), names, "{text}");
+        }
+        let mut values = Variables::new();
+        values.set("A", "1");
+        values.set(" a ", "2");
+        let filled = Template::parse("{{{a}}} {{a}b}} {{").fill(&values);
+        assert_eq!(filled.unwrap(), "{2} {{a}b}} {{");
+    }
+
+    /// As much as a workspace file may hold.
+    #[test]
+    fn a_very_long_text_takes_no_time() {
+        let started = Instant::now();
+        assert!(Template::parse(&"{".repeat(4_000_000))
+            .variables()
+            .is_empty());
+        assert!(Template::parse(&"{{a ".repeat(1_000_000))
+            .variables()
+            .is_empty());
+        let many: String = (0..300_000).map(|n| format!("{{{{v{n}}}}}")).collect();
+        let template = Template::parse(&many);
+        assert_eq!(template.variables().len(), 300_000);
+        let values: Variables = (0..300_000).map(|n| (format!("V{n}"), "x")).collect();
+        assert_eq!(template.fill(&values).unwrap().len(), 300_000);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
 }

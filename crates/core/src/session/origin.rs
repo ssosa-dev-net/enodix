@@ -351,7 +351,8 @@ impl Reconnection {
     /// [`Self::work_out`] for the automatic reconnect (#24): refused with
     /// [`ReconnectRefused::AddressChanged`] when the host or a jump host on
     /// the way has another address or port now than when the session was
-    /// worked out (#93), whatever its login: the user reconnects by hand.
+    /// worked out (#93), or the way goes through other jump hosts, whatever
+    /// its login: the user reconnects by hand.
     pub fn work_out_automatically(
         origin: &HostOrigin,
         open: Option<&Profiles<'_>>,
@@ -364,7 +365,7 @@ impl Reconnection {
         if let Some((profiles, host)) = found {
             let transport_now = origin.transport();
             let now = profiles.reached(&host, transport_now);
-            let changes: Vec<String> = origin
+            let mut changes: Vec<String> = origin
                 .reached
                 .iter()
                 .filter_map(|was| {
@@ -387,11 +388,28 @@ impl Reconnection {
                             profile_changed: false,
                             was_profile: None,
                             was_sighted: false,
+                            first_secret: false,
                         }
                         .to_string()
                     })
                 })
                 .collect();
+            // Another chain of jump hosts, though each one on both is where
+            // it was. By their places, so that a renamed one is the same.
+            let (before, after) = (jumps_of(&origin.reached), jumps_of(&now));
+            let same_way = before.len() == after.len()
+                && before
+                    .iter()
+                    .zip(&after)
+                    .all(|(a, b)| a.place.same(&b.place));
+            if changes.is_empty() && !same_way {
+                changes.push(format!(
+                    "{} was reached {} and is now reached {}",
+                    host.host.name,
+                    way_through(&before),
+                    way_through(&after)
+                ));
+            }
             if !changes.is_empty() {
                 return Err(ReconnectRefused::AddressChanged {
                     name: host.host.name.clone(),
@@ -555,6 +573,7 @@ impl Reconnection {
                                     profile_changed: false,
                                     was_profile: None,
                                     was_sighted: false,
+                                    first_secret: false,
                                 })
                             })
                             .filter(|change| {
@@ -602,6 +621,23 @@ impl Reconnection {
         };
         Ok(Self::Again(session))
     }
+}
+
+/// The jump hosts among `reached`, in order.
+fn jumps_of(reached: &[Reached]) -> Vec<&Reached> {
+    reached.iter().filter(|each| each.jump_host).collect()
+}
+
+/// "directly", "through r9 (10.0.0.9)".
+fn way_through(jumps: &[&Reached]) -> String {
+    if jumps.is_empty() {
+        return "directly".into();
+    }
+    let named: Vec<String> = jumps
+        .iter()
+        .map(|jump| format!("{} ({})", jump.name, jump.place.address))
+        .collect();
+    format!("through {}", named.join(", "))
 }
 
 /// The way a login over `transport` goes, for saying a change of place.

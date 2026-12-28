@@ -10,6 +10,7 @@
 //! whose answer gives no table is listed with the reason, never left out in
 //! silence and never half read: its text is in the run.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -32,6 +33,10 @@ use transcript::{Answer, Prompts};
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 /// The longest all answers of a table are read.
 const TABLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// The most commands of a host's output that are looked at. A device can
+/// print its own prompt as often as it likes.
+const MAX_ANSWERS: usize = 5_000;
 
 /// The columns that have one name on every platform, by the shipped
 /// template: what `show version` calls the same thing.
@@ -224,10 +229,7 @@ impl TablePlan {
         most: usize,
     ) -> Result<RunTables, ResultsError> {
         let library = Library::new(&self.root);
-        let mut found = RunTables {
-            problems: library.problems.clone(),
-            ..RunTables::default()
-        };
+        let mut found = RunTables::default();
         let mut outputs = Vec::new();
         for (index, host) in self.run.hosts.iter().enumerate() {
             match &self.platforms[index] {
@@ -244,6 +246,8 @@ impl TablePlan {
         let mut asked: Vec<Asked<'_>> = Vec::new();
         // What each host that answered was sent.
         let mut sent: Vec<(usize, Vec<Typed>)> = Vec::new();
+        // The places in `untabled`.
+        let mut places = HashMap::new();
         for (index, platform, output) in &outputs {
             let host = &self.run.hosts[*index];
             let answers = platform.prompts.answers(output);
@@ -252,16 +256,24 @@ impl TablePlan {
                     .unread
                     .push(self.without(*index, "it answered no command"));
             }
+            if answers.len() > MAX_ANSWERS {
+                let reason = format!("only its first {MAX_ANSWERS} commands are looked at");
+                found.unread.push(self.without(*index, reason));
+            }
             let mut typed: Vec<Typed> = Vec::new();
-            for answer in answers {
+            let mut templates = HashMap::new();
+            for answer in answers.into_iter().take(MAX_ANSWERS) {
                 let plain = plain_command(answer.command).to_lowercase();
-                let template = library.find(&host.name, &platform.names, answer.command);
-                let template = match template {
+                let template = templates
+                    .entry(answer.command)
+                    .or_insert_with(|| library.find(&host.name, &platform.names, answer.command));
+                let template = match template.clone() {
                     Ok(template) => template,
                     Err(why) => {
                         if !platform.own_lines.iter().any(|l| l == answer.command) {
                             let unclear = why == NoTemplate::Unclear;
-                            untabled(&mut found.untabled, answer.command, unclear, &host.name);
+                            let place = places.entry((answer.command, unclear));
+                            untabled(&mut found.untabled, place, &host.name);
                             typed.push((plain, Err(platform.no_template(why))));
                         }
                         continue;
@@ -298,6 +310,7 @@ impl TablePlan {
             None => asked.first(),
         };
         found.table = shown.map(|asked| self.table(&library, asked, &sent, most));
+        found.problems = library.problems();
         Ok(found)
     }
 
@@ -350,6 +363,9 @@ impl TablePlan {
         };
         let mut loaded: HashMap<&Source, Result<Template, String>> = HashMap::new();
         let mut tables = Vec::new();
+        // The memory that the answers of each host take.
+        let mut sizes: HashMap<usize, usize> = HashMap::new();
+        let mut left_of_most = most;
         let mut without = self.others(asked, sent);
         for (index, found, answer) in &asked.answers {
             for source in &found.sources {
@@ -370,8 +386,21 @@ impl TablePlan {
                     without.push((*index, reason.into()));
                 }
                 Ok(table) => {
-                    let table = with_shared_names(&found.sources[0].name, table);
-                    tables.push((*index, table));
+                    let mut table = with_shared_names(&found.sources[0].name, table);
+                    let size = sizes.entry(*index).or_default();
+                    *size += table.size();
+                    if *size > textfsm::MAX_TABLE {
+                        without.push((*index, ReadError::TooLarge.to_string()));
+                        continue;
+                    }
+                    let used = (0..table.header.len())
+                        .map(|at| table.rows.iter().any(|row| !row[at].is_empty()))
+                        .collect::<Vec<_>>();
+                    // Rows past the most are only counted.
+                    whole.more += table.rows.len().saturating_sub(left_of_most);
+                    table.rows.truncate(left_of_most);
+                    left_of_most -= table.rows.len();
+                    tables.push((*index, table, used));
                 }
                 Err(reason) => without.push((*index, reason)),
             }
@@ -384,13 +413,13 @@ impl TablePlan {
         let mut places: BTreeMap<String, usize> = BTreeMap::new();
         let shared = SHARED_COLUMNS[0].1.iter().map(|(_, name)| *name);
         let is_shared = |table: &Table| shared.clone().all(|n| table.header.iter().any(|h| h == n));
-        if tables.iter().any(|(_, table)| is_shared(table)) {
+        if tables.iter().any(|(_, table, _)| is_shared(table)) {
             whole.columns.extend(shared.clone().map(str::to_string));
         }
         for (index, name) in whole.columns.iter().enumerate() {
             places.insert(name.clone(), index);
         }
-        for (_, table) in &tables {
+        for (_, table, _) in &tables {
             for name in &table.header {
                 if !places.contains_key(name) {
                     places.insert(name.clone(), whole.columns.len());
@@ -399,20 +428,14 @@ impl TablePlan {
             }
         }
         let mut used = vec![false; whole.columns.len()];
-        for (_, table) in &tables {
-            for row in &table.rows {
-                for (name, cell) in table.header.iter().zip(row) {
-                    used[places[name]] |= !cell.is_empty();
-                }
+        for (_, table, own) in &tables {
+            for (name, own) in table.header.iter().zip(own) {
+                used[places[name]] |= own;
             }
         }
-        for (index, table) in tables {
+        for (index, table, _) in tables {
             let host = &self.run.hosts[index];
             for row in table.rows {
-                if whole.rows.len() == most {
-                    whole.more += 1;
-                    continue;
-                }
                 let mut cells = vec![Cell::Text(String::new()); used.len()];
                 for (name, cell) in table.header.iter().zip(row) {
                     cells[places[name]] = cell;
@@ -448,22 +471,25 @@ impl HostPlatform {
     }
 }
 
-/// Notes that `typed`, sent to `host`, has no table.
-fn untabled(untabled: &mut Vec<UntabledCommand>, typed: &str, unclear: bool, host: &str) {
-    match untabled
-        .iter_mut()
-        .find(|c| c.typed == typed && c.unclear == unclear)
-    {
-        Some(command) => {
-            if command.hosts.last().is_none_or(|last| last != host) {
-                command.hosts.push(host.to_string());
-            }
-        }
-        None => untabled.push(UntabledCommand {
+/// Notes that what was typed, as said by its `place` in `untabled`, has no
+/// table for `host`.
+fn untabled(
+    untabled: &mut Vec<UntabledCommand>,
+    place: Entry<'_, (&str, bool), usize>,
+    host: &str,
+) {
+    let (typed, unclear) = *place.key();
+    let place = *place.or_insert_with(|| {
+        untabled.push(UntabledCommand {
             typed: typed.to_string(),
             unclear,
-            hosts: vec![host.to_string()],
-        }),
+            hosts: Vec::new(),
+        });
+        untabled.len() - 1
+    });
+    let hosts = &mut untabled[place].hosts;
+    if hosts.last().is_none_or(|last| last != host) {
+        hosts.push(host.to_string());
     }
 }
 
@@ -537,11 +563,13 @@ fn answer_table(
                     in_run(line)
                 )
             }
-            ReadError::TooMany => error.to_string(),
+            ReadError::TooMany | ReadError::TooLarge => error.to_string(),
         })?;
         match &mut whole {
             None => whole = Some((table, template.keys().collect())),
-            Some((whole, keys)) => extend(whole, keys, table),
+            Some((whole, keys)) => {
+                extend(whole, keys, table).map_err(|error| error.to_string())?;
+            }
         }
     }
     let (mut table, _) = whole.ok_or("it has no template")?;
@@ -555,7 +583,7 @@ fn answer_table(
 /// first row of it with the same `keys` (as said for `table`'s columns), or
 /// from the row at the same place where there are no keys. As TextFSM's own
 /// `clitable` does it.
-fn extend(table: &mut Table, keys: &[bool], other: Table) {
+fn extend(table: &mut Table, keys: &[bool], other: Table) -> Result<(), ReadError> {
     let at = |name: &String| other.header.iter().position(|column| column == name);
     let new: Vec<usize> = (0..other.header.len())
         .filter(|index| !table.header.contains(&other.header[*index]))
@@ -564,23 +592,35 @@ fn extend(table: &mut Table, keys: &[bool], other: Table) {
         .filter(|index| keys[*index])
         .map(|index| (index, at(&table.header[index])))
         .collect();
+    let mut size = table.size();
+    // The first row of each key; none where a key is no column of `other`.
+    let mut by_key: HashMap<Vec<&Cell>, &Vec<Cell>> = HashMap::new();
+    let theirs: Option<Vec<usize>> = keys.iter().map(|(_, theirs)| *theirs).collect();
+    if let Some(theirs) = theirs.filter(|theirs| !theirs.is_empty()) {
+        for from in &other.rows {
+            let key = theirs.iter().map(|theirs| &from[*theirs]).collect();
+            by_key.entry(key).or_insert(from);
+        }
+    }
     for (index, row) in table.rows.iter_mut().enumerate() {
-        let same = |from: &&Vec<Cell>| {
-            let mut keys = keys.iter();
-            keys.all(|(mine, theirs)| theirs.is_some_and(|theirs| row[*mine] == from[theirs]))
-        };
         let from = if keys.is_empty() {
             other.rows.get(index)
         } else {
-            other.rows.iter().find(same)
+            let key: Vec<&Cell> = keys.iter().map(|(mine, _)| &row[*mine]).collect();
+            by_key.get(&key).copied()
         };
         let cell =
             |column: &usize| from.map_or(Cell::Text(String::new()), |from| from[*column].clone());
         let cells: Vec<Cell> = new.iter().map(cell).collect();
+        size += cells.iter().map(Cell::size).sum::<usize>();
+        if size > textfsm::MAX_TABLE {
+            return Err(ReadError::TooLarge);
+        }
         row.extend(cells);
     }
     let names = new.iter().map(|index| other.header[*index].clone());
     table.header.extend(names);
+    Ok(())
 }
 
 /// `table` with the names of [`SHARED_COLUMNS`].

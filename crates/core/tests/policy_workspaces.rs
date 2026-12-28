@@ -252,6 +252,21 @@ fn workspace_folders_set_goes_by_where_a_link_leads() {
     Workspace::open(&ours).unwrap();
 }
 
+/// Outside Windows a `\` is a letter of a name like any other.
+#[cfg(unix)]
+#[test]
+fn workspace_folders_set_takes_no_name_that_only_looks_like_one_inside() {
+    let temp = TempDir::new().unwrap();
+    let ours = workspace_in(&temp, "ours");
+    let beside = workspace_in(&temp, r"ours\inside");
+    let longer = workspace_in(&temp, "ours too");
+
+    let _in_force = policy(&only(std::slice::from_ref(&ours)));
+    refused(Workspace::open(&beside));
+    refused(Workspace::open(&longer));
+    Workspace::open(workspace_in(&temp, "ours/inside")).unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn workspace_folders_set_goes_by_the_folder_however_it_is_written() {

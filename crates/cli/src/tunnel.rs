@@ -26,6 +26,7 @@ use std::io::Read;
 
 use enodix_core::approvals::Approvals;
 use enodix_core::credentials::{AgentEndpoint, AgentToken, AgentTunnels, LoginPlaces, Profiles};
+use enodix_core::import::netbox::visible;
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::preferences::Preferences;
 use enodix_core::session::{LoginMethods, SessionManager};
@@ -105,7 +106,7 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
         .enable_all()
         .build()
         .map_err(|error| Failure::Error(format!("cannot start: {error}")))?;
-    let report = |event| eprintln!("{NAME}: tunnel: {event}");
+    let report = |event| say(event);
     let options = TunnelOptions::default();
     let tunnels = runtime
         .block_on(async {
@@ -125,6 +126,12 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
     drop(tunnels);
     runtime.shutdown_background();
     Ok(())
+}
+
+/// Says on standard error, in one line, what became of a tunnel: often in a
+/// device's own words.
+fn say(event: impl std::fmt::Display) {
+    eprintln!("{NAME}: tunnel: {}", visible(&event.to_string()));
 }
 
 /// Waits until whoever started it lets go of stdin.
@@ -184,7 +191,7 @@ fn from_the_app(
             Ok(None) => FromTheApp::NotAsked,
             Err(error) => {
                 // An older app does not know the request.
-                eprintln!("{NAME}: tunnel: not opened by the app, so opened here: {error}");
+                say(format!("not opened by the app, so opened here: {error}"));
                 FromTheApp::Refused(error.to_string())
             }
         },
@@ -201,7 +208,7 @@ fn serve_from_the_app(mut tunnels: AgentTunnels, logs_in: &[HostId]) -> Result<(
     print(&format!("{line}\n"))?;
     std::thread::spawn(move || {
         while let Some(event) = tunnels.next_event() {
-            eprintln!("{NAME}: tunnel: {event}");
+            say(event);
         }
         eprintln!("{NAME}: tunnel: the app closed the tunnels");
     });

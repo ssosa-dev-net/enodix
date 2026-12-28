@@ -48,7 +48,7 @@
 use std::path::Path;
 
 use super::sessions::{capped, decode_text, source_of, unreadable, Session};
-use super::{cap_reason, read_capped, read_reason};
+use super::{cap_reason, read_capped, read_found, read_reason};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
 use crate::workspace::Settings;
@@ -498,7 +498,7 @@ fn read_dir(
             Ok(meta) if meta.len() <= MAX_FILE_BYTES && meta.len() > budget.bytes => {
                 return Err(PuttyError::TooLarge)
             }
-            _ => read_capped(&entry.path(), MAX_FILE_BYTES).and_then(|bytes| {
+            _ => read_found(&entry.path(), MAX_FILE_BYTES).and_then(|bytes| {
                 // What was read, whatever the size said before.
                 budget.bytes = budget.bytes.saturating_sub(bytes.len() as u64);
                 decode_text(&bytes).ok_or_else(|| "the file is not text".to_string())

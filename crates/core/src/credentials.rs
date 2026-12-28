@@ -953,7 +953,7 @@ pub(crate) fn sightings(workspace: &Workspace, ids: &[HostId]) -> Vec<Sighting> 
                 Protocol::Serial => LoginWay::Serial,
                 Protocol::Raw => return None,
             };
-            let mut place = place_of(&host, way)?;
+            let mut place = place_of(workspace, &host, way)?;
             if way != LoginWay::Serial {
                 // Not where a login would go: seen once it can be read.
                 if workspace.unreadable_way(&host).is_some() {
@@ -1015,16 +1015,22 @@ pub fn proxy_login_uses(workspace: &Workspace, secret: &str) -> Vec<ProxyLoginUs
 
 /// Where `host`'s own login going `way` goes, before any proxy: none for a
 /// serial host with no port, or a proxy login.
-fn place_of(host: &ResolvedHost, way: LoginWay) -> Option<LoginPlace> {
+fn place_of(workspace: &Workspace, host: &ResolvedHost, way: LoginWay) -> Option<LoginPlace> {
     match way {
         LoginWay::Ssh => Some(LoginPlace::new(
             host.host.address.trim(),
             host.port_or(DEFAULT_SSH_PORT),
         )),
-        LoginWay::Telnet => Some(
-            LoginPlace::new(host.host.address.trim(), host.telnet_port())
-                .with_tls(host.settings.telnet_tls.value),
-        ),
+        LoginWay::Telnet => {
+            let tls = host.settings.telnet_tls.value;
+            // Over TLS its certificate proves the device, whatever the way.
+            let jumps = (!tls).then(|| jumps_to(workspace, host)).flatten();
+            Some(
+                LoginPlace::new(host.host.address.trim(), host.telnet_port())
+                    .with_tls(tls)
+                    .behind(jumps),
+            )
+        }
         // The console is wherever the host's serial port leads.
         LoginWay::Serial => host
             .settings
@@ -1036,6 +1042,25 @@ fn place_of(host: &ResolvedHost, way: LoginWay) -> Option<LoginPlace> {
     }
 }
 
+/// The jump hosts `host` is reached through, as [`LoginPlace::jumps`] keeps
+/// them: by where they are, so that a renamed one is the same. `None` when
+/// they cannot be worked out.
+pub(crate) fn jumps_to(workspace: &Workspace, host: &ResolvedHost) -> Option<Vec<String>> {
+    let chain = workspace.jump_chain(host).ok()?;
+    Some(
+        chain
+            .iter()
+            .map(|jump| {
+                let address = jump.host.address.trim();
+                match jump.port_or(DEFAULT_SSH_PORT) {
+                    DEFAULT_SSH_PORT => address.to_owned(),
+                    port => format!("{address} port {port}"),
+                }
+            })
+            .collect(),
+    )
+}
+
 /// One login on the way to a host that uses a stored profile: the host, or
 /// a jump host.
 struct Leg {
@@ -1044,8 +1069,20 @@ struct Leg {
     profile: String,
     now: LoginPlace,
     sends_secret: bool,
+    /// The host's own profile holds an enable secret, which a script is
+    /// handed whatever `enter_enable` says.
+    holds_enable: bool,
     jump_host: bool,
     way: LoginWay,
+}
+
+/// `legs` as a script's logins go: with the enable secret, where the host's
+/// profile holds one.
+fn for_script(mut legs: Vec<Leg>) -> Vec<Leg> {
+    for leg in &mut legs {
+        leg.sends_secret |= leg.holds_enable;
+    }
+    legs
 }
 
 impl<'a> Profiles<'a> {
@@ -1601,6 +1638,36 @@ impl<'a> Profiles<'a> {
         Ok(profile.with_auth(auth))
     }
 
+    /// The logins a script is handed to reach `host` itself, going the way
+    /// the host's protocol goes (#343).
+    fn script_legs(&self, host: &ResolvedHost) -> Result<Vec<Leg>, ProfileError> {
+        let (way, jumps) = match host.settings.protocol.value {
+            Protocol::Telnet => (LoginWay::Telnet, true),
+            Protocol::Serial => (LoginWay::Serial, false),
+            Protocol::Ssh | Protocol::Raw => (LoginWay::Ssh, true),
+        };
+        Ok(for_script(self.legs(host, Some(way), jumps)?))
+    }
+
+    /// Refused ([`ProfileError::AddressChanged`]) while a login a script
+    /// would be handed for `host` waits for the user's yes: a script job
+    /// leaves the host out, and its token does not give the profile.
+    pub(crate) fn refuse_waiting_for_script(
+        &self,
+        host: &ResolvedHost,
+    ) -> Result<(), ProfileError> {
+        let mut changes = self.changes_of(&self.script_legs(host)?);
+        changes.retain(|change| change.sends_secret);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        Err(ProfileError::AddressChanged(AddressChanges {
+            command_line: self.command_line,
+            host: host.host.id.clone(),
+            changes,
+        }))
+    }
+
     /// The profile the host `id` logs in with over SSH, secrets included
     /// (what the headless binary hands to scripts); an error says why there
     /// is none (an unknown host, no profile, or one not set up here, or its
@@ -1614,15 +1681,8 @@ impl<'a> Profiles<'a> {
         // another way (#620).
         self.refuse_unreadable_way(&host, host.settings.protocol.value)?;
         // Refused at a new address; else the place is kept, so that a host
-        // only scripts reach is guarded too. A script logs in the way the
-        // host's protocol goes (#343): a telnet host's password goes over
-        // telnet, to its telnet port.
-        let (way, jumps) = match host.settings.protocol.value {
-            Protocol::Telnet => (LoginWay::Telnet, true),
-            Protocol::Serial => (LoginWay::Serial, false),
-            Protocol::Ssh | Protocol::Raw => (LoginWay::Ssh, true),
-        };
-        self.settle(&host, Some(way), jumps)?;
+        // only scripts reach is guarded too.
+        self.settle_legs(id, &self.script_legs(&host)?)?;
         let Some(name) = host.settings.credential_profile.as_ref() else {
             return Err(ProfileError::Invalid(format!(
                 "{id} has no credential profile"
@@ -1656,6 +1716,30 @@ impl<'a> Profiles<'a> {
         target.jump_hosts = self.jump_hosts(id)?;
         target.proxy = self.proxy_of(&host)?;
         Ok(target)
+    }
+
+    /// Refused when the host `id` is no longer where a form said it is as it
+    /// asked for its login: at `address`, and at `port` if the form knew it.
+    /// The workspace may have been changed while the user typed.
+    pub fn still_at(
+        &self,
+        id: &HostId,
+        address: &str,
+        port: Option<u16>,
+    ) -> Result<(), ProfileError> {
+        let host = self.resolve(id)?;
+        let now = host.port_or(DEFAULT_SSH_PORT);
+        let then = LoginPlace::new(address, port.unwrap_or(now));
+        if then.same(&LoginPlace::new(host.host.address.trim(), now)) {
+            return Ok(());
+        }
+        Err(ProfileError::Invalid(format!(
+            "{} was at {} port {} when its login was asked for and is now at {} port {now}, so the login was not sent: connect to it again to type it for the new address",
+            host.host.name,
+            then.address,
+            then.port,
+            host.host.address.trim(),
+        )))
     }
 
     /// The target the host `id` logs in with by `username` and `password`
@@ -2098,21 +2182,27 @@ impl<'a> Profiles<'a> {
                 continue;
             };
             let protocol = host.settings.protocol.value;
-            let answers = host.settings.answer_login.value;
+            // Whether or not the app answers a telnet or serial login by
+            // itself: a script is handed it too, and waits for this yes.
             let own = match protocol {
                 Protocol::Ssh => Some(LoginWay::Ssh),
-                Protocol::Telnet => answers.then_some(LoginWay::Telnet),
-                Protocol::Serial => answers.then_some(LoginWay::Serial),
+                Protocol::Telnet => Some(LoginWay::Telnet),
+                Protocol::Serial => Some(LoginWay::Serial),
                 Protocol::Raw => None,
             };
-            for leg in self.legs(&host, own, protocol != Protocol::Serial)? {
+            for leg in for_script(self.legs(&host, own, protocol != Protocol::Serial)?) {
                 // A jump host's own login and its login as a later hop may
                 // go to different places (its proxy is only for the first
                 // hop): each is listed.
                 let known = of_host.entry((leg.host.clone(), leg.way)).or_default();
-                if !known.iter().any(|other| legs[*other].now.same(&leg.now)) {
-                    known.push(legs.len());
-                    legs.push(leg);
+                match known.iter().find(|at| legs[**at].now.same(&leg.now)) {
+                    // As a jump host it is not sent the enable secret.
+                    Some(at) if leg.sends_secret && !legs[*at].sends_secret => legs[*at] = leg,
+                    Some(_) => {}
+                    None => {
+                        known.push(legs.len());
+                        legs.push(leg);
+                    }
                 }
             }
         }
@@ -2240,6 +2330,7 @@ impl<'a> Profiles<'a> {
             profile: secret,
             now: LoginPlace::new(proxy.to_string(), proxy.port),
             sends_secret: true,
+            holds_enable: false,
             jump_host: false,
             way: LoginWay::Proxy,
         })
@@ -2267,7 +2358,7 @@ impl<'a> Profiles<'a> {
         let enable = !jump_host
             && (way == LoginWay::Ssh || host.settings.enter_enable.value)
             && profile.enable_secret;
-        let Some(now) = place_of(host, way) else {
+        let Some(now) = place_of(self.workspace, host, way) else {
             return Ok(None);
         };
         Ok(Some(Leg {
@@ -2276,6 +2367,7 @@ impl<'a> Profiles<'a> {
             profile: profile.name,
             now: now.through(via),
             sends_secret: enable || profile.password,
+            holds_enable: !jump_host && profile.enable_secret,
             jump_host,
             way,
         }))
@@ -2369,6 +2461,7 @@ impl<'a> Profiles<'a> {
             profile_changed: false,
             was_profile: None,
             was_sighted: false,
+            first_secret: false,
         };
         if leg.way == LoginWay::Proxy {
             // Kept by the secret's name, wherever it goes from. Its first
@@ -2387,16 +2480,11 @@ impl<'a> Profiles<'a> {
             return leg.sends_secret.then(|| change(None));
         };
         let same_way = kept.way == leg.way;
-        // Turning TLS on is no reason to ask.
-        let same_place = kept.place.same(&leg.now)
-            || (!kept.place.tls
-                && leg.now.tls
-                && kept.place.same(&leg.now.clone().with_tls(false)));
-        let same_profile = kept
-            .profile
-            .as_deref()
-            .is_some_and(|before| names::same_name(before, &leg.profile));
-        if same_way && same_place && same_profile {
+        let same_place = stays_there(&kept.place, &leg.now);
+        let same_profile = same_profile(&kept, leg);
+        // Changed without a question, as nothing secret went.
+        let first_secret = same_way && (kept.unasked || kept.unasked_profile) && leg.sends_secret;
+        if same_way && same_place && same_profile && !first_secret {
             return None;
         }
         let mut change = change(Some(kept.place));
@@ -2404,6 +2492,7 @@ impl<'a> Profiles<'a> {
         change.profile_changed = !same_profile;
         change.was_profile = kept.profile;
         change.was_sighted = kept.sighted;
+        change.first_secret = first_secret;
         Some(change)
     }
 
@@ -2449,18 +2538,23 @@ impl<'a> Profiles<'a> {
         kept.by(&leg.host, leg.way).is_some_and(|kept| {
             !kept.sighted
                 && kept.place.same(&leg.now)
-                && (leg.way == LoginWay::Proxy
-                    || kept
-                        .profile
-                        .as_deref()
-                        .is_some_and(|before| names::same_name(before, &leg.profile)))
+                && (leg.way == LoginWay::Proxy || same_profile(&kept, leg))
         })
     }
 
-    /// Keeps where `leg` goes now, with its profile (#343).
+    /// Keeps where `leg` goes now, with its profile (#343), and whether the
+    /// place or the profile changed with nobody asked, as it sends no secret.
     fn remember(&self, kept: &mut KeptOfScope<'_>, leg: &Leg) -> std::io::Result<()> {
+        let unasked = match kept.by(&leg.host, leg.way) {
+            _ if leg.sends_secret => (false, false),
+            Some(before) => (
+                before.unasked || !stays_there(&before.place, &leg.now),
+                before.unasked_profile || !same_profile(&before, leg),
+            ),
+            None => (true, false),
+        };
         let profile = (leg.way != LoginWay::Proxy).then_some(leg.profile.as_str());
-        kept.remember(&leg.host, leg.way, &leg.now, profile)
+        kept.remember(&leg.host, leg.way, &leg.now, profile, unasked)
     }
 
     /// [`Self::settle`] for the logins `legs` on the way to the host `id`.
@@ -2493,6 +2587,19 @@ impl<'a> Profiles<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether a login that went to `before` stays there going to `now`. Turning
+/// TLS on is no reason to ask.
+fn stays_there(before: &LoginPlace, now: &LoginPlace) -> bool {
+    before.same(now) || (!before.tls && now.tls && before.same(&now.clone().with_tls(false)))
+}
+
+/// Whether `leg` sends the login of the profile kept.
+fn same_profile(kept: &places::KeptLogin, leg: &Leg) -> bool {
+    kept.profile
+        .as_deref()
+        .is_some_and(|before| names::same_name(before, &leg.profile))
 }
 
 impl Profiles<'_> {

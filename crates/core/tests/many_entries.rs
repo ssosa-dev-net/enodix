@@ -116,10 +116,9 @@ fn a_highlights_file_with_many_entries_opens_at_once() {
     let text: String = (0..rules)
         .map(|n| format!("h{n}: {{pattern: x, color: red}}\n"))
         .collect();
-    let text = text + "H0: {pattern: x, color: red}\n";
-    let twice = "highlight rule `H0` is defined twice";
-    let (_temp, workspace) = open_many("_highlights.yaml", text, twice);
-    assert!(workspace.highlight_rules().len() >= rules);
+    let limit = "it has more than 200 rules of its own: those from `h200` on are left out";
+    let (_temp, workspace) = open_many("_highlights.yaml", text, limit);
+    assert!(workspace.highlight_rules().len() < 300);
 }
 
 #[test]

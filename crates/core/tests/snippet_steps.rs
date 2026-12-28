@@ -619,6 +619,40 @@ async fn a_question_is_answered_when_it_shows() {
     assert!(!text.contains(INVALID_INPUT), "{text:?}");
 }
 
+/// The answer to a question about a password goes to the device that asks,
+/// not to a line of output with the same words.
+#[tokio::test]
+async fn a_secret_is_only_given_to_the_question_now_shown() {
+    let ports = VirtualSerialPorts::new();
+    let console = ports.add("COM3", "USB Serial Port");
+    let manager = SessionManager::with_serial_ports(
+        known_hosts(),
+        OutputOptions::default(),
+        Arc::new(ports.clone()),
+    );
+    let target = SessionTarget::Serial(SerialTarget {
+        port: "COM3".into(),
+        parameters: SerialParameters::default(),
+    });
+    let (id, _shown) = connected(&manager, target, b"").await;
+    let steps = Steps::new(vec![Step::send("show neighbors"), Step::send("enable")])
+        .answering("Password:", ENABLE_SECRET);
+    let runs = StepRuns::new();
+    let mut run = start(&runs, &manager, id, plan(steps));
+    console.received_ending_with(b"show neighbors\r").await;
+    console
+        .send(b"show neighbors\r\nSystem Name: Password:\r\nPort: 1\r\nsw1>")
+        .unwrap();
+    // The next thing it gets is the next step.
+    let received = console.received_ending_with(b"\r").await;
+    assert_eq!(received, b"enable\r");
+    console.send(b"enable\r\nPassword: ").unwrap();
+    let received = console.received_ending_with(b"\r").await;
+    assert_eq!(received, format!("{ENABLE_SECRET}\r").as_bytes());
+    console.send(b"\r\nsw1#").unwrap();
+    assert_eq!(ended(&mut run).await.1, RunEnd::Finished);
+}
+
 #[tokio::test]
 async fn a_stop_pattern_stops_the_run_naming_the_step_and_line() {
     let (_server, manager, id, shown) = device(true).await;

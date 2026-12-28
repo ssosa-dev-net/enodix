@@ -36,6 +36,7 @@ pub mod nettools;
 pub mod opener;
 mod past_prompt;
 pub mod paste;
+mod plain_file;
 pub mod platform;
 pub mod policy;
 pub mod preferences;

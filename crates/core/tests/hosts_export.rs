@@ -391,3 +391,56 @@ fn a_custom_field_key_that_differs_in_case_between_hosts_is_listed() {
         vec!["b.yaml: custom.owner (written under the name custom.Owner)".to_string()]
     );
 }
+
+#[test]
+fn a_cell_with_a_tab_is_quoted() {
+    let temp = TempDir::new().unwrap();
+    write(
+        temp.path(),
+        "a.yaml",
+        "address: 10.0.0.1\ndescription: \"core\\t=1+1\"\n",
+    );
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let export = export_hosts(&workspace, &all(&workspace), Format::Csv);
+    assert!(export.text.contains("\"core\t=1+1\""), "{}", export.text);
+}
+
+#[test]
+fn a_secret_is_known_by_the_words_of_its_name() {
+    let temp = TempDir::new().unwrap();
+    let secret = [
+        "pw",
+        "enable_pw",
+        "password1",
+        "enablePass",
+        "snmpCommunity",
+        "SNMPCommunity",
+        "sshKey",
+        "authKey",
+        "passcode",
+        "Passwort",
+    ];
+    let plain = ["pw_id", "monkey", "compass", "Keyboard", "owner2", "bypass"];
+    let fields = |names: &[&str]| -> String {
+        let lines = names.iter().map(|name| format!("  {name}: v-{name}.\n"));
+        lines.collect()
+    };
+    let text = format!(
+        "address: 10.0.0.1\ncustom:\n{}{}",
+        fields(&secret),
+        fields(&plain)
+    );
+    write(temp.path(), "a.yaml", &text);
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let export = export_hosts(&workspace, &all(&workspace), Format::Csv);
+    for name in secret {
+        assert!(!export.text.contains(&format!("v-{name}.")), "{name}");
+        assert!(
+            export.left_out.contains(&format!("custom.{name}")),
+            "{name}"
+        );
+    }
+    for name in plain {
+        assert!(export.text.contains(&format!("v-{name}.")), "{name}");
+    }
+}

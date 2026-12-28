@@ -77,9 +77,9 @@ use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
 use crate::policy::{self, Forbidden, ScriptTunnels};
 use crate::session::{
-    open_first_hop_unattended, open_jump_chain_unattended, Carried, FullHops, HeldLogins, JobJumps,
-    JumpConnections, JumpHost, JumpUse, LockGate, NegotiatedAlgorithms, Proxy, SessionManager,
-    SshAuth, Unread, UnreadLimits,
+    is_full, open_first_hop_unattended, open_jump_chain_unattended, Carried, FullHops, HeldLogins,
+    JobJumps, JumpConnections, JumpHost, JumpUse, LockGate, NegotiatedAlgorithms, Proxy,
+    SessionManager, SshAuth, Unread, UnreadLimits,
 };
 use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
@@ -99,6 +99,9 @@ pub struct TunnelOptions {
     /// How long a proxy command that carries a connection may say nothing
     /// once the program has ended its side, before the command is ended.
     pub last_answer: Duration,
+    /// The most connections one port carries at once: other users of this
+    /// computer can connect too. Further ones are closed until one ends.
+    pub connections: usize,
 }
 
 impl Default for TunnelOptions {
@@ -106,6 +109,8 @@ impl Default for TunnelOptions {
         Self {
             unread: UnreadLimits::default(),
             last_answer: Duration::from_secs(60),
+            // Far more than a script opens to one device.
+            connections: 256,
         }
     }
 }
@@ -992,10 +997,24 @@ async fn serve(
 ) {
     let mut carried = JoinSet::new();
     let mut said_full = false;
+    let mut said_many = false;
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) => {
+                    if is_full(&mut carried, options.connections) {
+                        if !std::mem::replace(&mut said_many, true) {
+                            report(TunnelEvent::Failed {
+                                host: request.host.clone(),
+                                reason: format!(
+                                    "its port carries {} connections already, so another one \
+                                     was closed",
+                                    options.connections
+                                ),
+                            });
+                        }
+                        continue;
+                    }
                     let request = request.clone();
                     let chain = chain.clone();
                     let known_hosts = known_hosts.clone();
