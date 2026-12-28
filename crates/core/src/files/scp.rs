@@ -6,7 +6,7 @@
 //! device sends is read as untrusted: one time line before a header, lines
 //! of at most [`SCP_LINE_MAX`] bytes, stderr kept to a few KiB, a time
 //! added up checked (#347). `scp -t <path>` sends, `scp -f <path>`
-//! fetches, over an exec channel: a `C0644 <size> <name>` header, the data,
+//! fetches, over an exec channel: a `C<mode> <size> <name>` header, the data,
 //! then a zero byte and its acknowledgement. Answers are read the way
 //! devices give them (#96, point 5):
 //!
@@ -283,6 +283,9 @@ impl ScpError {
     }
 }
 
+/// The permissions a file is sent with when nothing says otherwise.
+pub(crate) const USUAL_MODE: u32 = 0o644;
+
 /// The most characters of a device's refusal that are shown.
 const REFUSAL_SHOWN: usize = 4096;
 
@@ -496,13 +499,14 @@ impl FileConnection {
         source: impl AsyncRead + Unpin,
         cancelled: impl Future<Output = ()>,
     ) -> Result<(), ScpError> {
-        self.scp_send_timed(path, size, source, cancelled, None)
+        self.scp_send_timed(path, size, source, cancelled, None, USUAL_MODE)
             .await
     }
 
     /// [`Self::scp_send`], and the file on the device gets the modification
     /// time `modified` (`scp -p`: a time line before the file's header).
-    /// Whole seconds; a time before 1970 is not sent.
+    /// Whole seconds; a time before 1970 is not sent. `mode`: the permissions
+    /// announced for it.
     pub async fn scp_send_timed(
         &self,
         path: &str,
@@ -510,6 +514,7 @@ impl FileConnection {
         mut source: impl AsyncRead + Unpin,
         cancelled: impl Future<Output = ()>,
         modified: Option<SystemTime>,
+        mode: u32,
     ) -> Result<(), ScpError> {
         let seconds = modified
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -526,7 +531,7 @@ impl FileConnection {
                 &send,
                 name_of(path),
                 size,
-                seconds,
+                (seconds, mode),
                 &mut source,
             )
             .await?;
@@ -657,14 +662,14 @@ fn device_time(line: &str) -> DeviceTime {
 }
 
 /// The device's side of a send: its answers to the header of `size` bytes
-/// named `name` (after a time line, if `seconds` are given), the data from
-/// `source` and its end, each sent with `send`.
+/// named `name` with the permissions `mode` (after a time line, if `seconds`
+/// are given), the data from `source` and its end, each sent with `send`.
 async fn send_file<R, S, F>(
     answers: &mut Answers<R>,
     send: &S,
     name: &str,
     size: u64,
-    seconds: Option<u64>,
+    (seconds, mode): (Option<u64>, u32),
     source: &mut (impl AsyncRead + Unpin),
 ) -> Result<(), ScpError>
 where
@@ -680,7 +685,7 @@ where
         }
         answers.ack().await?;
     }
-    let header = format!("C0644 {size} {name}\n").into_bytes();
+    let header = format!("C{mode:04o} {size} {name}\n").into_bytes();
     if send(header).await.is_err() {
         return Err(why_not_written(answers).await);
     }

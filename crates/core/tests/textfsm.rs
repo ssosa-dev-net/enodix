@@ -251,6 +251,42 @@ fn a_table_that_would_fill_the_memory_is_refused() {
 }
 
 #[test]
+fn a_value_filled_up_counts_in_every_row() {
+    let template = Template::new(
+        "Value NAME (\\d+)\nValue Fillup TOTAL (x+)\n\nStart\n  ^${NAME} -> Record\n  ^${TOTAL}\n\nEOF\n",
+    )
+    .unwrap();
+    let text = |total: usize| format!("{}{}\n", "1\n".repeat(100_000), "x".repeat(total));
+    let error = template.read(&text(4_000), LIMIT).unwrap_err();
+    assert_eq!(error, ReadError::TooLarge);
+    assert_eq!(template.read(&text(10), LIMIT).unwrap().rows.len(), 100_000);
+}
+
+#[test]
+fn the_time_is_looked_at_within_a_line_too() {
+    // Each rule alone is quick enough to be tried to its end.
+    let rules = "  ^(?=a)(a|a)*(?!a)b\n".repeat(2_000);
+    let template = Template::new(&format!("Value V (x)\n\nStart\n{rules}")).unwrap();
+    let began = Instant::now();
+    let error = template
+        .read(&"a".repeat(16), Duration::from_millis(50))
+        .unwrap_err();
+    assert_eq!(error, ReadError::TooLong { line: 1 });
+    assert!(began.elapsed() < LIMIT, "{:?}", began.elapsed());
+}
+
+#[test]
+fn a_pattern_of_many_braces_is_read_at_once() {
+    let began = Instant::now();
+    Template::new(&format!(
+        "Value A (x)\n\nStart\n  ^{}}}\n",
+        "{".repeat(200_000)
+    ))
+    .unwrap();
+    assert!(began.elapsed() < LIMIT, "{:?}", began.elapsed());
+}
+
+#[test]
 fn a_template_that_grows_without_end_is_refused() {
     let long = "x".repeat(20_000);
     let error = refused(&format!(

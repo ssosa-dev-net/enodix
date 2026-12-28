@@ -1146,6 +1146,54 @@ fn answers_of_nothing_never_push_out_what_was_handed_out() {
     );
 }
 
+#[test]
+fn what_was_handed_out_stays_listed_however_often_another_is_asked_for() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = approving(SCOPE);
+    let heard = Arc::new(std::sync::Mutex::new(0usize));
+    let hearing = heard.clone();
+    access.on_request(move |_| *hearing.lock().unwrap() += 1);
+    let _agent = serve_with(&folder, access.clone());
+    let taker = client(&folder);
+    assert!(taker.get_secret(SCOPE, "netbox-token").unwrap().is_some());
+    for round in 0..(RECENT_REQUESTS + 5) {
+        let name = if round % 2 == 0 { "lab" } else { "LAB" };
+        assert!(taker.get(SCOPE, name).unwrap().is_some());
+    }
+    let recent = access.recent();
+    assert_eq!(recent.len(), 2, "{recent:?}");
+    assert_eq!(recent[0].count as usize, RECENT_REQUESTS + 5);
+    assert_eq!(recent[1].name, "netbox-token");
+    // Each is still told as it comes.
+    assert_eq!(*heard.lock().unwrap(), RECENT_REQUESTS + 6);
+}
+
+#[test]
+fn a_question_closes_when_its_workspace_does() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::open_to(SCOPE);
+    let closed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let closing = closed.clone();
+    access.on_question_closed(move |id| closing.lock().unwrap().push(id));
+    let (asked, asks) = std::sync::mpsc::channel();
+    access.on_question(move |question| asked.send(question.id).is_ok());
+    let _agent = serve_with(&folder, access.clone());
+    let asker = {
+        let folder = folder.clone();
+        std::thread::spawn(move || client(&folder).get(SCOPE, "lab").is_err())
+    };
+    let id = asks.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The same workspace read again: it still waits.
+    access.set_open_scopes([SCOPE.to_string()]);
+    assert_eq!(access.questions().len(), 1);
+    access.set_open_scopes([ELSEWHERE.to_string()]);
+    assert!(!access.answer_question(id, true));
+    assert!(asker.join().unwrap());
+    assert_eq!(*closed.lock().unwrap(), [id]);
+}
+
 /// What the agent answers a program outside a job (this test) once the
 /// user has said yes: here, the user always says yes at once (#95).
 fn approving(scope: &str) -> std::sync::Arc<AgentAccess> {

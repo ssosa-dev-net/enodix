@@ -12,6 +12,9 @@ use unicode_normalization::UnicodeNormalization;
 
 /// `name` in its composed form (NFC).
 pub(crate) fn composed(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_string();
+    }
     name.nfc().collect()
 }
 
@@ -61,6 +64,59 @@ pub(crate) fn is_plain_name(name: &str) -> bool {
             .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
 }
 
+/// Whether `c` is a control character or one that shows as nothing or
+/// reorders the text around it (bidirectional controls, zero-width ones).
+pub(crate) fn hidden(c: char) -> bool {
+    c.is_control() || crate::platform::invisible(c)
+}
+
+/// `text` for a terminal or a log: each control character and each
+/// invisible or text-reordering one as `\u{..}`, and a backslash doubled
+/// where `u{` follows it, so `\u{202e}` typed as text does not look like
+/// an escaped character (#387). Names and server texts come from another system,
+/// a workspace from somebody else, and a device sends what it likes, so
+/// anything printed of them goes through this.
+pub fn visible(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        if text[at..].starts_with("\\u{") {
+            shown.push_str("\\\\");
+        } else if hidden(c) {
+            shown.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+/// Whether a name or a text somebody else wrote could show as another one: it
+/// holds a [`hidden`] character other than those that everyday writing needs,
+/// which are the variation selector of an emoji, and the joiners of an emoji
+/// or of Persian and Indic scripts. These follow a character that is not
+/// ASCII, so they never hide in a plain name such as `core1`.
+pub(crate) fn misleading(text: &str) -> bool {
+    let mut before = '\0';
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let written = match c {
+            // `1` made an emoji by the keycap after it, too.
+            '\u{FE0E}' | '\u{FE0F}' => {
+                (!before.is_ascii() && !hidden(before)) || chars.peek() == Some(&'\u{20E3}')
+            }
+            '\u{200C}' | '\u{200D}' => {
+                !before.is_ascii() && (!hidden(before) || before == '\u{FE0F}')
+            }
+            _ => !hidden(c),
+        };
+        if !written {
+            return true;
+        }
+        before = c;
+    }
+    false
+}
+
 /// Why a device's `name` cannot be one plain file name on every system,
 /// if it cannot (#351): the one rule for a name a device gives a file
 /// written here, whether by ZMODEM, the TFTP server (each part of its
@@ -97,4 +153,44 @@ pub(crate) fn plain_file_name(name: &str) -> Result<(), &'static str> {
         return Err("a device name on Windows");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod misleading_names {
+    use super::misleading;
+
+    #[test]
+    fn everyday_writing_is_taken_and_what_hides_is_not() {
+        for name in [
+            "core1",
+            "Zürich",
+            "\u{2601}\u{FE0F} Cloud",
+            "\u{1F5A5}\u{FE0F} srv",
+            "\u{1F468}\u{200D}\u{1F4BB} ops",
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            "1\u{FE0F}\u{20E3} first",
+            // Persian and Sinhala.
+            "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}",
+            "\u{0DC1}\u{0DCA}\u{200D}\u{0DBB}\u{0DD3}",
+        ] {
+            assert!(!misleading(name), "{name:?}");
+        }
+        for name in [
+            "core1\u{200B}",
+            "core1\u{200D}",
+            "core1\u{FE0F}",
+            "\u{200C}core1",
+            "\u{2601}\u{FE0F}\u{FE0F}",
+            "\u{2601}\u{200D}\u{200D}x",
+            "a\u{202E}b",
+            "a\u{2060}b",
+            "\u{FEFF}a",
+            "a\u{E0061}",
+            "a\u{3164}",
+            "a\tb",
+            "a\nb",
+        ] {
+            assert!(misleading(name), "{name:?}");
+        }
+    }
 }

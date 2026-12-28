@@ -21,7 +21,7 @@
 //! definition with it if the definition comes from the workspace (see
 //! [`crate::approvals`]). Until then, each time the session connects it
 //! asks first ([`LoginBackupOutcome::Asking`], answered with
-//! [`LoginBackupGate::decide`]), showing what it would send, and sends
+//! [`LoginBackupGate::decide_question`]), showing what it would send, and sends
 //! nothing before the answer. Once it runs, it says so
 //! ([`LoginBackupOutcome::Started`]) before sending anything. How it ended is
 //! in the record of the log folder ([`LoginBackupGate::with_record`]).
@@ -43,7 +43,8 @@ use crate::credentials::{HostLogin, Profiles};
 use crate::logging::{ActionRecord, Device, Entry, JobResult};
 use crate::platform::PlatformInUse;
 use crate::session::{
-    login_needing_person, ConnectedSession, Passphrases, SessionId, SshTarget, WhenConnected,
+    login_needing_person, ConnectedSession, Passphrases, QuestionId, SessionId, SshTarget,
+    WhenConnected,
 };
 use crate::workspace::{HostId, Protocol, Workspace};
 
@@ -71,7 +72,7 @@ pub enum SessionLogin {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum LoginBackupOutcome {
     /// Not approved yet: nothing is sent until the user answers
-    /// `question` ([`LoginBackupGate::decide`]).
+    /// `question` ([`LoginBackupGate::decide_question`]).
     Asking { question: Box<LoginBackupQuestion> },
     /// The user said not now: nothing was sent. The next connection asks
     /// again.
@@ -115,6 +116,8 @@ impl From<SaveOutcome> for LoginBackupOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginBackupQuestion {
+    /// What [`LoginBackupGate::decide_question`] answers it by.
+    pub id: QuestionId,
     /// The host's name, as the workspace names it.
     pub name: String,
     /// The lines it sends, in order: the privilege command, the
@@ -155,7 +158,7 @@ pub struct LoginBackupGate {
     approvals: Approvals,
     /// Where the backups are recorded (#616).
     record: ActionRecord,
-    waiting: Arc<Mutex<HashMap<SessionId, oneshot::Sender<LoginBackupDecision>>>>,
+    waiting: Arc<Mutex<Waiting>>,
     /// The logins of every backup planned through it that is still
     /// around, for [`Self::forget_logins`].
     held: Arc<Mutex<Vec<Weak<Mutex<Secrets>>>>>,
@@ -177,12 +180,13 @@ struct Secrets {
 pub const BACKUP_VAULT_LOCKED: &str =
     "the vault is locked, and the backup's login with it: it did not run; unlock the vault and reconnect to back up";
 
-/// [`LoginBackupGate::decide`] for a session whose backup asks nothing.
+/// [`LoginBackupGate::decide_question`] for a session whose backup asks nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the backup on login of this session is not asking anything")]
 pub struct NotAsking;
 
-type Waiting = HashMap<SessionId, oneshot::Sender<LoginBackupDecision>>;
+/// The question each session's backup waits with.
+type Waiting = HashMap<SessionId, (QuestionId, oneshot::Sender<LoginBackupDecision>)>;
 
 impl LoginBackupGate {
     /// A gate over `approvals`.
@@ -232,15 +236,22 @@ impl LoginBackupGate {
         &self.approvals
     }
 
-    /// Answers the question the backup on login of session `session` asks
-    /// ([`LoginBackupOutcome::Asking`]).
-    pub fn decide(
+    /// Answers `question`, which the backup on login of session `session`
+    /// asks ([`LoginBackupOutcome::Asking`]) and the user was shown: dropped
+    /// if another one waits by then (the session connected again, and the
+    /// definition may be another).
+    pub fn decide_question(
         &self,
         session: SessionId,
+        question: QuestionId,
         decision: LoginBackupDecision,
     ) -> Result<(), NotAsking> {
-        let waiting = self.lock().remove(&session).ok_or(NotAsking)?;
-        waiting.send(decision).map_err(|_| NotAsking)
+        let mut waiting = self.lock();
+        if waiting.get(&session).is_none_or(|(id, _)| *id != question) {
+            return Err(NotAsking);
+        }
+        let (_, answer) = waiting.remove(&session).ok_or(NotAsking)?;
+        answer.send(decision).map_err(|_| NotAsking)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Waiting> {
@@ -424,7 +435,7 @@ impl LoginBackup {
     }
 
     /// What it asks before running.
-    fn question(&self) -> LoginBackupQuestion {
+    fn question(&self, id: QuestionId) -> LoginBackupQuestion {
         let work = &self.host.work;
         let show = work.backup.as_ref().map(|backup| backup.command.clone());
         let commands = [&work.privilege_command, &work.disable_paging, &show]
@@ -439,6 +450,7 @@ impl LoginBackup {
             .filter(|_| has_enable_secret)
             .filter(|_| work.privilege_command.is_some() && work.privilege_prompt.is_some());
         LoginBackupQuestion {
+            id,
             name: self.host.name.clone(),
             commands,
             enable_secret_of,
@@ -454,9 +466,10 @@ impl LoginBackup {
         let (answer, mut answered) = oneshot::channel();
         // A question of an earlier connection still waiting is dropped
         // here: it ends unanswered.
-        self.gate.lock().insert(session.id(), answer);
+        let id = QuestionId::next();
+        self.gate.lock().insert(session.id(), (id, answer));
         session.report_backup(LoginBackupOutcome::Asking {
-            question: Box::new(self.question()),
+            question: Box::new(self.question(id)),
         });
         let mut check = tokio::time::interval(ANSWER_CHECK);
         loop {
@@ -467,7 +480,7 @@ impl LoginBackup {
                         answered.close();
                         let decision = answered.try_recv().ok();
                         let mut waiting = self.gate.lock();
-                        if waiting.get(&session.id()).is_some_and(|w| w.is_closed()) {
+                        if waiting.get(&session.id()).is_some_and(|(_, w)| w.is_closed()) {
                             waiting.remove(&session.id());
                         }
                         return decision;

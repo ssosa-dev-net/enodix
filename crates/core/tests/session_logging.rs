@@ -1084,6 +1084,56 @@ fn plain_text_ends_sequences_and_lines_where_the_terminal_does() {
     assert_eq!(plain(&[text]), "one\ntwo\nthree\nfour\n");
 }
 
+/// What the terminal goes on showing is not written over in the log.
+#[test]
+fn plain_text_moves_the_cursor_where_the_terminal_does() {
+    let far = "9".repeat(25);
+    for (text, expected) in [
+        // Column moves.
+        ("warning\r\x1b[10`ok\r\n".to_string(), "warning  ok\n"),
+        ("warning\r\x1b[9aok\r\n".into(), "warning  ok\n"),
+        ("warning\r\x1b[Iok\r\n".into(), "warning ok\n"),
+        ("a\x1b[2I\x1b[Zb\r\n".into(), "a       b\n"),
+        // The cursor saved and restored.
+        ("warning\x1b7\r\x1b8 ok\r\n".into(), "warning ok\n"),
+        ("warning\x1b[s\r\x1b[u ok\r\n".into(), "warning ok\n"),
+        (
+            "warning\x1b[?1048h\r\x1b[?1048l ok\r\n".into(),
+            "warning ok\n",
+        ),
+        // In a line before this one.
+        ("a\x1b7\r\nwarning\r\x1b8ok\r\n".into(), "a\nwarning\nok\n"),
+        ("\x1b8a\x1b7\r\x1b8b\r\n".into(), "ab\n"),
+        // The other screen.
+        (
+            "warning\x1b[?1049h\r\x1b[Kmenu\x1b[?1049lok\r\n".into(),
+            "warning\nmenu\nok\n",
+        ),
+        ("r1#\x1b[?1049l\x1b[?25h show\r\n".into(), "r1# show\n"),
+        // Counts.
+        (
+            format!("warning\r\x1b[{far}C\x1b[71Dok\r\n"),
+            "warning ok\n",
+        ),
+        ("warning\r\x1b[8:1Cok\r\n".into(), "warning ok\n"),
+        ("warning\r\x1b[;8Cok\r\n".into(), "wokning\n"),
+        // No count of a move or an insertion.
+        ("ab\r\x1b[1 @c\r\n".into(), "cb\n"),
+    ] {
+        assert_eq!(plain_at(80, &[text.as_bytes()]), expected, "{text:?}");
+    }
+}
+
+/// Moves down a long blank line are quick, however many a device sends.
+#[test]
+fn plain_text_takes_no_time_to_move_down_blank_rows() {
+    let text = format!("{}{}", " ".repeat(4000), "\x1b[A\x1b[B".repeat(1_000_000));
+    let begun = std::time::Instant::now();
+    assert_eq!(plain_at(80, &[text.as_bytes()]).trim(), "");
+    let took = begun.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}
+
 /// A device that sends without end does not fill the disk through the log.
 #[tokio::test]
 async fn a_log_gives_up_before_its_disk_is_full() {
@@ -1320,6 +1370,18 @@ fn a_line_taken_unfinished_goes_on_where_it_was() {
     text.push(b"r1# sh");
     text.take_unfinished();
     assert_eq!(text.push(b"\r\x1b[Kr1# show\r\n"), "r1# show\n");
+}
+
+/// The width a job's sessions have, and none known.
+#[test]
+fn a_long_line_is_broken_at_the_same_place_at_any_width() {
+    let line: String = ('a'..='z').cycle().take(10_000).collect();
+    let line = format!("{line}\r\n");
+    let expected = plain(&[line.as_bytes()]);
+    assert_eq!(expected.lines().next().unwrap().len(), 4096);
+    for columns in [80, 400, 4095, 4096] {
+        assert_eq!(plain_at(columns, &[line.as_bytes()]), expected, "{columns}");
+    }
 }
 
 #[test]

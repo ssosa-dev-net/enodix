@@ -350,6 +350,22 @@ Blocks:
     assert!(blocks.reason.as_ref().unwrap().contains("no blocks"));
 }
 
+/// A device decides how long its lines are.
+#[test]
+fn a_very_long_line_among_deactivated_ones_takes_no_time() {
+    let lab = Lab::new("Telnet:\n  junos: {must_not_have: set system services telnet *}\n");
+    let host = "Madrid/ex-1.yaml";
+    let text = format!(
+        "{JUNOS}deactivate x\nset{}\nset system services telnet\ndeactivate system services\n",
+        " a".repeat(100_000)
+    );
+    lab.back_up(host, &text);
+    let start = std::time::Instant::now();
+    let report = lab.check();
+    assert_eq!(result(&report, "Telnet", host).outcome, Outcome::Passed);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
 #[test]
 fn a_rule_is_for_a_folder_or_a_saved_filter_and_makes_exceptions() {
     let lab = Lab::new(
@@ -777,4 +793,28 @@ fn the_ssh_only_example_finds_telnet_turned_on_at_an_arista() {
         findings(result(&lab.check(), "SSH only", host)),
         [(Some(3), "must not have `management telnet`")]
     );
+}
+
+/// Its pattern is compiled once, not for each host.
+#[test]
+fn the_hosts_of_a_platform_share_its_secret_pattern() {
+    let lab = Lab::new("Rule:\n  big: {must_not_have: nothing}\n");
+    let platform = "big:\n  prompt: '#'\n  secret_patterns: '\\w{40} (\\S+)'\n";
+    write(&lab.root(), "_platforms.yaml", platform);
+    for number in 0..500 {
+        let host = format!(
+            "address: 10.1.{}.{}\nplatform: big\n",
+            number / 250,
+            number % 250
+        );
+        write(&lab.root(), &format!("Many/h{number}.yaml"), &host);
+    }
+    let workspace = lab.open();
+    let once = std::time::Instant::now();
+    enodix_core::configs::MaskRules::with_pattern(Some("\\w{40} (\\S+)")).unwrap();
+    let once = once.elapsed();
+    let started = std::time::Instant::now();
+    CheckPlan::new(&workspace, workspace.check_rules(), None);
+    let took = started.elapsed();
+    assert!(took < once * 100, "{took:?}, {once:?} for one");
 }

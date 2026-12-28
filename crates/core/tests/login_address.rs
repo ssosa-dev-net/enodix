@@ -1646,3 +1646,149 @@ fn a_login_typed_for_an_address_is_not_sent_once_the_host_is_at_another() {
         "{error}"
     );
 }
+
+/// The Cyrillic letter that looks like an `a`.
+#[test]
+fn an_address_with_letters_that_look_alike_is_said_in_plain_ones() {
+    let mut lab = Lab::new(&[(
+        "r1.yaml",
+        "address: core.example.net\ncredential_profile: lab\n".into(),
+    )]);
+    lab.password_profile("lab");
+    let r1 = host_id("r1.yaml");
+    lab.accept(&r1);
+    lab.rewrite(
+        "r1.yaml",
+        "address: core.ex\u{430}mple.net\ncredential_profile: lab\n",
+    );
+    let said = lab.profiles().address_changes(&r1).unwrap()[0].to_string();
+    let plain = "(in plain letters core.xn--exmple-4nf.net)";
+    assert!(said.contains(plain), "{said}");
+}
+
+/// The Windows keychain does not tell letter cases apart, so an identifier in
+/// other letters is the same one: another folder with it asks.
+#[test]
+fn a_workspace_id_in_other_letters_asks_at_a_new_folder_too() {
+    let temp = TempDir::new().unwrap();
+    let open = |name: &str, id: &str| {
+        let root = temp.path().join(name);
+        write_all(&root, &[("_workspace.yaml", format!("id: {id}\n"))]);
+        Workspace::open(&root).unwrap()
+    };
+    let first = open("first", "3f2b8c4e-0000-4000-8000-00000000000a");
+    let second = open("second", "3F2B8C4E-0000-4000-8000-00000000000A");
+    let places = LoginPlaces::in_memory();
+    assert_eq!(places.note_folder(&first).unwrap(), FolderAccess::Approved);
+    assert!(matches!(
+        places.note_folder(&second).unwrap(),
+        FolderAccess::Unapproved { .. }
+    ));
+}
+
+/// The app and `enodix-cli` save the same file: neither loses what the other
+/// saved.
+#[test]
+fn two_programs_that_save_places_at_once_keep_each_others() {
+    const EACH: usize = 40;
+    let data = TempDir::new().unwrap();
+    std::thread::scope(|scope| {
+        for program in ["app", "cli"] {
+            let places = LoginPlaces::in_data_folder(data.path());
+            scope.spawn(move || {
+                for n in 0..EACH {
+                    places
+                        .mark_proxy_login("lab", &format!("{program}-{n}"), true)
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let places = LoginPlaces::in_data_folder(data.path());
+    for program in ["app", "cli"] {
+        for n in 0..EACH {
+            let secret = format!("{program}-{n}");
+            assert!(places.is_proxy_login("lab", &secret), "{secret}");
+        }
+    }
+}
+
+/// Where a host logged in says nothing of where a proxy login went, whatever
+/// the host's file is called.
+#[test]
+fn no_host_file_stands_for_a_proxy_login() {
+    let lab = Lab::new(&[
+        (
+            "proxy login corp.yaml",
+            host(3128, "credential_profile: lab\n"),
+        ),
+        (
+            "proxy login corp.yml",
+            host(3128, "credential_profile: lab\n"),
+        ),
+    ]);
+    lab.password_profile("lab");
+    lab.places.note_hosts(&lab.workspace).unwrap();
+    let scope = lab.workspace.credential_scope();
+    let decoy = host_id("proxy login corp.yaml");
+    lab.profiles().host_profile(&decoy).unwrap();
+    assert!(lab.places.last(&scope, &decoy).is_some());
+    for secret in ["corp.yaml", "corp.yml", "Corp.YAML"] {
+        assert_eq!(
+            lab.places
+                .last_by(&scope, &HostId::new(secret), LoginWay::Proxy),
+            None,
+            "{secret}"
+        );
+    }
+}
+
+/// A data folder whose logins are still the installed app's is held to what
+/// that one keeps: its approved folders, and where its hosts' logins went.
+#[test]
+fn a_data_folder_that_uses_the_installed_apps_logins_keeps_to_its_approvals() {
+    let mut lab = Lab::new(&[("r1.yaml", host(2201, "credential_profile: lab\n"))]);
+    lab.password_profile("lab");
+    let installed = lab.places.clone();
+    lab.profiles().host_profile(&host_id("r1.yaml")).unwrap();
+    installed.note_folder(&lab.workspace).unwrap();
+    lab.rewrite("r1.yaml", &host(2202, "credential_profile: lab\n"));
+    write_all(
+        lab.workspace.root(),
+        &[("r2.yaml", host(2203, "credential_profile: lab\n"))],
+    );
+    assert!(lab.workspace.refresh().unwrap());
+
+    lab.places = LoginPlaces::in_memory().with_those_of(installed.clone());
+    for id in ["r1.yaml", "r2.yaml"] {
+        assert!(
+            matches!(
+                lab.profiles().host_profile(&host_id(id)),
+                Err(ProfileError::AddressChanged(_))
+            ),
+            "{id}"
+        );
+    }
+    // Another folder with the identifier.
+    let copy = lab._temp.path().join("copy");
+    write_all(
+        &copy,
+        &[
+            (
+                "_workspace.yaml",
+                fs::read_to_string(lab.workspace.root().join("_workspace.yaml")).unwrap(),
+            ),
+            ("r1.yaml", host(2201, "credential_profile: lab\n")),
+        ],
+    );
+    let copy = Workspace::open(&copy).unwrap();
+    let places = LoginPlaces::in_memory().with_those_of(installed);
+    assert!(matches!(
+        places.note_folder(&copy).unwrap(),
+        FolderAccess::Unapproved { .. }
+    ));
+    assert!(Profiles::new(&lab.store, &copy)
+        .with_places(places)
+        .host_profile(&host_id("r1.yaml"))
+        .is_err());
+}

@@ -12,6 +12,7 @@
 //!   where it is ([`Migrated::Shared`]) rather than given to the wrong one;
 //! - nothing is overwritten: a file whose place is taken stays where it
 //!   was, and then so does its folder ([`Migrated::Left`]);
+//! - nothing is moved from or to where a link leads;
 //! - it can be run again and again: once the old tree is gone (or only
 //!   holds what was left) it does nothing.
 //!
@@ -72,7 +73,8 @@ impl LogFolder {
         let mut why = String::new();
         let mut moved = Vec::new();
         let was = self.on_disk(&old);
-        if let Err(error) = merge(&old, &new, &mut left, &mut moved) {
+        let unlinked = self.check_links(&old).and_then(|()| self.check_links(&new));
+        if let Err(error) = unlinked.and_then(|()| merge(&old, &new, &mut left, &mut moved)) {
             why = error.to_string();
             left = left.max(1);
         }
@@ -96,8 +98,13 @@ impl LogFolder {
 /// emptied. Counts what stayed in `left`, and lists what moved (a folder
 /// that moved whole, or a file) in `moved`.
 fn merge(from: &Path, to: &Path, left: &mut usize, moved: &mut Vec<MovedFile>) -> io::Result<()> {
+    let in_the_way = fs::symlink_metadata(to).ok();
+    if in_the_way.as_ref().is_some_and(|there| !there.is_dir()) {
+        *left += 1;
+        return Ok(());
+    }
     // Whole folder, when nothing is in its way: one rename.
-    if !to.exists() {
+    if in_the_way.is_none() {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -112,7 +119,7 @@ fn merge(from: &Path, to: &Path, left: &mut usize, moved: &mut Vec<MovedFile>) -
         let target = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             merge(&entry.path(), &target, left, moved)?;
-        } else if target.exists() {
+        } else if fs::symlink_metadata(&target).is_ok() {
             *left += 1;
         } else {
             moved.push(MovedFile::rename(entry.path(), target)?);

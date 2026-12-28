@@ -487,3 +487,19 @@ def host_key_options(tunnel: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
             "ssh_known_hosts_file": tunnel.get("extra_known_hosts") or known_hosts,
         },
     }
+
+
+def went_elsewhere(exported: Mapping[str, Any], login: Mapping[str, Any]) -> bool:
+    """Whether ``login`` was checked for another place than ``exported`` has
+    the host at: the two are read one after the other. An ``enodix-cli`` that
+    does not say where it checked it is taken at its word."""
+    place = login.get("place")
+    if not place:
+        return False
+    settings = exported["settings"]
+    here = {
+        "address": exported["address"],
+        "proxy": exported.get("proxy"),
+        **{key: settings.get(key) for key in ("protocol", "port", "telnet_tls", "jump_host")},
+    }
+    return any(place.get(key) != value for key, value in here.items())

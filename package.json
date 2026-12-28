@@ -44,7 +44,7 @@
     "changelog:check": "node --test scripts/changelog.test.mjs && node scripts/changelog.mjs check",
     "mac-vendors": "node scripts/mac-vendors.mjs",
     "ntc-templates": "node scripts/ntc-templates.mjs",
-    "mac-vendors:check": "node --test scripts/mac-vendors.test.mjs",
+    "mac-vendors:check": "node --test scripts/mac-vendors.test.mjs scripts/ntc-templates.test.mjs",
     "docs:check": "node --test scripts/check-doc-names.test.mjs scripts/docs-only.test.mjs && node scripts/check-doc-names.mjs",
     "check": "npm run format:check && npm run changelog:check && npm run docs:check && npm run stress:check && npm run smoke:check && npm run mac-vendors:check && npm run lint && npm run test:ui && npm run test"
   },

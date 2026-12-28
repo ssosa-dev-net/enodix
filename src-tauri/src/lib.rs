@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use enodix_core::activity::ActivityLog;
 use enodix_core::app_state::{resolved_path, same_folder, AppState, KnownWorkspace};
-use enodix_core::approvals::{Approvals, SavedPlatform};
+use enodix_core::approvals::{Approvals, LocalSnippetQuestion, SavedPlatform};
 use enodix_core::configs::{
     BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
     MaskRules,
@@ -2978,21 +2978,31 @@ enum Expansion {
     /// It has steps (#23): they run on the session through `steps_preview`
     /// and `steps_start`, with the same answers.
     Steps,
+    /// It goes to a shell on this computer and was not approved for that:
+    /// ask, then `snippet_approve_here`, then expand again.
+    AskHere { question: LocalSnippetQuestion },
 }
 
-/// The lines of the snippet `name` for a session to `host` (none: not an
-/// inventory host), with `answers` for the variables the host has no value
+/// The lines of the snippet `name` for the session `id` to `host` (none: not
+/// an inventory host), with `answers` for the variables the host has no value
 /// for.
 #[tauri::command]
 fn snippet_expand(
     shell: State<'_, Shell>,
+    manager: State<'_, SessionManager>,
     workspace: MadeFor,
+    id: u64,
     name: String,
     host: Option<HostId>,
     answers: BTreeMap<String, String>,
 ) -> Result<Expansion, String> {
     let answers: Variables = answers.into_iter().collect();
     read_of(&shell, &workspace, |workspace| {
+        if manager.runs_here(SessionId(id)) {
+            if let Some(question) = shell.approvals.local_snippet_question(workspace, &name) {
+                return Ok(Expansion::AskHere { question });
+            }
+        }
         let expanded = match workspace.expand_snippet(&name, host.as_ref(), &answers) {
             Err(ExpandError::HasSteps(_)) => workspace
                 .plan_snippet_steps(&name, host.as_ref(), &answers)
@@ -3015,6 +3025,7 @@ fn snippet_expand(
 #[tauri::command]
 fn session_snippet_expand(
     shell: State<'_, Shell>,
+    manager: State<'_, SessionManager>,
     records: State<'_, SessionRecords>,
     workspace: MadeFor,
     id: u64,
@@ -3024,7 +3035,24 @@ fn session_snippet_expand(
     let host = read_of(&shell, &workspace, |workspace| {
         session_windows::snippet_host(&records, workspace, id)
     })?;
-    snippet_expand(shell, workspace, name, host, answers)
+    snippet_expand(shell, manager, workspace, id, name, host, answers)
+}
+
+/// Lets the snippet `name` run in the shells of this computer from now on, as
+/// the user was shown it: refused if its digest is no longer `digest`.
+#[tauri::command]
+fn snippet_approve_here(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    name: String,
+    digest: String,
+) -> Result<(), String> {
+    read_of(&shell, &workspace, |workspace| {
+        shell
+            .approvals
+            .approve_local_snippet(workspace, &name, &digest)
+            .map_err(|error| error.to_string())
+    })?
 }
 
 /// The button bar's buttons for a session to `host` (none: not an
@@ -5714,17 +5742,19 @@ fn session_decide_remote_forward(
         .map_err(|error| error.to_string())
 }
 
-/// Answers whether the backup on login of session `id` runs, as it asked
-/// (#89; the approvals and their keying live in the core).
+/// Answers the question `question` of session `id` whether its backup on
+/// login runs: dropped in the core if another question waits by then (#89;
+/// the approvals and their keying live in the core).
 #[tauri::command]
 fn session_decide_login_backup(
     configs: State<'_, Configs>,
     id: u64,
+    question: QuestionId,
     decision: LoginBackupDecision,
 ) -> Result<(), String> {
     configs
         .1
-        .decide(SessionId(id), decision)
+        .decide_question(SessionId(id), question, decision)
         .map_err(|error| error.to_string())
 }
 
@@ -7812,6 +7842,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             snippet_find,
             snippet_save,
             snippet_delete,
+            snippet_approve_here,
             snippet_expand,
             snippet_expand_group,
             job_plan,

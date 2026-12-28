@@ -20,7 +20,7 @@
     type RunGrants,
     type ScriptQuestion,
   } from "./scriptSessions";
-  import { visible } from "./visible";
+  import { visibleName } from "./visible";
 
   let questions = $state<ScriptQuestion[]>([]);
   let grants = $state<RunGrants[]>([]);
@@ -100,12 +100,12 @@
     {#each holding as run (run.run)}
       <div class="grant" role="status" data-script-grant={run.run}>
         <p class="title">
-          The script job <strong>{visible(run.job)}</strong> drives
+          The script job <strong>{visibleName(run.job)}</strong> drives
         </p>
         <ul>
           {#each run.sessions as session (session.session)}
             <li data-script-grant-session={session.session}>
-              <span class="name">{visible(session.name)}</span>
+              <span class="name">{visibleName(session.name)}</span>
               {#if session.environment === "production"}
                 <span class="badge">production</span>
               {/if}

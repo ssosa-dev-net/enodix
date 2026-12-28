@@ -257,7 +257,7 @@ pub fn is_this_computer(address: IpAddr) -> bool {
 /// Whether `host` is written with only the characters of a host name or
 /// an IP address: letters, digits, `.`, `-`, `_` and `:` (IPv6), all
 /// ASCII, so that no look-alike or invisible character hides in it.
-fn plain_host(host: &str) -> bool {
+pub(super) fn plain_host(host: &str) -> bool {
     host.chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
@@ -266,6 +266,11 @@ impl fmt::Display for PortForward {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.spec())
     }
+}
+
+/// `host:port`, an IPv6 address in brackets.
+pub(super) fn address_and_port(host: &str, port: u16) -> String {
+    format!("{}:{port}", bracketed(host))
 }
 
 fn bracketed(host: &str) -> String {

@@ -149,7 +149,7 @@ latest 30 seconds later.
 | Manager             | Client   | What you write in the profile                                                                                                          | Signing in                                                                                                                                                                      |
 | ------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **1Password**       | `op`     | The secret reference, `op://vault/item/field` (**Copy Secret Reference** in 1Password), and the account if you use more than one        | In the 1Password app: Settings, Developer, the integration with 1Password CLI. It then asks you to approve in its own window                                                       |
-| **Bitwarden**       | `bw`     | The item's id, or a name only one item has, and the field: `password`, `notes` or the name of a custom field                             | `bw login` and `bw unlock`, and the session key it prints set as `BW_SESSION` for your user before the app starts. Whoever can read that variable can read your Bitwarden vault |
+| **Bitwarden**       | `bw`     | The item's id, or its whole name if only one item has it, and the field: `password`, `notes` or the name of a custom field                             | `bw login` and `bw unlock`, and the session key it prints set as `BW_SESSION` for your user before the app starts. Whoever can read that variable can read your Bitwarden vault |
 | **HashiCorp Vault** | `vault`  | The path with its mount (`secret/network/core`) and the field                                                                          | `VAULT_ADDR` set for your user, and `vault login`                                                                                                                                 |
 | **pass**            | `pass`   | The entry (`network/core`); its first line is the secret                                                                               | Its key unlocked by `gpg`, which must be able to ask in a window of its own. Linux and macOS only                                                                             |
 
@@ -393,7 +393,8 @@ changed address is:
 - **A host this computer has not seen** (a host file a pull added, or one
   renamed outside the app) asks before its first stored password: "evil at
   203.0.113.9 is new on this computer: the login of the profile prod has not
-  gone to it from here before". The first time a workspace is opened here,
+  gone to it from here before". The question also says when the login goes
+  over telnet, and through which proxy. The first time a workspace is opened here,
   its hosts are taken as they are: the app remembers what each one is then
   (its address and port, the way, TLS, the profile it names), and the same
   for each host you add in the app (a new host, an import, a quick

@@ -170,7 +170,8 @@ pub(crate) fn safe_component(given: &str, fallback: &str) -> String {
 /// Takes `name` in `folder`, or `stem (2).ext` and so on if something
 /// (anything, a link included) is at that name, by creating it empty: the
 /// name is ours from then on, so two jobs fetching into one folder at once
-/// never pick the same one. The download is renamed over this empty file.
+/// never pick the same one. The download is renamed over this empty file, and
+/// is this user's alone as it is: what a device gives may hold its secrets.
 fn reserve(folder: &Path, name: &str) -> std::io::Result<PathBuf> {
     let (stem, extension) = match name.rfind('.') {
         Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
@@ -184,11 +185,9 @@ fn reserve(folder: &Path, name: &str) -> std::io::Result<PathBuf> {
             format!("{stem} ({count}){extension}")
         };
         let path = folder.join(candidate);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        match crate::private::new_file(&mut options).open(&path) {
             Ok(_) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => count += 1,
             Err(error) => return Err(error),
@@ -217,7 +216,7 @@ struct Landing {
 }
 
 fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String> {
-    std::fs::create_dir_all(&work.folder).map_err(|error| {
+    crate::private::make_folders(&work.folder).map_err(|error| {
         format!(
             "the folder {} cannot be made: {error}",
             work.folder.display()
@@ -248,7 +247,7 @@ fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String
                 ))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::create_dir(&dir) {
+                match crate::private::make_folder(&dir) {
                     Ok(()) => break true,
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(error) => {
@@ -263,7 +262,8 @@ fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String
         }
     };
     let wanted = dir.join(name);
-    let (file, renamed) = if overwrite {
+    let reserved = !overwrite || std::fs::symlink_metadata(&wanted).is_err();
+    let (file, renamed) = if !reserved {
         (wanted, false)
     } else {
         let free = reserve(&dir, name)
@@ -276,7 +276,7 @@ fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String
         made,
         file,
         renamed,
-        reserved: !overwrite,
+        reserved,
     })
 }
 
@@ -444,7 +444,7 @@ impl Fetcher {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default()
             ));
-        } else if self.overwrite && std::fs::symlink_metadata(&landing.file).is_ok() {
+        } else if !landing.reserved {
             self.line(&format!(
                 "{} is replaced with the new file.",
                 landing.file.display()

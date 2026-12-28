@@ -18,7 +18,7 @@
 
 use serde::Serialize;
 
-use crate::template::{MissingVariables, Variables};
+use crate::template::{MissingVariables, Unfilled, Variables, MOST_FILLED};
 
 use super::{Origin, ResolvedHost, WebLink};
 
@@ -31,6 +31,9 @@ pub enum WebLinkError {
     /// The URL uses variables the host has no value for.
     #[error("the host has no value for {}", .0.names.join(", "))]
     Missing(MissingVariables),
+    /// With the host's values it is longer than any address.
+    #[error("the link is not opened: {0}")]
+    TooLong(String),
     /// The filled URL is not a URL at all.
     #[error("\"{url}\" is not a web address: {reason}")]
     NotAUrl { url: String, reason: String },
@@ -72,7 +75,10 @@ impl WebLink {
     /// The URL this link opens with its variables filled from `values`, if
     /// they all have one and the result is a web address ([`web_url`]).
     pub fn open_url(&self, values: &Variables) -> Result<String, WebLinkError> {
-        let filled = self.fill(values).map_err(WebLinkError::Missing)?;
+        let filled = self.fill(values).map_err(|error| match error {
+            Unfilled::Missing(missing) => WebLinkError::Missing(missing),
+            too_long @ Unfilled::TooLong { .. } => WebLinkError::TooLong(too_long.to_string()),
+        })?;
         web_url(&filled)
     }
 }
@@ -108,6 +114,24 @@ impl ResolvedHost {
     /// ones, merged by name), each filled from its fields and checked.
     pub fn web_links(&self) -> Vec<HostWebLink> {
         let values = self.variables();
+        // What the addresses may still take together: a file may hold very
+        // many links to one long value.
+        let mut left = MOST_FILLED;
+        let mut open_url = |link: &WebLink| {
+            if left == 0 {
+                let problem = format!(
+                    "the host's links take more than {} MB together",
+                    MOST_FILLED >> 20
+                );
+                return Err(WebLinkError::TooLong(problem));
+            }
+            let url = link.open_url(&values);
+            left = left.saturating_sub(match &url {
+                Ok(url) => url.len(),
+                Err(error) => error.to_string().len(),
+            });
+            url
+        };
         self.settings
             .web_links
             .iter()
@@ -115,7 +139,7 @@ impl ResolvedHost {
                 name: link.value.name.clone(),
                 template: link.value.url.clone(),
                 origin: link.origin.clone(),
-                url: link.value.open_url(&values),
+                url: open_url(&link.value),
             })
             .collect()
     }

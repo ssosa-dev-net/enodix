@@ -525,6 +525,45 @@ export async function screensOf080({
   );
   step("the palette's New local shell opened PowerShell, which ran a command");
 
+  // A snippet of the workspace runs on this computer once the user said yes
+  // to its text, and is not asked about again.
+  const localSnippets = join(workspace, "_snippets.yaml");
+  const snippetsBefore = existsSync(localSnippets)
+    ? readFileSync(localSnippets, "utf8")
+    : null;
+  try {
+    writeFileSync(
+      localSnippets,
+      `${snippetsBefore ?? ""}\nRuns here: 'Write-Output ("snip" + "-ok")'\n`,
+    );
+    const sendSnippet = async () => {
+      await pressKey(evaluate, "k", "KeyK", CTRL);
+      await paletteChoose(
+        evaluate,
+        ">Runs here",
+        '[data-snippet-hit="Runs here"]',
+      );
+    };
+    const outputs = async () =>
+      ((await screen()).match(/^snip-ok\s*$/gm) ?? []).length;
+    await sendSnippet();
+    await until("the question about the snippet", () =>
+      exists(shown('[data-snippet-here="Runs here"]')),
+    );
+    if ((await outputs()) > 0) fail("the snippet ran before the yes");
+    await screenshot("snippet-here");
+    await mouseClick(evaluate, shown("[data-snippet-here-answer=run]"));
+    await until("the snippet's output", async () => (await outputs()) === 1);
+    await sendSnippet();
+    await until("its second output", async () => (await outputs()) === 2);
+    step(
+      "a workspace's snippet asked once, with its text, before it ran in a local shell",
+    );
+  } finally {
+    if (snippetsBefore === null) rmSync(localSnippets, { force: true });
+    else writeFileSync(localSnippets, snippetsBefore);
+  }
+
   // A shell of the user's own (#210): refused while its program is not
   // there, then kept in this computer's preferences and in the palette.
   const preferencesText = () =>

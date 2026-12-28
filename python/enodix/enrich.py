@@ -45,6 +45,7 @@ from ._tunnel import (
     direct_host_keys,
     host_key_options,
     legacy_login,
+    went_elsewhere,
 )
 
 #: The variable naming the file the facts go to.
@@ -300,6 +301,11 @@ def collect(
             login = credentials(None, host_id)
         except Exception as error:
             return {"id": host_id, "error": f"its login could not be had: {_reason(error)}"}
+        if went_elsewhere(host, login):
+            return {
+                "id": host_id,
+                "error": "its workspace files were changed while the job ran, so its login is not sent: run it again",
+            }
         if host_id in one_time:
             login = legacy_login(login, one_time[host_id])
         try:

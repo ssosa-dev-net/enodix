@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::python::{leave_the_bundle, BUNDLE_VARIABLE};
+use crate::python::{bundle, leave_the_bundle, BUNDLE_VARIABLE};
 
 /// How long a started opener is watched for failing at once (as the
 /// `open` crate does); one still running then has taken the target over.
@@ -25,7 +25,7 @@ const FAILURE_CHECK: Duration = Duration::from_millis(250);
 /// Whether this process runs from a bundle (an AppImage), whose variables
 /// the programs it starts must not get.
 pub fn in_a_bundle() -> bool {
-    std::env::var_os(BUNDLE_VARIABLE).is_some_and(|folder| !folder.is_empty())
+    bundle().is_some()
 }
 
 /// Opens `target` (a folder, a file, a web address) with the desktop's

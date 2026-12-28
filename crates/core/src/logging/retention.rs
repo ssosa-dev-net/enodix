@@ -12,21 +12,22 @@ use std::path::{Path, PathBuf};
 
 use super::LogNameTemplate;
 
-/// Deletes the files in `folder` (not below it) that `template` can have
+/// Deletes the files in `folder` of the log folder `root` (not below it, and
+/// none where a link leads to it) that `template` can have
 /// named, text logs and raw logs alike, whose last write is more than
 /// `days` days before `now`. `open` are the names being written, by this
 /// log and every other live one in the folder. A file
 /// that cannot be deleted stays. Returns the names of the ones deleted, and
 /// when each was.
 pub(super) fn clean_up(
-    folder: &Path,
+    (root, folder): (&Path, &Path),
     template: &LogNameTemplate,
     days: u32,
     now: impl Fn() -> chrono::DateTime<chrono::Local>,
     open: &[String],
 ) -> Vec<(OsString, chrono::DateTime<chrono::Local>)> {
     let mut deleted = Vec::new();
-    for path in past(folder, template, days, now(), open) {
+    for path in past((root, folder), template, days, now(), open) {
         let at = now();
         if fs::remove_file(&path).is_ok() {
             deleted.extend(path.file_name().map(|name| (name.to_owned(), at)));
@@ -38,13 +39,16 @@ pub(super) fn clean_up(
 /// The files [`clean_up`] would delete now (#357 counts them for the
 /// question a retention not yet approved asks).
 pub(super) fn past(
-    folder: &Path,
+    (root, folder): (&Path, &Path),
     template: &LogNameTemplate,
     days: u32,
     now: chrono::DateTime<chrono::Local>,
     open: &[String],
 ) -> Vec<PathBuf> {
     let mut found = Vec::new();
+    if super::held::check_links(root, folder).is_err() {
+        return found;
+    }
     let Some(cutoff) = now.checked_sub_signed(chrono::Duration::days(i64::from(days))) else {
         return found;
     };

@@ -124,6 +124,8 @@ pub struct X11Question {
     /// The address and port the session connects to.
     pub host: String,
     pub port: u16,
+    /// What the connection goes through ([`super::SshTarget::through`]).
+    pub through: Vec<String>,
     pub kind: X11Kind,
 }
 

@@ -817,3 +817,69 @@ async fn a_suggested_folder_taken_back_is_not_used_by_the_tab_s_next_connection(
         fs::remove_dir_all(&suggested).unwrap();
     }
 }
+
+/// Whoever can write in the log folder may put a link there: the app neither
+/// logs, moves nor deletes where it leads.
+#[cfg(unix)]
+#[tokio::test]
+async fn no_log_goes_through_a_link_below_the_log_folder() {
+    use std::os::unix::fs::symlink;
+    let server = TestSshServer::start().await;
+    let (_temp, mut workspace) = workspace(&[
+        ("_workspace.yaml", format!("id: {ID_A}\n")),
+        ("r1.yaml", host_file(&server)),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let (root, theirs) = (temp.path().join("logs"), temp.path().join("theirs"));
+    let old = theirs.join("2020-01-01_10-00-00.log");
+    fs::create_dir_all(&theirs).unwrap();
+    fs::write(&old, "theirs").unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(100 * 24 * 3600);
+    let file = fs::File::options().write(true).open(&old).unwrap();
+    file.set_modified(long_ago).unwrap();
+    let is_untouched = || fs::read_dir(&theirs).unwrap().count() == 1 && old.is_file();
+    let logs = LogFolder::new(&root);
+    let id = HostId::new("r1.yaml");
+
+    // The folder of the old layout, and that of the new one.
+    fs::create_dir_all(root.join("workspaces")).unwrap();
+    symlink(&theirs, root.join("workspaces/lab")).unwrap();
+    let migrated = logs.migrate_workspace_logs(&workspace, &[]);
+    let Migrated::Left { reason, .. } = &migrated else {
+        panic!("{migrated:?}");
+    };
+    assert!(reason.contains("is a link"), "{reason}");
+    assert!(is_untouched());
+
+    // The host's own.
+    let folder = logs.host_folder(&workspace, &id).unwrap();
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    symlink(&theirs, &folder).unwrap();
+    assert_eq!(logs.logs_past(&workspace, &id, 7), 0);
+    let refused = logs.create_host_folder(&workspace, &id).unwrap_err();
+    assert!(refused.to_string().contains("is a link"), "{refused}");
+    let manager = enodix_core::session::SessionManager::new(support::known_hosts());
+    let log = logs.host_log(&workspace, &id);
+    let target = SessionTarget::Ssh(server.target());
+    let (_id, mut events) = manager.open_logged(target, SIZE, log);
+    let failed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match events.next().await.expect("the session goes on") {
+                enodix_core::session::SessionEvent::LogFailed(failure) => {
+                    break format!("{failure:?}")
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(failed.contains("is a link"), "{failed}");
+    assert!(is_untouched());
+
+    let moved = workspace.rename_host(&id, "edge-1").unwrap();
+    let configs = enodix_core::configs::ConfigStore::new(temp.path().join("configs"));
+    let carried = history::carry(&workspace, &moved.hosts, &logs, &configs, None);
+    assert_eq!(carried.left.len(), 1, "{:?}", carried.left);
+    assert!(is_untouched());
+}

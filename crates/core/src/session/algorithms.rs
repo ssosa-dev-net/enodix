@@ -314,9 +314,14 @@ fn lists(legacy_crypto: bool) -> Preferred {
 /// What the app's own SFTP server offers to devices: what a session offers
 /// with the legacy-crypto switch off, and nothing outdated ever. The SSH
 /// library's own list lacks the NIST curves, the only modern key exchanges
-/// of IOS-XE 17.3.
+/// of IOS-XE 17.3. Without the largest groups: whoever connects chooses, and
+/// each exchange of theirs would keep this computer busy for long.
 pub(crate) fn for_server() -> Preferred {
-    let mut kex = MODERN_KEX.to_vec();
+    let mut kex: Vec<_> = MODERN_KEX
+        .iter()
+        .filter(|name| ![kex::DH_G17_SHA512, kex::DH_G18_SHA512].contains(name))
+        .copied()
+        .collect();
     kex.extend_from_slice(SERVER_KEX_EXTENSIONS);
     Preferred {
         kex: kex.into(),
@@ -953,6 +958,18 @@ pub(super) fn parse_offer(bytes: &[u8]) -> Option<AlgorithmLists> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app's own server lets nobody ask for the costliest groups; a
+    /// session to a device still offers them.
+    #[test]
+    fn the_server_offers_no_group_that_costs_it_long() {
+        let large = [kex::DH_G17_SHA512, kex::DH_G18_SHA512];
+        let server = for_server().kex;
+        assert!(large.iter().all(|name| !server.contains(name)));
+        assert!(server.contains(&kex::DH_G16_SHA512) && server.contains(&kex::CURVE25519));
+        let client = lists(false).kex;
+        assert!(large.iter().all(|name| client.contains(name)));
+    }
 
     /// The one table (#496) and what `russh` is told to offer say the same.
     #[test]

@@ -1280,6 +1280,7 @@ fn approvals_given_and_taken_back_are_recorded_without_what_can_be_secret() {
         host: "Site/r1.yaml".into(),
         address: "127.0.0.1".into(),
         port: 22,
+        through: Vec::new(),
     };
     agents.remember(agent).unwrap();
     let kept = KeptApprovals::in_data_folder(place.temp.path()).with_record(&place.record);

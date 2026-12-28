@@ -30,10 +30,11 @@ use serde_norway::{Mapping, Value};
 
 use super::csv::HostField;
 use super::{
-    existing_hosts, is_secret_name, repeated_host, write_planned_in, FieldValue, ImportReport,
-    ImportedHost, Planned, PreviewOutcome, ReportEntry, PASSWORDS_SKIPPED,
+    cap_reason, cut, existing_hosts, is_secret_name, on_one_line, repeated_host, write_planned_in,
+    Budget, FieldValue, ImportReport, ImportedHost, Planned, PreviewOutcome, ReportEntry, TooMuch,
+    PASSWORDS_SKIPPED, VALUE,
 };
-use crate::names;
+use crate::names::{self, misleading, visible};
 use crate::workspace::depth::{nested_deeper_than, refuse_expanding};
 use crate::workspace::import::check_import_name;
 use crate::workspace::written::{self, plain, without_marks};
@@ -87,6 +88,8 @@ pub enum NornirError {
     NotAMapping { file: NornirFile },
     #[error("the {file} file has more than {max} hosts: import a smaller inventory")]
     TooManyHosts { file: NornirFile, max: usize },
+    #[error("the {file} file cannot be imported: {reason}")]
+    TooMuch { file: NornirFile, reason: TooMuch },
 }
 
 /// An import that cannot run.
@@ -94,6 +97,8 @@ pub enum NornirError {
 pub enum NornirImportError {
     #[error("the target folder {0} is not in this workspace")]
     NoSuchFolder(String),
+    #[error("the inventory cannot be imported: {0}")]
+    TooMuch(#[from] TooMuch),
 }
 
 /// A host or group of an inventory file.
@@ -121,16 +126,12 @@ impl NornirInventory {
         groups: Option<&Path>,
         defaults: Option<&Path>,
     ) -> Result<Self, NornirError> {
-        let text = |path: &Path, file| {
-            std::fs::read_to_string(path).map_err(|error| NornirError::Io {
-                file,
-                reason: super::read_reason(&error),
-            })
-        };
-        let hosts = text(hosts, NornirFile::Hosts)?;
-        let groups = groups.map(|p| text(p, NornirFile::Groups)).transpose()?;
+        let hosts = read_text(hosts, NornirFile::Hosts)?;
+        let groups = groups
+            .map(|p| read_text(p, NornirFile::Groups))
+            .transpose()?;
         let defaults = defaults
-            .map(|p| text(p, NornirFile::Defaults))
+            .map(|p| read_text(p, NornirFile::Defaults))
             .transpose()?;
         Self::parse(&hosts, groups.as_deref(), defaults.as_deref())
     }
@@ -152,6 +153,18 @@ impl NornirInventory {
                 .transpose()?,
         })
     }
+}
+
+/// The largest inventory file read, in bytes.
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The text of the inventory file at `path`.
+pub(super) fn read_text(path: &Path, file: NornirFile) -> Result<String, NornirError> {
+    super::read_capped(path, MAX_BYTES)
+        .and_then(|bytes| {
+            String::from_utf8(bytes).map_err(|_| "stream did not contain valid UTF-8".into())
+        })
+        .map_err(|reason| NornirError::Io { file, reason })
 }
 
 /// The top-level mapping of an inventory file (empty for an empty file), its
@@ -259,6 +272,7 @@ const CONNECTION_OPTIONS_SKIPPED: &str =
     "connection options are not imported, apart from the port and an SSH or Telnet transport";
 const UNKNOWN_SKIPPED: &str = "not part of a Nornir simple inventory; not imported";
 const UNDEFINED_GROUP: &str = "not defined in the groups file: its hosts get the tag only";
+const HIDDEN_SKIPPED: &str = "it holds control or invisible characters; not imported";
 const GROUP_NOT_A_MAPPING: &str = "the group's entry is not a mapping; not used";
 
 /// Which of a host's groups makes its folder, when the import keeps groups
@@ -296,8 +310,7 @@ pub struct NornirPreview {
     /// The folders the import would create for groups, parents first.
     pub new_folders: Vec<String>,
     /// The settings each new folder would get (its group's port and
-    /// platform).
-    #[serde(skip)]
+    /// platform): its hosts take them from it.
     pub folder_settings: Vec<(String, Settings)>,
 }
 
@@ -320,7 +333,7 @@ impl NornirImport {
         if workspace.folder(&self.target).is_none() {
             return Err(NornirImportError::NoSuchFolder(self.target.clone()));
         }
-        Ok(Resolver::new(&self.inventory, self.group_folders).preview(workspace, &self.target))
+        Ok(Resolver::new(&self.inventory, self.group_folders).preview(workspace, &self.target)?)
     }
 
     /// Imports the hosts. Hosts that exist already are skipped unless their
@@ -389,6 +402,8 @@ struct Resolver<'a> {
     folder_settings: Vec<(String, Settings)>,
     /// Groups already reported as making the folder of another group.
     merged: HashSet<String>,
+    /// What the hosts may still take: each has a copy of what it inherits.
+    budget: Budget,
 }
 
 impl<'a> Resolver<'a> {
@@ -430,10 +445,11 @@ impl<'a> Resolver<'a> {
             new_folders: Vec::new(),
             folder_settings: Vec::new(),
             merged: HashSet::new(),
+            budget: Budget::default(),
         }
     }
 
-    fn preview(mut self, workspace: &Workspace, target: &str) -> NornirPreview {
+    fn preview(mut self, workspace: &Workspace, target: &str) -> Result<NornirPreview, TooMuch> {
         if self.group_folders.is_some() {
             fn collect(
                 folder: &crate::workspace::Folder,
@@ -463,11 +479,14 @@ impl<'a> Resolver<'a> {
             };
             let host = match result {
                 Ok(host) => host,
-                Err(reason) => {
+                Err(NoHost::Reason(reason)) => {
+                    let reason = cap_reason(&reason);
                     hosts.push(preview(PreviewOutcome::Fail { reason }, None));
                     continue;
                 }
+                Err(NoHost::TooMuch(all)) => return Err(all),
             };
+            self.budget.take(host.held())?;
             let key = (host.folder.clone(), names::folded(&host.name));
             if let Some((first, line)) = planned.get(&key) {
                 let first = match line {
@@ -502,16 +521,16 @@ impl<'a> Resolver<'a> {
             let host = (!matches!(outcome, PreviewOutcome::Fail { .. })).then_some(host);
             hosts.push(preview(outcome, host));
         }
-        NornirPreview {
+        Ok(NornirPreview {
             hosts,
             skipped: self.skipped,
             new_folders: self.new_folders,
             folder_settings: self.folder_settings,
-        }
+        })
     }
 
     /// The values the host `entry` gets, or why it cannot be imported.
-    fn host(&mut self, entry: &Entry, target: &str) -> Result<ImportedHost, String> {
+    fn host(&mut self, entry: &Entry, target: &str) -> Result<ImportedHost, NoHost> {
         let place = Place {
             label: format!("host {}", entry.name),
             line: entry.line,
@@ -519,7 +538,7 @@ impl<'a> Resolver<'a> {
         let own = match &entry.value {
             Value::Null => Mapping::new(),
             Value::Mapping(mapping) => mapping.clone(),
-            _ => return Err("the host's entry is not a mapping".into()),
+            _ => return Err("the host's entry is not a mapping".to_string().into()),
         };
         let own = level(own, &place, true, &mut self.skipped);
         let name = check_import_name(&entry.name)?.to_string();
@@ -538,7 +557,8 @@ impl<'a> Resolver<'a> {
 
         let address = match inherited(HOSTNAME) {
             None => {
-                return Err("no hostname: not set on the host, its groups or the defaults".into())
+                let reason = "no hostname: not set on the host, its groups or the defaults";
+                return Err(reason.to_string().into());
             }
             Some(value) => scalar_text(value)
                 .map(|text| text.trim().to_string())
@@ -595,12 +615,13 @@ impl<'a> Resolver<'a> {
                     return Err(format!(
                         "hostname {address} has port {after} after it, but port is {set}: write \
                          the hostname without the port, or make them the same"
-                    ));
+                    )
+                    .into());
                 }
                 port = Some(after);
                 host.to_string()
             }
-            Some(bad) => return Err(bad.reason(&address, |_| String::new())),
+            Some(bad) => return Err(bad.reason(&address, |_| String::new()).into()),
         };
         let mut fields = Vec::new();
         if let Some(value) = inherited(PLATFORM) {
@@ -609,13 +630,14 @@ impl<'a> Resolver<'a> {
             if !platform.trim().is_empty() {
                 fields.push(FieldValue {
                     field: HostField::Platform,
-                    value: platform.trim().to_string(),
+                    value: on_one_line(platform.trim()),
                 });
             }
         }
 
         // Data, key by key, nearest level first.
         let mut data: Vec<(String, &Value)> = Vec::new();
+        let mut seen = HashSet::new();
         for level in &chain {
             let Some(Value::Mapping(mapping)) = level.get(DATA) else {
                 continue;
@@ -624,14 +646,15 @@ impl<'a> Resolver<'a> {
                 let Some(key) = scalar_text(key) else {
                     continue;
                 };
-                if !data.iter().any(|(seen, _)| *seen == key) {
+                if seen.insert(key.clone()) {
                     data.push((key, value));
                 }
             }
         }
         let mut custom = Vec::new();
+        let mut left = self.budget.clone();
         for (key, value) in data {
-            custom_fields(&key, value, &mut custom);
+            custom_fields(&key, value, &mut left, &mut custom)?;
         }
 
         // What the folders of the groups already say is not written again.
@@ -701,8 +724,6 @@ impl<'a> Resolver<'a> {
         for (index, group) in chain.iter().enumerate() {
             let parent = index.checked_sub(1).map(|above| chain[above].as_str());
             let name = folder_name(group, parent);
-            check_import_name(name)
-                .map_err(|error| format!("group {group} cannot be a folder: {error}"))?;
             // Folders are found ignoring case, as the file system does: one
             // that exists, or that another group of another spelling makes,
             // is used under its own spelling and keeps its settings.
@@ -741,6 +762,9 @@ impl<'a> Resolver<'a> {
                     owner == group
                 }
                 None => {
+                    check_import_name(name).map_err(|error| {
+                        format!("group {} cannot be a folder: {error}", cut(group, 80))
+                    })?;
                     self.known
                         .insert(key, (wanted.clone(), Some(group.clone())));
                     self.new_folders.push(wanted.clone());
@@ -758,7 +782,7 @@ impl<'a> Resolver<'a> {
             let group_platform = level
                 .and_then(|level| level.get(PLATFORM))
                 .and_then(scalar_text)
-                .map(|text| text.trim().to_string())
+                .map(|text| on_one_line(text.trim()))
                 .filter(|text| !text.is_empty());
             if (group_port.is_some() || group_platform.is_some())
                 && !self
@@ -788,9 +812,10 @@ impl<'a> Resolver<'a> {
     fn extended_groups(&mut self, own: &Level) -> Result<Vec<String>, String> {
         let named = group_names(own.get(GROUPS))?;
         let mut groups = Vec::new();
+        let mut seen = HashSet::new();
         let mut stack: Vec<String> = named.into_iter().rev().collect();
         while let Some(group) = stack.pop() {
-            if groups.contains(&group) {
+            if !seen.insert(group.clone()) {
                 continue;
             }
             groups.push(group.clone());
@@ -813,6 +838,26 @@ impl<'a> Resolver<'a> {
             }
         }
         Ok(groups)
+    }
+}
+
+/// Why a host is not imported.
+enum NoHost {
+    /// It fails by itself.
+    Reason(String),
+    /// Nothing is imported.
+    TooMuch(TooMuch),
+}
+
+impl From<String> for NoHost {
+    fn from(reason: String) -> Self {
+        Self::Reason(reason)
+    }
+}
+
+impl From<TooMuch> for NoHost {
+    fn from(all: TooMuch) -> Self {
+        Self::TooMuch(all)
     }
 }
 
@@ -962,10 +1007,10 @@ impl Place {
     fn entry(&self, key: Option<&str>, reason: &str) -> ReportEntry {
         ReportEntry {
             line: self.line,
-            name: match key {
+            name: cap_reason(&visible(&match key {
                 Some(key) => format!("{}: {key}", self.label),
                 None => self.label.clone(),
-            },
+            })),
             host: None,
             reason: Some(reason.into()),
         }
@@ -984,16 +1029,18 @@ fn level(
     let mut kept = Mapping::new();
     for (key, mut value) in mapping {
         let name = scalar_text(&key).unwrap_or_default();
-        if is_secret_name(&name) || is_vault(&value) {
+        // Only what a host gets: the rest is listed as a whole.
+        let shown = matches!(name.as_str(), PLATFORM | DATA | GROUPS);
+        if let Some(reason) = unfit(&name, &value, shown) {
             if !value.is_null() {
-                skipped.push(place.entry(Some(&name), PASSWORDS_SKIPPED));
+                skipped.push(place.entry(Some(&name), reason));
             }
             continue;
         }
-        let mut secrets = Vec::new();
-        remove_secrets(&mut value, &name, &mut secrets);
-        for path in secrets {
-            skipped.push(place.entry(Some(&path), PASSWORDS_SKIPPED));
+        let mut removed = Vec::new();
+        remove_unfit(&mut value, &name, shown, &mut removed);
+        for (path, reason) in removed {
+            skipped.push(place.entry(Some(&path), reason));
         }
         let reason = match name.as_str() {
             HOSTNAME | PORT | PLATFORM | DATA => None,
@@ -1013,23 +1060,28 @@ fn level(
     Level { mapping: kept }
 }
 
-/// Removes every key named like a secret from the mappings in `value` (at
-/// any depth, lists included), adding each one's dotted path (`path.key`)
-/// to `removed`, in file order.
-fn remove_secrets(value: &mut Value, path: &str, removed: &mut Vec<String>) {
+/// Removes what is [`unfit`] from the mappings and lists in `value`, at any
+/// depth, adding each one's dotted path (`path.key`) and why to `removed`, in
+/// file order.
+fn remove_unfit(
+    value: &mut Value,
+    path: &str,
+    shown: bool,
+    removed: &mut Vec<(String, &'static str)>,
+) {
     match value {
         Value::Mapping(mapping) => {
             let mut kept = Mapping::new();
             for (key, mut value) in std::mem::take(mapping) {
                 let name = scalar_text(&key).unwrap_or_default();
                 let here = format!("{path}.{name}");
-                if is_secret_name(&name) || is_vault(&value) {
+                if let Some(reason) = unfit(&name, &value, shown) {
                     if !value.is_null() {
-                        removed.push(here);
+                        removed.push((cap_reason(&here), reason));
                     }
                     continue;
                 }
-                remove_secrets(&mut value, &here, removed);
+                remove_unfit(&mut value, &here, shown, removed);
                 kept.insert(key, value);
             }
             *mapping = kept;
@@ -1038,18 +1090,43 @@ fn remove_secrets(value: &mut Value, path: &str, removed: &mut Vec<String>) {
             let mut kept = Vec::new();
             for (index, mut item) in std::mem::take(items).into_iter().enumerate() {
                 let here = format!("{path}.{index}");
-                if is_vault(&item) {
-                    removed.push(here);
+                if let Some(reason) = unfit("", &item, shown) {
+                    removed.push((cap_reason(&here), reason));
                     continue;
                 }
-                remove_secrets(&mut item, &here, removed);
+                remove_unfit(&mut item, &here, shown, removed);
                 kept.push(item);
             }
             *items = kept;
         }
-        Value::Tagged(tagged) => remove_secrets(&mut tagged.value, path, removed),
+        Value::Tagged(tagged) => remove_unfit(&mut tagged.value, path, shown, removed),
         _ => {}
     }
+}
+
+/// Why a value called `name` is never kept: a secret, or, when a host would
+/// get it (`shown`), a name or text that does not show as it is. The lines of
+/// a text are joined ([`on_one_line`]) where a host gets it.
+fn unfit(name: &str, value: &Value, shown: bool) -> Option<&'static str> {
+    if is_secret_name(name) || is_vault(value) || names_a_secret(value) {
+        return Some(PASSWORDS_SKIPPED);
+    }
+    let hides = |text: String| misleading(&on_one_line(&text));
+    let found = shown && (misleading(name) || scalar_text(value).is_some_and(hides));
+    found.then_some(HIDDEN_SKIPPED)
+}
+
+/// Whether a value is the text of a dictionary (or a list of them), as
+/// Ansible and JSON write one, with a key named like a secret.
+fn names_a_secret(value: &Value) -> bool {
+    let Value::String(text) = value else {
+        return false;
+    };
+    text.trim_start().starts_with(['{', '['])
+        && text
+            .split([',', '{', '}', '[', ']'])
+            .filter_map(|part| part.split_once(':'))
+            .any(|(key, _)| is_secret_name(key))
 }
 
 /// Whether a value is encrypted material of Ansible Vault (tagged `!vault`,
@@ -1071,13 +1148,13 @@ fn group_names(value: Option<&Value>) -> Result<Vec<String>, String> {
             .iter()
             .map(|item| {
                 scalar_text(item)
-                    .map(|name| name.trim().to_string())
+                    .map(|name| on_one_line(name.trim()))
                     .filter(|name| !name.is_empty())
                     .ok_or_else(not_names)
             })
             .collect(),
         Some(value) => scalar_text(value)
-            .map(|name| vec![name.trim().to_string()])
+            .map(|name| vec![on_one_line(name.trim())])
             .ok_or_else(not_names),
     }
 }
@@ -1101,35 +1178,47 @@ fn port(value: &Value) -> Result<u16, String> {
 }
 
 /// The custom fields a data entry gives: one per plain value, nested
-/// mappings as `key.child`.
-fn custom_fields(key: &str, value: &Value, out: &mut Vec<CustomField>) {
-    if let Some(text) = scalar_text(value) {
+/// mappings as `key.child`. They are counted in `budget` one by one, as the
+/// key of a mapping is copied into each.
+fn custom_fields(
+    key: &str,
+    value: &Value,
+    budget: &mut Budget,
+    out: &mut Vec<CustomField>,
+) -> Result<(), TooMuch> {
+    let mut add = |text: &str| {
         if !text.trim().is_empty() {
+            budget.take(VALUE + key.len() + text.len())?;
             out.push(CustomField::new(key, text));
         }
-        return;
+        Ok(())
+    };
+    if let Some(text) = scalar_text(value) {
+        return add(&on_one_line(&text));
     }
     match value {
-        Value::Tagged(tagged) => custom_fields(key, &tagged.value, out),
+        Value::Tagged(tagged) => return custom_fields(key, &tagged.value, budget, out),
         Value::Mapping(mapping) => {
             for (child, value) in mapping {
                 if let Some(child) = scalar_text(child) {
-                    custom_fields(&format!("{key}.{child}"), value, out);
+                    custom_fields(&format!("{key}.{child}"), value, budget, out)?;
                 }
             }
         }
         Value::Sequence(items) => {
-            let texts: Option<Vec<String>> = items.iter().map(scalar_text).collect();
+            let texts: Option<Vec<String>> = items
+                .iter()
+                .map(|item| scalar_text(item).map(|text| on_one_line(&text)))
+                .collect();
             let text = match texts {
                 Some(values) => values.join(", "),
                 None => serde_json::to_string(&without_marks(value))
                     .unwrap_or_else(|_| yaml_text(value)),
             };
-            if !text.trim().is_empty() {
-                out.push(CustomField::new(key, text));
-            }
+            return add(&text);
         }
         // Null: every other plain value has a text.
         _ => {}
     }
+    Ok(())
 }

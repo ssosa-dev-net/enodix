@@ -356,6 +356,13 @@ pub(crate) fn settings_from_text(
 
 /// Checks a host or folder name an import would create.
 pub(crate) fn check_import_name(name: &str) -> Result<&str, String> {
+    // It would look like the name of another host or folder.
+    if crate::names::misleading(name.trim()) {
+        return Err(format!(
+            "the name {} has an invisible or control character in it",
+            crate::names::visible(name)
+        ));
+    }
     check_name(name).map_err(|error| error.to_string())
 }
 

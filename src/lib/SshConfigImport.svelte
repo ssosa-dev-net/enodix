@@ -2,6 +2,7 @@
   // The OpenSSH config import, in its tab (#26; one at a time, as the
   // shell keeps one previewed file): file, preview, report. The tree stays
   // in view beside it and updates when the import writes.
+  import FolderGives from "./FolderGives.svelte";
   import { giveToView } from "./keys";
   import { ImportState } from "./importState.svelte";
   import "./importView.css";
@@ -202,6 +203,7 @@
             {/each}
           </select>
         </label>
+        <FolderGives folder={flow.target} several />
         <p class="note">
           Each name on a <code>Host</code> line without a wildcard becomes a
           host, with its values worked out as <code>ssh</code> does: HostName is the

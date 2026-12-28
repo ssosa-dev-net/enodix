@@ -94,12 +94,15 @@ pub fn carry(
         let mut files = Vec::new();
         // Until the files are where the logs are, and the record says so.
         let mut moving = None;
-        let result = move_files(&from, &to, &logs_root, &mut files, || {
-            let logs = sessions.map(|sessions| sessions.manager.move_logs(&from, &to));
-            moving
-                .insert(logs)
-                .as_ref()
-                .is_some_and(|logs| !logs.is_empty())
+        let unlinked = logs.check_links(&from).and_then(|()| logs.check_links(&to));
+        let result = unlinked.map_err(|error| error.to_string()).and_then(|()| {
+            move_files(&from, &to, &logs_root, &mut files, || {
+                let logs = sessions.map(|sessions| sessions.manager.move_logs(&from, &to));
+                moving
+                    .insert(logs)
+                    .as_ref()
+                    .is_some_and(|logs| !logs.is_empty())
+            })
         });
         // So that the check looks for them where they are now (#154).
         logs.record_moves(&from, &was, &to, &files);

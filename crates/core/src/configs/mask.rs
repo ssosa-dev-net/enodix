@@ -66,6 +66,11 @@ const SECRET: &str = "\u{F8FE}";
 /// it may only start with.
 const VALUE: &str = r#"(?:"[^"]*"|'[^']*'|[^\s;{]+|[;{][^\s;}]\S*)"#;
 
+/// A value for a rule after which the line is not looked at ([`After::Any`]):
+/// what is quoted, or a word with all that is in it, but for the marks that
+/// end a setting.
+const WHOLE_VALUE: &str = r#"(?:"[^"]*"|'[^']*'|\S*[^\s;{}])"#;
+
 /// What the platforms print between a keyword and its secret: a type (`0`,
 /// `5`, `7`, `8a`, `9`, `sha512`, [`is_type`]) or a word that describes
 /// the secret ([`DESCRIBING`]). None, one or more, always followed by the
@@ -434,23 +439,40 @@ fn is_password_setting(line: &str) -> bool {
         .is_match(line)
 }
 
-/// The rules.
-fn rules() -> &'static [Rule] {
-    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let (v, t, named) = (VALUE, TYPES, NAMED_VALUE);
-        let make = |pattern: String, only: fn(&str) -> bool, after: After| Rule {
+impl Rule {
+    fn new(pattern: String, only: fn(&str) -> bool, after: After) -> Self {
+        Self {
             pattern: Regex::new(&pattern).expect("a masking rule is a valid pattern"),
             only,
             after,
-        };
-        let rule = |pattern, only| make(pattern, only, After::Known);
-        let whole = |pattern| make(pattern, always, After::Any);
+        }
+    }
+
+    /// One whose secret is whole, on any line.
+    fn whole(pattern: String) -> Self {
+        Self::new(pattern, always, After::Any)
+    }
+
+    /// A login in a URL: `ftp://user:pass@host/`, up to the last `@`, since
+    /// the password may hold one. The user may be empty.
+    fn url_login() -> Self {
+        Self::whole(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)(\S+)(@)".to_string())
+    }
+}
+
+/// The rules for `name=value`, and those for a place whose secret only its
+/// name tells ([`place`]). They come before the [`rules`].
+fn named_rules() -> &'static [Rule] {
+    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let named = NAMED_VALUE;
+        let (make, whole) = (Rule::new, Rule::whole);
         vec![
             // A RouterOS container's environment: before `name=value`, which
             // may mask a part of its value.
             whole(format!(
-                r"(?i)(^{}(?:.*?\s)?value=)({named})", place::CONTAINER_ENV
+                r"(?i)(^{}(?:.*?\s)?value=)({named})",
+                place::CONTAINER_ENV
             )),
             // `name = value`, as a settings file has it: the rest of the
             // line. `name=value` (RouterOS `password=x`,
@@ -458,9 +480,7 @@ fn rules() -> &'static [Rule] {
             whole(format!(
                 r"(?i)((?:^|[\s,;?&(])[\w.-]*{NAMED}(?:\s+=\s*|=\s+))(\S.*)"
             )),
-            whole(format!(
-                r"(?i)((?:^|[\s,;?&(])[\w.-]*{NAMED}=)({named})"
-            )),
+            whole(format!(r"(?i)((?:^|[\s,;?&(])[\w.-]*{NAMED}=)({named})")),
             make(
                 format!(r"(?i)((?:^|\s)(?:[\w-]+\.)*{ROUTEROS_NAMED}=)({named})"),
                 is_no_container_env,
@@ -469,14 +489,29 @@ fn rules() -> &'static [Rule] {
             // What only the line's place tells (`mask/place.rs`): RouterOS
             // `/snmp community` `name=x`, FortiOS `set name "x"`, ZeroTier.
             whole(format!(
-                r"(?i)(^{}(?:.*?\s)?name=)({named})", place::COMMUNITY_NAME
+                r"(?i)(^{}(?:.*?\s)?name=)({named})",
+                place::COMMUNITY_NAME
             )),
             whole(format!(
-                r"(?i)(^{}\s*set\s+name\s+)(\S.*)", place::COMMUNITY_NAME
+                r"(?i)(^{}\s*set\s+name\s+)(\S.*)",
+                place::COMMUNITY_NAME
             )),
             whole(format!(
-                r"(?i)(^{}(?:.*?\s)?identity=)({named})", place::ZEROTIER
+                r"(?i)(^{}(?:.*?\s)?identity=)({named})",
+                place::ZEROTIER
             )),
+        ]
+    })
+}
+
+/// The other rules.
+fn rules() -> &'static [Rule] {
+    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let (v, w, t) = (VALUE, WHOLE_VALUE, TYPES);
+        let (make, whole) = (Rule::new, Rule::whole);
+        let rule = |pattern, only| make(pattern, only, After::Known);
+        vec![
             // SONiC's `config_db.json`, and what NVUE prints as YAML.
             whole(r#"(?i)("(?:[\w-]*[_-])?(?:password|password_hashed|passwd|passkey|secret|passphrase|cak|psk|community|bindpw|(?:authentication|md5|auth|private)[_-]key)"\s*:\s*)("(?:[^"\\]|\\.)*")"#.to_string()),
             whole(r"(?i)(^\s*(?:- )?(?:[\w-]+-)?(?:password|passwd|passphrase|secret|md5-key|auth-(?:md5|sha\d*)|encrypt-(?:aes|des)\d*):\s+)(\S.*)".to_string()),
@@ -500,14 +535,14 @@ fn rules() -> &'static [Rule] {
             whole(r"(?i)()(\bgrub\.pbkdf2\.\S+)".to_string()),
             whole(r"(?i)(\bpassword-hash\s+)([^\s*!]\S*)".to_string()),
             whole(format!(
-                r"(?i)(\b(?:auth|privacy)-pass-phrase(?:-hashed)?\s+)({v})"
+                r"(?i)(\b(?:auth|privacy)-pass-phrase(?:-hashed)?\s+)({w})"
             )),
             // NVUE `auth-sha x encrypt-aes x`.
             whole(format!(
-                r"(?i)(\ssnmp-server\s.*?\sauth-(?:md5|sha\d*)\s+)({v})"
+                r"(?i)(\ssnmp-server\s.*?\sauth-(?:md5|sha\d*)\s+)({w})"
             )),
             whole(format!(
-                r"(?i)(\ssnmp-server\s.*?\sencrypt-(?:aes|des)\d*\s+)({v})"
+                r"(?i)(\ssnmp-server\s.*?\sencrypt-(?:aes|des)\d*\s+)({w})"
             )),
             // VyOS `set ... otp key 'x'`.
             make(
@@ -639,7 +674,7 @@ fn rules() -> &'static [Rule] {
                     .to_string(),
             ),
             whole(format!(
-                r"(?i)(^\s*set\s+service\s+monitoring\s+telegraf\s.*?\sauthentication\s+token\s+)({v})"
+                r"(?i)(^\s*set\s+service\s+monitoring\s+telegraf\s.*?\sauthentication\s+token\s+)({w})"
             )),
             // VRP `mpls rsvp-te authentication plain x`.
             rule(
@@ -724,7 +759,13 @@ fn rules() -> &'static [Rule] {
             ),
             // Junos `set snmp trap-group x targets 10.0.0.1`: the name is the
             // community its traps are sent with.
-            whole(format!(r"(?i)(\bsnmp\s+trap-group\s+)({v})")),
+            whole(format!(r"(?i)(\bsnmp\s+trap-group\s+)({w})")),
+            // Junos `snmp proxy p version-v2c snmp-community x`, IOS and NX-OS
+            // `rmon event 1 log trap x description y owner z`.
+            whole(format!(r"(?i)(\bsnmp-community\s+)({w})")),
+            whole(format!(
+                r"(?i)(\brmon\s+event\s+\d+\s+(?:log\s+)?trap\s+)({w})"
+            )),
             // `snmp-server host 10.0.0.1 [vrf X] [traps|informs] [version 2c] x`
             // (a version 3 host names a user: left alone).
             rule(
@@ -889,9 +930,7 @@ fn rules() -> &'static [Rule] {
                 ),
                 always,
             ),
-            // A login in a URL: `ftp://user:pass@host/`, up to the last `@`,
-            // since the password may hold one.
-            whole(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)(\S+)(@)".to_string()),
+            Rule::url_login(),
             // The same without a URL: IOS `mail-server user:pass@host`, EEM
             // `mail server "user:pass@host"` and the variable that holds it.
             // The user may be an address itself.
@@ -1175,8 +1214,13 @@ fn mask_line(line: &str) -> (String, bool) {
     if is_password_setting(line) {
         return (line.to_string(), false);
     }
+    masked_by(line, named_rules().iter().chain(rules()))
+}
+
+/// `line` with what `rules` find masked, as [`mask_line`] says it.
+fn masked_by<'r>(line: &str, rules: impl Iterator<Item = &'r Rule>) -> (String, bool) {
     let mut text = line.to_string();
-    for rule in rules() {
+    for rule in rules {
         if !(rule.only)(&text) {
             continue;
         }
@@ -1199,6 +1243,51 @@ fn mask_line(line: &str) -> (String, bool) {
         text = rule.pattern.replace_all(&text, keep).into_owned();
     }
     mask_rest(&text)
+}
+
+/// A line of a configuration in JSON whose names are commands, as EOS prints
+/// it (`"shared-key 7 x": null`, `"interface Ethernet1": {`): each command
+/// masked as the line it is, and the rest as any line. `None` for another
+/// line.
+fn mask_commands_in_json(line: &str) -> Option<(String, bool)> {
+    static COMMAND: OnceLock<Regex> = OnceLock::new();
+    let command = COMMAND.get_or_init(|| {
+        Regex::new(
+            r#"(?x) "( (?:[^"\\]|\\.)* )" \s*:\s* (?:null\b|\{)
+            | ^\s* "( (?:[^"\\]|\\.)* )" \s*,?\s*$"#,
+        )
+        .expect("a valid pattern")
+    });
+    let both = |text: &str| {
+        if is_free_text(text) {
+            return (text.to_string(), false);
+        }
+        let (masked, flagged) = mask_line(text);
+        match check_line(&masked) {
+            Some(checked) => (checked, true),
+            None => (masked, flagged),
+        }
+    };
+    let (mut out, mut flagged, mut at) = (String::with_capacity(line.len()), false, 0);
+    for found in command.captures_iter(line) {
+        let text = found.get(1).or(found.get(2)).expect("one of the two");
+        // One word is a name as any JSON has it.
+        if !text.as_str().trim().contains(char::is_whitespace) {
+            continue;
+        }
+        for part in [&line[at..text.start()], text.as_str()] {
+            let (part, seen) = both(part);
+            out.push_str(&part);
+            flagged |= seen;
+        }
+        at = text.end();
+    }
+    if at == 0 {
+        return None;
+    }
+    let (rest, seen) = both(&line[at..]);
+    out.push_str(&rest);
+    Some((out, flagged | seen))
 }
 
 /// `text` with the rest of the line after its secrets looked at
@@ -1279,6 +1368,7 @@ fn names(word: &str, words: &[&str], snmp: bool) -> Names {
         "community" if snmp => Names::Secret,
         "authentication" if is_interface_authentication(words) => Names::Authentication,
         "server-key"
+        | "snmp-community"
         | "pre-shared-key"
         | "hello-authentication"
         | "passwd"
@@ -1572,6 +1662,14 @@ impl Output<'_> {
         // The rules and the check read what `before` says as the line's
         // own first word; it holds no secret, so it comes off unchanged.
         let before = self.places.of(line);
+        if before.is_empty() {
+            if let Some((mut text, flagged)) = mask_commands_in_json(line) {
+                if let Some(extra) = &self.rules.extra {
+                    text = mask_extra(&text, extra);
+                }
+                return (text, flagged);
+            }
+        }
         let free = is_free_text(line);
         let (mut text, mut flagged) = if free {
             (line.to_string(), false)
@@ -1796,6 +1894,46 @@ fn masked_lines<'r>(text: &str, rules: &'r MaskRules) -> Output<'r> {
 /// ([`mask_config`] with no platform rules).
 pub fn mask_secrets(text: &str) -> String {
     mask_config(text, &MaskRules::default()).text
+}
+
+/// Masks lines as they are typed, one after another: what a line holds may
+/// only be told by the mode or menu an earlier one entered.
+#[derive(Default)]
+pub(crate) struct TypedLines {
+    places: place::Places,
+}
+
+impl TypedLines {
+    /// `line`, typed at `prompt`, with the secrets masked that its place
+    /// tells and, of a RouterOS command (`routeros`), those it gives as
+    /// `name=value` or in a URL. All others are [`mask_secrets`]'s.
+    pub(crate) fn mask(&mut self, prompt: &str, line: &str, routeros: bool) -> String {
+        static URL: OnceLock<Rule> = OnceLock::new();
+        let before = self.places.of_typed(prompt, line);
+        let placed = format!("{before}{line}");
+        let masked = if routeros {
+            let url = URL.get_or_init(Rule::url_login);
+            masked_by(&placed, named_rules().iter().chain([url])).0
+        } else if before.is_empty() {
+            return line.to_string();
+        } else {
+            let masked = mask_line(&placed).0;
+            check_line(&masked).unwrap_or(masked)
+        };
+        without(before, masked)
+    }
+}
+
+/// Whether `line` begins a key or certificate in PEM (`-----BEGIN ...`) that
+/// it does not end.
+pub(crate) fn begins_block(line: &str) -> bool {
+    let last = pem_begin().find_iter(line).last();
+    last.is_some_and(|begin| !pem_end().is_match(&line[begin.end()..]))
+}
+
+/// Where in `line` the mark stands that ends such a block.
+pub(crate) fn block_end(line: &str) -> Option<usize> {
+    pem_end().find(line).map(|end| end.start())
 }
 
 #[cfg(test)]

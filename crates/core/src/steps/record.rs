@@ -47,7 +47,9 @@
 //!   ...`, `snmp-server community ...`, `pre-shared-key ...`, a pasted
 //!   configuration, a line recalled from history) is masked as the
 //!   configuration backups mask secrets ([`crate::configs::mask_secrets`]),
-//!   and a wider net: the value after `key`, `community`, `md5` or `sha`.
+//!   those too that only the mode or menu entered before tells (a FortiOS
+//!   community's `set name`), and a wider net: the value after `key`,
+//!   `community`, `md5` or `sha`.
 //!   After `password`, `passwd`, `secret` or `psksecret` every word to the
 //!   end of the line is masked, but for the type and qualifier words before
 //!   the value (`5`, `cipher`, `irreversible-cipher`, `level 15` ...) and
@@ -57,8 +59,12 @@
 //!   RouterOS command, one on a menu such as `/ip`, only that form counts,
 //!   and on a menu of secrets such as `/snmp community` or `/ppp secret`
 //!   its `name=` too). `password= value` and flags (`-p value`,
-//!   `--password value`) mask the next word. A type word that is the last
-//!   word on the line is the value (`password plain`).
+//!   `--password value`) mask the next word, `-pvalue` its rest after a
+//!   command that takes a password so ([`ATTACHED_PASSWORD`]). A type word
+//!   that is the last word on the line is the value (`password plain`).
+//!   The lines of a key or certificate between its `-----BEGIN` and
+//!   `-----END` marks are secret, and so is any line that is nothing but a
+//!   long piece of one ([`is_key_text`]).
 //!   A line that ends inside such a value makes every line typed next at
 //!   a `>` continuation prompt secret too, until a line is typed at
 //!   another prompt (such as the one the value was typed at). Each value
@@ -90,7 +96,7 @@ use tokio::sync::Notify;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{prompt_end, Answer, Step, Steps, Wait, MAX_PATTERN_CHARS};
-use crate::configs::{mask_secrets, MASK};
+use crate::configs::{begins_block, block_end, mask_secrets, TypedLines, MASK};
 use crate::layout::InputOrigin;
 use crate::logging::PlainText;
 use crate::platform::PlatformDefinition;
@@ -165,6 +171,22 @@ const SECRET_QUALIFIERS: &[&str] = &[
     "sha512",
     "scrypt",
 ];
+/// Commands that take a password attached to `-p` (`mysql -pvalue`).
+const ATTACHED_PASSWORD: &[&str] = &[
+    "mysql",
+    "mysqladmin",
+    "mysqldump",
+    "mysqlimport",
+    "mariadb",
+    "mariadb-admin",
+    "mariadb-dump",
+    "sshpass",
+];
+/// The longest number after `key`, `md5` or `sha` that is taken for an id
+/// or a size, not for the secret.
+const ID_DIGITS: usize = 5;
+/// The least length of a line that is taken for a piece of a key.
+const KEY_TEXT: usize = 40;
 /// Words that end a [`SECRET_WORDS`] value: the rest of the line is not
 /// part of it (`username a password x role network-admin`).
 const AFTER_SECRET: &[&str] = &["role", "privilege"];
@@ -323,6 +345,10 @@ struct Recorder {
     /// Every line typed next at a `>` continuation prompt goes on with it,
     /// until a line is typed at another prompt (that one, say).
     open_secret: Option<String>,
+    /// The lines of a key or certificate are being typed.
+    in_block: bool,
+    /// What the lines typed so far say of the next one.
+    lines: TypedLines,
     notes: Vec<String>,
 }
 
@@ -350,6 +376,8 @@ impl Recorder {
             inline: 0,
             last: None,
             open_secret: None,
+            in_block: false,
+            lines: TypedLines::default(),
             notes: Vec::new(),
         }
     }
@@ -466,9 +494,11 @@ impl Recorder {
         let continued = opening.as_deref().is_some_and(|opening| {
             before.trim_end().ends_with('>') && before.trim() != opening.trim()
         });
+        let key_text = self.is_in_block(&typed, echoed.as_deref(), &before, line.ahead);
         // What goes in the draft: the text, or `None` for a secret.
         let text: Option<Zeroizing<String>> = if asked_secret
             || (continued && !typed.is_empty())
+            || key_text
             || (line.ahead && !typed.is_empty())
         {
             None
@@ -490,7 +520,7 @@ impl Recorder {
         };
         let send = match text {
             Some(text) => {
-                let (send, masked) = self.mask(&text);
+                let (send, masked) = self.mask(&before, &text);
                 if self.open_secret.is_some() {
                     self.open_secret = Some(before.clone());
                 }
@@ -508,7 +538,16 @@ impl Recorder {
                 send
             }
             None => {
-                if continued {
+                if key_text {
+                    let note = "The lines of a key or a certificate were recorded as {{secret}}, \
+                                not as typed. Check the draft.";
+                    if !self.notes.iter().any(|kept| kept == note) {
+                        self.notes.push(note.to_string());
+                    }
+                    self.inline += 1;
+                    let name = self.new_name(format!("\0inline {}", self.inline), "secret");
+                    format!("{{{{{name}}}}}")
+                } else if continued {
                     self.notes.push(format!(
                         "{place}: the line went on with a value after a word such as password \
                          or secret on a line before, and was recorded as {{{{secret}}}}. \
@@ -544,10 +583,46 @@ impl Recorder {
         }
     }
 
-    /// `text` with the secrets inside it replaced by new placeholders, and
-    /// how many there were.
-    fn mask(&mut self, text: &str) -> (String, usize) {
-        let (masked, open) = mask_text(text, Rules::of(text));
+    /// Whether the line typed at `before` is text of a key or certificate;
+    /// `echoed` is what the device showed of it. Keeps whether the next one
+    /// may be.
+    fn is_in_block(
+        &mut self,
+        typed: &str,
+        echoed: Option<&String>,
+        before: &str,
+        ahead: bool,
+    ) -> bool {
+        let echoed = echoed.map_or("", String::as_str);
+        let is = |test: &dyn Fn(&str) -> bool| test(typed) || test(echoed);
+        if is(&begins_block) {
+            self.in_block = true;
+            return false;
+        }
+        let one_word = !typed.contains(char::is_whitespace);
+        if !self.in_block {
+            return is(&is_key_text);
+        }
+        if is(&|line| block_end(line).is_some()) {
+            self.in_block = false;
+            // The mark alone says nothing.
+            return !is(&|line| block_end(line) == Some(0));
+        }
+        // It was given up: a command at the device's prompt again.
+        let at_prompt = !before.trim().is_empty() && self.patterns.is_prompt(before);
+        if at_prompt && !ahead && before.trim() != ">" && !one_word {
+            self.in_block = false;
+            return false;
+        }
+        !typed.is_empty() || !echoed.is_empty()
+    }
+
+    /// `text`, typed at `before`, with the secrets inside it replaced by new
+    /// placeholders, and how many there were.
+    fn mask(&mut self, before: &str, text: &str) -> (String, usize) {
+        let rules = Rules::of(text);
+        let placed = Zeroizing::new(self.lines.mask(before, text, rules.routeros));
+        let (masked, open) = mask_text(&placed, rules);
         self.open_secret = open.then(String::new);
         let mut out = String::new();
         let mut count = 0;
@@ -761,6 +836,8 @@ struct Rules {
     /// A RouterOS command on a menu of secrets (`/snmp community`, `/ppp
     /// secret`, `/ip ipsec ... secret`): its `name=` is a secret too.
     name_too: bool,
+    /// One of [`ATTACHED_PASSWORD`] is on the line.
+    attached: bool,
 }
 
 impl Rules {
@@ -771,7 +848,15 @@ impl Rules {
                 let lower = word.as_str().to_ascii_lowercase();
                 lower == "community" || lower == "secret"
             });
-        Self { routeros, name_too }
+        let attached = text.split_whitespace().any(|word| {
+            let command = word.rsplit('/').next().unwrap_or(word);
+            ATTACHED_PASSWORD.contains(&command)
+        });
+        Self {
+            routeros,
+            name_too,
+            attached,
+        }
     }
 }
 
@@ -826,8 +911,8 @@ enum SecretWord {
     Bare,
     /// `-p value`, `--password value`: the next word.
     Flag,
-    /// `password=value` (the value from this byte; when it is empty, the
-    /// next word).
+    /// `password=value`, `-pvalue` (the value from this byte; when it is
+    /// empty, the next word).
     Equals(usize),
 }
 
@@ -961,6 +1046,9 @@ fn secret_word(word: &str, rules: Rules) -> Option<SecretWord> {
     {
         return Some(SecretWord::Flag);
     }
+    if rules.attached && word.starts_with("-p") {
+        return Some(SecretWord::Equals(2));
+    }
     let (name, _) = lower.split_once('=')?;
     let secret = SECRET_WORDS
         .iter()
@@ -981,11 +1069,19 @@ fn keyword_masked(text: &str, rules: Rules) -> Zeroizing<String> {
         secret_after()
             .replace_all(&masked, |found: &Captures| {
                 let value = found[2].to_ascii_lowercase();
+                let is_number =
+                    |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+                let community = found[1]
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("community");
                 let kept = value == MASK.to_ascii_lowercase()
                     || NOT_SECRET_AFTER.contains(&value.as_str())
-                    || value
-                        .split(':')
-                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+                    || if community {
+                        value.split(':').all(is_number)
+                    } else {
+                        is_number(&value) && value.len() <= ID_DIGITS
+                    };
                 if kept {
                     found[0].to_string()
                 } else {
@@ -994,6 +1090,19 @@ fn keyword_masked(text: &str, rules: Rules) -> Zeroizing<String> {
             })
             .into_owned(),
     )
+}
+
+/// Whether `line` is nothing but a long piece of base64, as a key is
+/// written.
+fn is_key_text(line: &str) -> bool {
+    let has = |test: fn(&u8) -> bool| line.as_bytes().iter().any(test);
+    line.len() >= KEY_TEXT
+        && line
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        && has(u8::is_ascii_uppercase)
+        && has(u8::is_ascii_lowercase)
+        && has(u8::is_ascii_digit)
 }
 
 fn word_pattern() -> &'static Regex {

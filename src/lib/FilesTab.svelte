@@ -302,6 +302,9 @@
     skipped?: Skipped[];
     /** How many were left out in all (`skipped` holds the first few). */
     skippedCount?: number;
+    /** Hidden files and folders of a folder download, and how many. */
+    hidden?: string[];
+    hiddenCount?: number;
     /** A plan to drop when the answer is no. */
     plan?: number;
   } | null>(null);
@@ -893,6 +896,8 @@
       always: true,
       skipped: plan.skipped,
       skippedCount: plan.skippedCount,
+      hidden: plan.hidden,
+      hiddenCount: plan.hiddenCount,
       plan: plan.id,
       run: () => void runFolder(plan, short !== null),
     });
@@ -2642,6 +2647,22 @@
         <h3 id="files-transfer-title">{question.title}</h3>
         {#if question.detail}
           <p data-files-transfer-detail>{question.detail}</p>
+        {/if}
+        {#if question.hidden && question.hidden.length > 0}
+          <p>
+            Hidden files and folders come too. Programs may read their settings
+            from them:
+          </p>
+          <ul class="replaced" data-files-folder-hidden>
+            {#each question.hidden.slice(0, 8) as path, at (at)}
+              <li>{path}</li>
+            {/each}
+            {#if (question.hiddenCount ?? question.hidden.length) > 8}
+              <li>
+                and {(question.hiddenCount ?? question.hidden.length) - 8} more
+              </li>
+            {/if}
+          </ul>
         {/if}
         {#if question.skipped && question.skipped.length > 0}
           <p data-files-folder-left-out>

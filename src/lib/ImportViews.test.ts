@@ -118,6 +118,7 @@ function answers(shell: FakeShell, { command, rows, profiles }: Kind) {
     skippedColumns: [],
     included: [],
     newFolders: [],
+    folderSettings: [],
     proposedProfiles: profiles
       ? [
           {
@@ -314,9 +315,40 @@ test("the preview of an inventory says that a host is reached by telnet", async 
     hosts: [created("r1", "telnet"), created("r2", null)],
     skipped: [],
     newFolders: [],
+    folderSettings: [],
   }));
   open(kind);
   await toPreview(kind);
   const said = document.body.textContent!;
   expect(said.match(/Protocol: telnet \(not encrypted\)/g)).toHaveLength(1);
+});
+
+test("the preview of a Nornir import says what port a new folder gives", async () => {
+  const shell = fakeShell();
+  const kind = KINDS.find(({ marker }) => marker === "nornir")!;
+  answers(shell, kind);
+  const created = (name: string, folder: string) => ({
+    ...row(1, name, { kind: "create", id: `${folder}/${name}.yaml` }),
+    host: {
+      folder,
+      settings: { protocol: null, port: null },
+      fields: [],
+      tags: [],
+      custom: [],
+    },
+  });
+  shell.answer("nornir_import_preview", () => ({
+    hosts: [created("r1", "Lab/Core"), created("r2", "Lab2")],
+    skipped: [],
+    newFolders: ["Lab", "Lab/Core", "Lab2"],
+    folderSettings: [["Lab", { port: 2222, platform: "ios" }]],
+  }));
+  open(kind);
+  await toPreview(kind);
+  expect(one("[data-preview-folders]")!.textContent).toContain(
+    "Lab (Port: 2222, Platform: ios), Lab/Core, Lab2",
+  );
+  const row1 = one("[data-preview-host=r1]")!.textContent;
+  expect(row1).toContain("Port: 2222 (from Lab)");
+  expect(one("[data-preview-host=r2]")!.textContent).not.toContain("Port");
 });

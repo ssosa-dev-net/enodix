@@ -255,6 +255,10 @@ it does not:
   **Go on anyway if a host refuses the password** to do so from the start.
   A device that refuses a password after another one accepted it in the same
   run fails alone, without any of this.
+- **One device can hold the others up.** The app cannot tell a wrong password
+  from a device that refuses a right one, and it does not risk your account to
+  find out: the devices with that password, and a schedule's later runs on
+  them, wait until you go on or a device accepts it.
 - **Nothing after Cancel.** Once you cancel a job, none of its devices is sent
   a password any more, whether it waited for another one or not.
 
@@ -436,7 +440,9 @@ From a run you can:
   searching the text for it, so an answer such as `1`, `a` or `show` cannot
   turn ordinary output into asterisks. What a command prints is the device's
   and stays as it was, an answer in it included. The echo is recognised even if the device shows its blanks differently
-  or wraps it over several lines; a device that does not echo shows
+  or wraps it over several lines, if a log message breaks it, and if the device
+  scrolls a long line sideways. While a snippet's [steps](snippets.md) run, an
+  answer is hidden wherever it shows, also broken over two lines. A device that does not echo shows
   nothing to hide, and its output is left as it is.
 - **Delete…**: remove the run from disk.
 
@@ -621,7 +627,9 @@ files. Until you say yes, the app does not even look whether the file is there.
 
 - Your yes covers exactly that, on this computer. If the job's path,
   destination, hosts (another folder, filter or host) or overwrite changes, or
-  the folder or host it runs on gets another name, the app asks again.
+  the folder or host it runs on gets another name, the app asks again. A path
+  with variables is covered as it is written: the pre-flight shows what it
+  is for each host, and it changes with the host's fields.
 - A job you save yourself needs no question here. The others who use the
   workspace are asked on their computers.
 - `enodix-cli run` and a schedule cannot ask: they refuse the job until you

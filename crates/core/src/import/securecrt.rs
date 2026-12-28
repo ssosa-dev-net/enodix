@@ -30,8 +30,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::sessions::{capped, decode_text, description, source_of, unreadable, Session};
-use super::{read_capped, read_found, read_reason};
+use super::sessions::{
+    capped, decode_text, description, place_held, source_of, unreadable, Session,
+};
+use super::{read_capped, read_found, read_reason, Budget, TooMuch};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
 use crate::workspace::Settings;
@@ -61,6 +63,8 @@ pub enum SecureCrtError {
         "the Sessions folder holds more than {MAX_FILES} session files: import a smaller folder"
     )]
     TooMany,
+    #[error("the file cannot be imported: {0}")]
+    TooMuch(#[from] TooMuch),
 }
 
 /// The sessions of a SecureCRT export or `Sessions` folder.
@@ -92,7 +96,7 @@ impl SecureCrt {
             .ok_or(SecureCrtError::NoSessions)?;
         let mut out = Vec::new();
         let mut path = Vec::new();
-        walk(sessions, &mut path, &mut out);
+        walk(sessions, &mut path, &mut out, &mut Budget::default())?;
         Ok(Self { sessions: out })
     }
 
@@ -512,7 +516,7 @@ fn unescape(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let Some(semi) = rest.find(';').filter(|semi| *semi <= 10) else {
+        let Some(semi) = rest.bytes().take(11).position(|byte| byte == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -553,22 +557,29 @@ fn is_session(key: &Key) -> bool {
         .any(|name| key.raw.values.contains_key(*name))
 }
 
-fn walk(folder: &Key, path: &mut Vec<String>, out: &mut Vec<Session>) {
+fn walk(
+    folder: &Key,
+    path: &mut Vec<String>,
+    out: &mut Vec<Session>,
+    budget: &mut Budget,
+) -> Result<(), TooMuch> {
     for key in &folder.keys {
         // The session SecureCRT's others start from, at the top.
         if path.is_empty() && key.name.eq_ignore_ascii_case("Default") {
             continue;
         }
         if is_session(key) {
+            budget.take(place_held(path, &key.name))?;
             let mut session = map_session(&key.raw, path.clone(), key.name.clone(), None);
             session.source = source_of(path, &key.name);
             out.push(session);
         } else if !key.keys.is_empty() {
             path.push(key.name.clone());
-            walk(key, path, out);
+            walk(key, path, out, budget)?;
             path.pop();
         }
     }
+    Ok(())
 }
 
 // --- The mapping --------------------------------------------------------------

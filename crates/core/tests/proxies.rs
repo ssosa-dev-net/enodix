@@ -671,6 +671,9 @@ fn the_setting_is_checked_and_a_login_in_it_is_refused() {
         "http://proxy:3128/path",
         "socks5://2001:db8::1:1080",
         "socks5://[nonsense]:1080",
+        "socks5://pr\u{43e}xy:1080",
+        "socks5://proxy\u{202e}:1080",
+        "http://pro\u{1b}xy:3128",
     ] {
         assert!(ProxySetting::parse(bad).is_err(), "{bad} was taken");
     }

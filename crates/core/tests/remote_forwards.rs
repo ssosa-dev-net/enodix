@@ -115,6 +115,7 @@ async fn the_question_shows_exactly_where_the_device_listens_and_what_it_reaches
             name: "r1".into(),
             host: "127.0.0.1".into(),
             port: server.port(),
+            through: Vec::new(),
             forward: "web".into(),
             spec: "R 8080:127.0.0.1:3000".into(),
             kind: ForwardQuestionKind::Remote,
@@ -462,6 +463,28 @@ async fn always_open_is_remembered_for_that_forward_of_that_host() {
     let (_id, mut events) = open_host(&again, &lab);
     let question = first_question(&mut events).await;
     assert_eq!(question.to_port, 9999);
+
+    // So does the same one on another way to the host.
+    for (file, text) in [
+        ("bastion.yaml", host(&server, "frr", "")),
+        (
+            "r1.yaml",
+            host(
+                &server,
+                "frr",
+                &format!(
+                    "jump_host: bastion.yaml\nforwards:\n  web: R 8080:{}\n",
+                    service.port()
+                ),
+            ),
+        ),
+    ] {
+        std::fs::write(lab.workspace.root().join(file), text).unwrap();
+    }
+    lab.reload();
+    let (_id, mut events) = open_host(&again, &lab);
+    let question = first_question(&mut events).await;
+    assert_eq!(question.through, [format!("127.0.0.1:{}", server.port())]);
 }
 
 #[tokio::test]

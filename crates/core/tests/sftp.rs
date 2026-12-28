@@ -338,6 +338,26 @@ async fn a_device_that_accepts_the_subsystem_and_closes_at_once_has_no_sftp() {
     );
 }
 
+/// The start of SFTP has the stall limit too, and a device that is only
+/// silent is not said to have no SFTP.
+#[tokio::test]
+async fn a_device_that_accepts_the_subsystem_and_says_nothing_is_given_up() {
+    let server = TestSshServer::start().await;
+    server.start_no_sftp();
+    let mut target = server.target();
+    target.connect_timeout = std::time::Duration::from_secs(1);
+    let connection = FileConnection::open_unattended(target, known_hosts())
+        .await
+        .unwrap();
+    let started = tokio::time::timeout(WAIT, connection.start_sftp())
+        .await
+        .expect("given up in time");
+    match started {
+        Err(StartError::Connection(why)) => assert!(why.contains("3 s"), "{why}"),
+        other => panic!("expected no answer, got {:?}", other.err()),
+    }
+}
+
 #[tokio::test]
 async fn a_device_that_closes_the_channel_and_then_the_connection_has_no_sftp() {
     // IOS-XE: the connection ends with the channel, yet the channel was

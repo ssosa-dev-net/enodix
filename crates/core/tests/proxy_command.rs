@@ -810,7 +810,7 @@ fn invisible_and_bidirectional_characters_in_a_proxy_command_are_refused() {
 async fn a_log_folder_on_a_share_is_never_looked_at() {
     let mut took = Vec::new();
     for share in ["one", "two", "three", "four"] {
-        took.push(opened_with_logs_on(&format!(r"\\{share}.example.invalid\s")).await);
+        took.push(opened_with_logs_on(&format!(r"\\{share}.example.invalid\s\logs")).await);
         if took.last() < Some(&Duration::from_secs(1)) {
             return;
         }
@@ -833,12 +833,12 @@ async fn opened_with_logs_on(share: &str) -> Duration {
     approvals
         .approve_proxy_command(key_of(&command("")))
         .unwrap();
+
+    let started = std::time::Instant::now();
     let target = Profiles::new(&store, &workspace)
         .profile_target(&HostId::new("r1.yaml"))
         .unwrap();
     let manager = manager(&approvals);
-
-    let started = std::time::Instant::now();
     let (_id, mut events) = open(&manager, target).await;
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     let took = started.elapsed();

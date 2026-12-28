@@ -177,6 +177,7 @@ from ._tunnel import (
     host_key_options,
     ports_of,
     way_error as _way_error,
+    went_elsewhere,
 )
 
 __all__ = ["EnodixInventory", "build_inventory"]
@@ -382,7 +383,7 @@ def _logins(exported: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
     refused = {host: answer["refused"] for host, answer in answers.items() if answer["login"] is None}
     exports = {host["id"]: host for host in exported["hosts"]}
     for host, answer in answers.items():
-        if answer["login"] is not None and host in exports and _went_elsewhere(exports[host], answer["login"]):
+        if answer["login"] is not None and host in exports and went_elsewhere(exports[host], answer["login"]):
             refused[host] = "its workspace files were changed while the inventory was loaded: load it again"
     missing = [host for host in ids if host not in answers]
     for host in missing:
@@ -396,22 +397,6 @@ def _logins(exported: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
             refused,
         )
     return {host: answers[host]["login"] for host in ids}
-
-
-def _went_elsewhere(exported: Mapping[str, Any], login: Mapping[str, Any]) -> bool:
-    """Whether ``login`` was checked for another place than ``exported`` has
-    the host at: the two are read one after the other. An ``enodix-cli`` that
-    does not say where it checked it is taken at its word."""
-    place = login.get("place")
-    if not place:
-        return False
-    settings = exported["settings"]
-    here = {
-        "address": exported["address"],
-        "proxy": exported.get("proxy"),
-        **{key: settings.get(key) for key in ("protocol", "port", "telnet_tls", "jump_host")},
-    }
-    return any(place.get(key) != value for key, value in here.items())
 
 
 def _other_way(exported: Mapping[str, Any], tunnelled: bool) -> Optional[str]:

@@ -63,6 +63,22 @@ pub(super) const MAX_DEPTH: usize = 32;
 /// Plans kept waiting for a yes; the oldest goes past this.
 const PLANS_KEPT: usize = 16;
 
+/// Why a file or folder that a device lists as `name` does not come along with
+/// the folder it is in, though the user may download it by itself: a program
+/// acts on it where it lands, without the user opening it.
+pub(super) fn left_out(name: &str, folder: bool) -> Result<(), &'static str> {
+    // By the short name Windows may give it, too.
+    let gits = [".git", "git~1"]
+        .iter()
+        .any(|own| name.eq_ignore_ascii_case(own));
+    match (gits, folder) {
+        (true, true) => Err("Git's own folder: open it and download what you need from it"),
+        (true, false) => Err("Git's own file: download it by itself if you need it"),
+        (false, true) => Ok(()),
+        (false, false) => crate::downloaded::acts_by_itself(name),
+    }
+}
+
 /// Which plan a command is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
 #[serde(transparent)]
@@ -106,6 +122,12 @@ pub struct FolderPlan {
     pub folders: usize,
     /// The files' total size.
     pub bytes: u64,
+    /// The hidden files and folders among them (names with a leading dot)
+    /// that the device lists, capped at [`SHOWN_MAX`]: programs read their
+    /// settings from such files. None for an upload.
+    pub hidden: Vec<String>,
+    /// How many there are.
+    pub hidden_count: usize,
     /// What is left out: links, other kinds of entry, names that cannot be
     /// local files, folders SCP cannot make.
     pub skipped: Vec<Skipped>,
@@ -451,6 +473,8 @@ impl FileBrowsers {
             files,
             folders,
             bytes: walk.bytes,
+            hidden: Vec::new(),
+            hidden_count: 0,
             skipped,
             skipped_count,
             not_enough_space: space,
@@ -485,6 +509,7 @@ impl FileBrowsers {
             local: local_root.clone(),
             remote: remote_root.clone(),
         });
+        let (mut hidden, mut hidden_count) = (Vec::new(), 0);
         // (device folder, local folder, shown path, depth)
         let mut pending = vec![(
             remote_root.clone(),
@@ -529,6 +554,15 @@ impl FileBrowsers {
                          folder, and the two would be one on Windows and macOS",
                     );
                     continue;
+                }
+                if matches!(entry.kind, EntryKind::Folder | EntryKind::File) {
+                    if let Err(why) = left_out(&entry.name, entry.kind == EntryKind::Folder) {
+                        walk.skip(shown, why);
+                        continue;
+                    }
+                    if entry.name.starts_with('.') {
+                        count(&mut hidden, &mut hidden_count, shown.clone());
+                    }
                 }
                 let remote_path = join_path(&remote, &entry.name);
                 match entry.kind {
@@ -578,6 +612,8 @@ impl FileBrowsers {
             files,
             folders,
             bytes: walk.bytes,
+            hidden,
+            hidden_count,
             skipped,
             skipped_count,
             not_enough_space: None,

@@ -292,8 +292,7 @@ impl ForwardConnections {
             .map_or_else(TabAnswers::default, |slot| slot.answers.clone());
         let host = HostForwards::of(
             &session.origin,
-            &target.host,
-            target.port,
+            &target,
             forwards,
             Some(&self.own),
             &self.approvals,

@@ -32,7 +32,7 @@
 //! the plain files and folders whose names it would serve.
 //!
 //! The git store (#358) writes into a repository others may commit to with
-//! the same helpers: [`open_folder_creating`], [`read_plain_file`] and
+//! the same helpers: [`open_folder_creating`], [`plain_file_holds`] and
 //! [`replace_file`].
 
 use std::fs::{self, File};
@@ -60,6 +60,13 @@ const MAX_COPIES: u32 = 99;
 
 /// What an upload is called until it is whole.
 pub(crate) const PARTIAL_SUFFIX: &str = ".enodix-partial";
+
+/// The mode of an upload on Unix: the user's alone, as all that a device said
+/// (#97).
+const UPLOAD_MODE: u32 = 0o600;
+
+/// The mode of a file of the git store, which follows the user's umask.
+const STORE_MODE: u32 = 0o644;
 
 /// The most entries looked at when listing partial files at start.
 const MAX_CLEANING_ENTRIES: usize = 100_000;
@@ -285,6 +292,19 @@ pub(crate) fn list(root: &Path, name: Option<&str>, most: usize) -> Result<Listi
     Ok(Listing { entries, cut })
 }
 
+/// The parts of a name a device wants to upload under, each checked: only the
+/// user makes files that a program may read or act on by itself.
+fn upload_parts(name: &str) -> Result<Vec<&str>, NameRefusal> {
+    let parts = parts(name)?;
+    if parts.iter().any(|part| part.starts_with('.')) {
+        return Err(NameRefusal::Invalid("a hidden file or folder"));
+    }
+    for part in &parts {
+        crate::downloaded::acts_by_itself(part).map_err(NameRefusal::Invalid)?;
+    }
+    Ok(parts)
+}
+
 /// Whether a name found in a folder is one the server would serve.
 fn listable(name: &str) -> bool {
     name.len() <= MAX_NAME
@@ -368,7 +388,7 @@ pub(crate) fn begin_upload(
     needed: u64,
     partials: &Partials,
 ) -> Result<Upload, NameRefusal> {
-    let parts = parts(name)?;
+    let parts = upload_parts(name)?;
     let (last, folders) = parts.split_last().ok_or(NameRefusal::Invalid("empty"))?;
     let folder = Arc::new(platform::open_folder(root, folders, false)?);
     if let Some(free) = free_space(folder.path()) {
@@ -381,8 +401,10 @@ pub(crate) fn begin_upload(
         if part.len() > MAX_NAME + PARTIAL_SUFFIX.len() + 8 {
             return Err(NameRefusal::Invalid("too long"));
         }
-        match platform::create_new(root, &folder, &part) {
+        match platform::create_new(root, &folder, &part, UPLOAD_MODE) {
             Ok(file) => {
+                // The folder is held, so the path still leads to it.
+                crate::downloaded::mark(&folder.path().join(&part));
                 let id = partials.add(&folder, &part);
                 let room = LocalRoom::growing(folder.path());
                 return Ok(Upload {
@@ -441,7 +463,7 @@ impl Upload {
             }
             // Taken first, so that nothing else can be replaced: the
             // rename then replaces only this empty file of ours.
-            match platform::create_new(root, &self.folder, &name) {
+            match platform::create_new(root, &self.folder, &name, UPLOAD_MODE) {
                 Ok(reserved) => drop(reserved),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(NameRefusal::Io(error.to_string())),
@@ -551,17 +573,18 @@ pub(crate) fn open_folder_creating(
     platform::open_folder(root, folders, true).map(HeldFolder)
 }
 
-/// What the plain file `name` of `folder` holds, read without following a
-/// link; `None` when there is none. A link or junction, a folder, or a file
-/// with other hard links is refused.
-pub(crate) fn read_plain_file(
+/// Whether the plain file `name` of `folder` holds `bytes` and nothing else,
+/// read without following a link and only when it is as long. A link or
+/// junction, a folder, or a file with other hard links is refused.
+pub(crate) fn plain_file_holds(
     root: &Path,
     folder: &HeldFolder,
     name: &str,
-) -> Result<Option<Vec<u8>>, NameRefusal> {
+    bytes: &[u8],
+) -> Result<bool, NameRefusal> {
     let mut file = match platform::open_file(root, &folder.0, name) {
         Ok(file) => file,
-        Err(NameRefusal::NotFound) => return Ok(None),
+        Err(NameRefusal::NotFound) => return Ok(false),
         Err(refusal) => return Err(refusal),
     };
     let metadata = file.metadata().map_err(NameRefusal::of)?;
@@ -571,9 +594,12 @@ pub(crate) fn read_plain_file(
     if platform::links(&file).map_err(NameRefusal::of)? > 1 {
         return Err(NameRefusal::HardLinked);
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(NameRefusal::of)?;
-    Ok(Some(bytes))
+    if metadata.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    // One more, should it grow meanwhile.
+    let held = read_up_to(&mut file, bytes.len() + 1).map_err(NameRefusal::of)?;
+    Ok(held == bytes)
 }
 
 /// Puts `bytes` in the file `name` of `folder`: written whole to a new
@@ -588,7 +614,7 @@ pub(crate) fn replace_file(
 ) -> Result<(), NameRefusal> {
     for copy in 1..=MAX_COPIES {
         let part = format!(".{name}.{copy}{PARTIAL_SUFFIX}");
-        let mut file = match platform::create_new(root, &folder.0, &part) {
+        let mut file = match platform::create_new(root, &folder.0, &part, STORE_MODE) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(NameRefusal::Io(error.to_string())),
@@ -811,7 +837,12 @@ mod platform {
         Ok(file)
     }
 
-    pub(super) fn create_new(root: &Path, folder: &Folder, name: &str) -> io::Result<File> {
+    pub(super) fn create_new(
+        root: &Path,
+        folder: &Folder,
+        name: &str,
+        _mode: u32,
+    ) -> io::Result<File> {
         let path = folder.path.join(name);
         let file = OpenOptions::new()
             .write(true)
@@ -1105,12 +1136,17 @@ mod platform {
             .map_err(|error| refusal(&folder.dir, name, error))
     }
 
-    pub(super) fn create_new(_root: &Path, folder: &Folder, name: &str) -> io::Result<File> {
+    pub(super) fn create_new(
+        _root: &Path,
+        folder: &Folder,
+        name: &str,
+        mode: libc::c_uint,
+    ) -> io::Result<File> {
         openat(
             &folder.dir,
             name,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-            0o644,
+            mode,
         )
     }
 
@@ -1238,6 +1274,59 @@ mod tests {
         assert_eq!(parts("configs/r1.cfg"), Ok(vec!["configs", "r1.cfg"]));
         assert_eq!(parts("c2900.bin"), Ok(vec!["c2900.bin"]));
         assert_eq!(parts("console.cfg"), Ok(vec!["console.cfg"]));
+    }
+
+    #[test]
+    fn an_upload_takes_no_name_a_program_reads_by_itself() {
+        for name in [
+            ".profile",
+            ".ssh/keys",
+            "a/.git/x",
+            "r1.lnk",
+            "a/notes.url",
+            "desktop.ini",
+        ] {
+            assert!(parts(name).is_ok(), "{name}");
+            assert!(
+                matches!(upload_parts(name), Err(NameRefusal::Invalid(_))),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            upload_parts("configs/r1.cfg"),
+            Ok(vec!["configs", "r1.cfg"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_is_the_users_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::TempDir::new().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let mode = |name: &str| root.join(name).metadata().unwrap().permissions().mode() & 0o777;
+        let mut upload = begin_upload(&root, "r1.cfg", 0, &Partials::default()).unwrap();
+        upload.write(b"hostname r1\n").unwrap();
+        assert_eq!(mode("r1.cfg.enodix-partial"), 0o600);
+        assert_eq!(upload.finish(&root).unwrap(), "r1.cfg");
+        assert_eq!(mode("r1.cfg"), 0o600);
+    }
+
+    /// The file is far larger than the memory a test may take.
+    #[test]
+    fn a_kept_file_of_another_length_is_not_read() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let held = open_folder_creating(&root, &[]).unwrap();
+        let holds = |name: &str, bytes: &[u8]| plain_file_holds(&root, &held, name, bytes).unwrap();
+        File::create(root.join("large.cfg"))
+            .and_then(|file| file.set_len(1 << 40))
+            .unwrap();
+        assert!(!holds("large.cfg", b"hostname r1\n"));
+        fs::write(root.join("r1.cfg"), "hostname r1\n").unwrap();
+        assert!(holds("r1.cfg", b"hostname r1\n"));
+        assert!(!holds("r1.cfg", b"hostname r2\n"));
+        assert!(!holds("r2.cfg", b""));
     }
 
     #[test]

@@ -52,9 +52,9 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::{
-    cap_reason, existing_hosts, profiles_to_set_up_by, settle_entries, write_planned,
+    cap_reason, cut, existing_hosts, profiles_to_set_up_by, settle_entries, write_planned, Budget,
     ExistingProfile, ImportReport, ImportedHost, Planned, PreviewEntry, PreviewOutcome,
-    ProfileChoice, ProfileLogin, ProposedProfile, ReportEntry,
+    ProfileChoice, ProfileLogin, ProposedProfile, ReportEntry, TooMuch, VALUE,
 };
 use crate::names;
 use crate::session::PortForward;
@@ -69,6 +69,8 @@ pub const MAX_INCLUDE_DEPTH: usize = 16;
 /// How many files a config may include in all, and how big one may be.
 const MAX_FILES: usize = 500;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// How many bytes the files hold in all.
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The longest path and the longest host name (or forward) read from a line,
 /// in bytes: every host it applies to gets a copy.
@@ -79,6 +81,14 @@ const MAX_ADDRESS: usize = 1024;
 /// are listed one by one.
 const MAX_FORWARDS: usize = 200;
 const MAX_LEFT_OUT: usize = 10_000;
+
+/// The most hosts one `ProxyJump` goes through: each host it applies to gets
+/// a chain of its own.
+const MAX_HOPS: usize = 32;
+
+/// How often a line or a wildcard may be looked at in all: ten thousand hosts
+/// with a thousand wildcard blocks stay far below it.
+const MAX_LOOKS: usize = 200_000_000;
 
 /// A config file that cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +102,13 @@ pub enum SshConfigError {
 pub enum SshConfigImportError {
     #[error("the target folder {0} is not in this workspace")]
     NoSuchFolder(String),
+    #[error("the SSH config cannot be imported: {0}")]
+    TooMuch(#[from] TooMuch),
+    #[error(
+        "the SSH config has too many hosts with too many wildcard blocks and lines for each: \
+         import a smaller part of it"
+    )]
+    TooLong,
 }
 
 /// One `Keyword value` line.
@@ -155,6 +172,12 @@ pub struct SshConfig {
     /// The files being read, outermost first (to find a cycle).
     stack: Vec<PathBuf>,
     read: usize,
+    /// How many bytes were read.
+    bytes: u64,
+    /// What the lines read may still take, and that they took more: the rest
+    /// are not kept, and nothing is imported.
+    budget: Budget,
+    too_much: Option<TooMuch>,
 }
 
 impl SshConfig {
@@ -182,6 +205,7 @@ impl SshConfig {
             .stack
             .push(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         config.read = 1;
+        config.bytes = text.len() as u64;
         config.feed(&text, 0, 0, &[]);
         Ok(config)
     }
@@ -219,6 +243,9 @@ impl SshConfig {
             home: None,
             stack: Vec::new(),
             read: 0,
+            bytes: 0,
+            budget: Budget::default(),
+            too_much: None,
         }
     }
 
@@ -233,6 +260,11 @@ impl SshConfig {
                 continue;
             };
             line.file = file;
+            let held: usize = line.args.iter().map(|value| VALUE + value.len()).sum();
+            if let Err(all) = self.budget.take(2 * VALUE + held) {
+                self.too_much = Some(all);
+                return;
+            }
             if line.is("Host") {
                 self.blocks.push(Block {
                     file,
@@ -286,6 +318,9 @@ impl SshConfig {
             }
         }
         for pattern in &line.args {
+            if self.included.len() > MAX_LEFT_OUT {
+                break;
+            }
             let note = |name: String, reason: Option<String>| ReportEntry {
                 line: Some(line.line),
                 name,
@@ -294,41 +329,61 @@ impl SshConfig {
             };
             let paths = match self.include_paths(pattern) {
                 Ok(paths) if paths.is_empty() => {
-                    self.included
-                        .push(note(pattern.clone(), Some("no file matches".into())));
+                    leave_out(
+                        &mut self.included,
+                        note(pattern.clone(), Some("no file matches".into())),
+                        "files",
+                    );
                     continue;
                 }
                 Ok(paths) => paths,
                 Err(reason) => {
-                    self.included.push(note(pattern.clone(), Some(reason)));
+                    leave_out(
+                        &mut self.included,
+                        note(pattern.clone(), Some(reason)),
+                        "files",
+                    );
                     continue;
                 }
             };
             for path in paths {
                 let ssh_dir = self.ssh_dir.clone().unwrap_or_default();
-                let shown = label(&path, &ssh_dir);
+                let shown = cap_reason(&label(&path, &ssh_dir));
                 if depth + 1 > MAX_INCLUDE_DEPTH {
                     let reason =
                         format!("not read: more than {MAX_INCLUDE_DEPTH} levels of Include");
-                    self.included.push(note(shown, Some(reason)));
+                    leave_out(&mut self.included, note(shown, Some(reason)), "files");
                     continue;
                 }
                 let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                 if self.stack.contains(&canonical) {
                     let reason = "not read again: it includes a file that is being read (a cycle)";
-                    self.included.push(note(shown, Some(reason.into())));
+                    leave_out(
+                        &mut self.included,
+                        note(shown, Some(reason.into())),
+                        "files",
+                    );
                     continue;
                 }
                 if self.read >= MAX_FILES {
                     let reason = format!("not read: more than {MAX_FILES} files are included");
-                    self.included.push(note(shown, Some(reason)));
+                    leave_out(&mut self.included, note(shown, Some(reason)), "files");
                     continue;
                 }
+                // One that cannot be read counts too: it was looked at.
+                self.read += 1;
                 match read_text(&path) {
-                    Err(reason) => self.included.push(note(shown, Some(reason))),
+                    Err(reason) => {
+                        leave_out(&mut self.included, note(shown, Some(reason)), "files")
+                    }
+                    Ok(text) if self.bytes + text.len() as u64 > MAX_BYTES => {
+                        let most = MAX_BYTES / (1024 * 1024);
+                        let reason = format!("not read: the files hold more than {most} MB in all");
+                        leave_out(&mut self.included, note(shown, Some(reason)), "files");
+                    }
                     Ok(text) => {
-                        self.read += 1;
-                        self.included.push(note(shown.clone(), None));
+                        self.bytes += text.len() as u64;
+                        leave_out(&mut self.included, note(shown.clone(), None), "files");
                         self.files.push(shown);
                         let file = self.files.len() - 1;
                         self.stack.push(canonical);
@@ -444,7 +499,8 @@ impl SshConfig {
             }
         }
         let mut listed = HashSet::new();
-        let unreached = unreached
+        let mut entries = Vec::new();
+        unreached
             .into_iter()
             .filter(|(name, _)| {
                 !seen.contains(&name.to_lowercase()) && listed.insert(name.to_lowercase())
@@ -455,7 +511,7 @@ impl SshConfig {
                     let under = block
                         .within
                         .iter()
-                        .map(|patterns| format!("Host {}", patterns.written.join(" ")))
+                        .map(|patterns| format!("Host {}", patterns.shown))
                         .collect::<Vec<_>>()
                         .join(", then ");
                     format!(
@@ -473,11 +529,12 @@ impl SshConfig {
                         _ => name.clone(),
                     },
                     host: None,
-                    reason: Some(reason),
+                    reason: Some(cap_reason(&reason)),
                 }
             })
-            .collect();
-        (names, unreached)
+            .take(MAX_LEFT_OUT + 1)
+            .for_each(|entry| leave_out(&mut entries, entry, "lines"));
+        (names, entries)
     }
 
     /// Its blocks by the names they give outright, to look up what applies to
@@ -501,6 +558,31 @@ impl SshConfig {
             plain,
             others,
         }
+    }
+
+    /// About how many looks at a line or a wildcard finding the lines of each
+    /// name takes, and of one more name.
+    fn looks(&self) -> (usize, usize) {
+        let mut names = 0usize;
+        let (mut own, mut each) = (0usize, 0usize);
+        for block in &self.blocks {
+            let within: usize = block.within.iter().map(|patterns| patterns.wilds()).sum();
+            let look = 1 + within + block.lines.len();
+            match &block.applies {
+                Applies::Host(patterns) => {
+                    let look = look + patterns.wilds();
+                    let plain = patterns.plain.taken.len();
+                    names += plain;
+                    own = own.saturating_add(plain.saturating_mul(look));
+                    if !patterns.wild.taken.is_empty() {
+                        each += look;
+                    }
+                }
+                Applies::All => each += look,
+                Applies::Match => {}
+            }
+        }
+        (own.saturating_add(names.saturating_mul(each)), each)
     }
 
     /// `text` as the report shows an entry of `line`'s file: the name of
@@ -531,14 +613,14 @@ impl SshConfig {
     /// The path an `IdentityFile` value names, `~` expanded: the key stays
     /// where it is. A value with a token is refused.
     fn key_path(&self, written: &str) -> Result<String, String> {
-        if written.contains('%') {
-            return Err(format!(
-                "{written} uses a token, which the import does not expand"
-            ));
-        }
         if written.len() > MAX_PATH {
             return Err(format!(
                 "the path of the key file is longer than {MAX_PATH} characters"
+            ));
+        }
+        if written.contains('%') {
+            return Err(format!(
+                "{written} uses a token, which the import does not expand"
             ));
         }
         if self.on_anothers_share(written) {
@@ -619,7 +701,25 @@ fn text_of(bytes: &[u8]) -> Result<String, String> {
 /// Whether `path`, written in full in the config, is on a network share:
 /// opening it would sign in to that server with the user's Windows account.
 fn on_a_share(path: &str) -> bool {
-    crate::session::is_network_path(path)
+    // `\??\UNC\server` is another way to write `\\server`.
+    crate::session::is_network_path(path) || path.starts_with(r"\??\")
+}
+
+/// Adds `entry` to a list of `what` (lines left out, files), up to
+/// [`MAX_LEFT_OUT`]; then once that there are more.
+fn leave_out(list: &mut Vec<ReportEntry>, entry: ReportEntry, what: &str) {
+    match list.len() {
+        ..MAX_LEFT_OUT => list.push(entry),
+        MAX_LEFT_OUT => list.push(ReportEntry {
+            line: None,
+            name: format!("More {what}"),
+            host: None,
+            reason: Some(format!(
+                "there are more than {MAX_LEFT_OUT} {what}; the rest are not listed"
+            )),
+        }),
+        _ => {}
+    }
 }
 
 /// One line as keyword and values: `Keyword value`, `Keyword=value`,
@@ -758,12 +858,17 @@ fn block_applies(block: &Block, name: &str) -> bool {
     own && block.within.iter().all(|patterns| patterns.take(name))
 }
 
+/// How much of a `Host` line a reason names, in bytes.
+const MAX_SHOWN: usize = 120;
+
 /// The patterns of a `Host` line. The plain names among them are looked up,
 /// as one line can hold thousands (#601).
 #[derive(Debug, Clone)]
 struct Patterns {
     /// As in the file.
     written: Vec<String>,
+    /// The first of them, for a reason that names their line.
+    shown: String,
     /// Those with no `*` or `?`, in lower case.
     plain: PatternsOf<HashSet<String>>,
     /// The others, in lower case.
@@ -796,11 +901,26 @@ impl Patterns {
                 list[usize::from(left_out)].insert(pattern);
             }
         }
+        let mut shown = String::new();
+        for pattern in &written {
+            let space = if shown.is_empty() { "" } else { " " };
+            if shown.len() + pattern.len() > MAX_SHOWN {
+                shown = format!("{shown}{space}…");
+                break;
+            }
+            shown = format!("{shown}{space}{pattern}");
+        }
         Self {
             written,
+            shown,
             plain,
             wild,
         }
+    }
+
+    /// How many of them have a wildcard.
+    fn wilds(&self) -> usize {
+        self.wild.taken.len() + self.wild.left_out.len()
     }
 
     /// Whether they take `name`: one matches it and no `!` one does.
@@ -1002,6 +1122,8 @@ struct Hops<'a> {
     bases: HashMap<String, Base<'a>>,
     /// The entry that logs in as a user on a port (see [`login_key`]).
     logins: HashMap<String, usize>,
+    /// The last number put after each name that was taken.
+    numbers: HashMap<String, usize>,
 }
 
 /// What `ssh` works out for a name, before a hop lays its user and port on
@@ -1014,8 +1136,9 @@ struct Base<'a> {
     proxy: Option<&'a Line>,
     /// A `Host` of the file (else only a hop names it).
     file: bool,
-    /// The entries made for hops of a name that is not a `Host`.
-    made: Vec<usize>,
+    /// The first entry made for hops of a name that is not a `Host`, by the
+    /// user and the port that a hop gives, where it gives them.
+    made: HashMap<(Option<String>, Option<u16>), usize>,
 }
 
 /// What tells two entries of one name apart: the user and the port.
@@ -1033,7 +1156,7 @@ impl SshConfigImport {
         if workspace.folder(&self.target).is_none() {
             return Err(SshConfigImportError::NoSuchFolder(self.target.clone()));
         }
-        Ok(self.plan(workspace))
+        self.plan(workspace)
     }
 
     /// Imports the hosts. Hosts that exist already are skipped unless their
@@ -1074,9 +1197,17 @@ impl SshConfigImport {
         Ok(report)
     }
 
-    fn plan(&self, workspace: &Workspace) -> SshConfigPreview {
+    fn plan(&self, workspace: &Workspace) -> Result<SshConfigPreview, SshConfigImportError> {
+        let mut budget = Budget::default();
         let target = self.target.as_str();
         let config = &self.config;
+        if let Some(all) = config.too_much {
+            return Err(all.into());
+        }
+        let (looks, each) = config.looks();
+        if looks > MAX_LOOKS {
+            return Err(SshConfigImportError::TooLong);
+        }
         let blocks = config.by_name();
         let existing = existing_hosts(workspace, target);
         let mut skipped = self.skipped_keywords();
@@ -1088,6 +1219,7 @@ impl SshConfigImport {
             proxies: Vec::new(),
             bases: HashMap::new(),
             logins: HashMap::new(),
+            numbers: HashMap::new(),
         };
 
         let (names, unreached) = config.names();
@@ -1114,11 +1246,13 @@ impl SshConfigImport {
                 Ok(values) => values,
                 Err(reason) => {
                     state.failed.insert(names::folded(&name));
+                    let reason = cap_reason(&reason);
                     hosts.push(preview(PreviewOutcome::Fail { reason }, None, None, None));
                     state.proxies.push(None);
                     continue;
                 }
             };
+            budget.take(host.held() + login_held(login.as_ref()))?;
             let key = names::folded(&host.name);
             let outcome = outcome_for(&existing, &key, target, &host.name);
             let (proxy, command) = route(&lines);
@@ -1139,7 +1273,7 @@ impl SshConfigImport {
                     identity,
                     proxy,
                     file: true,
-                    made: Vec::new(),
+                    made: HashMap::new(),
                 },
             );
             state.proxies.push(proxy);
@@ -1150,6 +1284,8 @@ impl SshConfigImport {
         // through the one before it.
         let mut jump: Vec<Option<usize>> = Vec::new();
         let mut chains: Vec<(usize, &Line, Vec<usize>)> = Vec::new();
+        // Each `ProxyJump` line is read once, however many hosts it is for.
+        let mut read: HashMap<(usize, usize), Jump> = HashMap::new();
         // Entries made for a hop that has a `ProxyJump` of its own are
         // reached too, so the loop runs over the list as it grows.
         let mut next = 0;
@@ -1160,7 +1296,10 @@ impl SshConfigImport {
                 continue;
             };
             let own = hosts[index].name.clone();
-            let shown = config.at(proxy, &format!("{own}: ProxyJump {}", proxy.args.join(" ")));
+            let line = read
+                .entry((proxy.file, proxy.line))
+                .or_insert_with(|| Jump::read(proxy));
+            let shown = config.at(proxy, &format!("{own}: ProxyJump {}", line.shown));
             let left_out = |reason: String, skipped: &mut Vec<ReportEntry>| {
                 skipped.push(ReportEntry {
                     line: Some(proxy.line),
@@ -1169,21 +1308,10 @@ impl SshConfigImport {
                     reason: Some(cap_reason(&reason)),
                 });
             };
-            let value = proxy.args.join(" ");
-            if value.contains('%') {
-                left_out(
-                    format!(
-                        "ProxyJump {value} uses a token, which the import does not expand; \
-                         set the host's Jump host by hand"
-                    ),
-                    &mut skipped,
-                );
-                continue;
-            }
-            let hops = match parse_hops(&value) {
+            let hops = match &line.hops {
                 Ok(hops) => hops,
                 Err(reason) => {
-                    left_out(reason, &mut skipped);
+                    left_out(reason.clone(), &mut skipped);
                     continue;
                 }
             };
@@ -1192,7 +1320,8 @@ impl SshConfigImport {
             }
             let mut chain = Vec::new();
             let mut problem = None;
-            for hop in &hops {
+            let there = hosts.len();
+            for hop in hops {
                 match self.resolve_hop(
                     hop,
                     (&own, proxy),
@@ -1207,6 +1336,13 @@ impl SshConfigImport {
                         break;
                     }
                 }
+            }
+            if state.bases.len().saturating_mul(each) > MAX_LOOKS {
+                return Err(SshConfigImportError::TooLong);
+            }
+            for made in &hosts[there..] {
+                let held = made.host.as_ref().map_or(0, ImportedHost::held);
+                budget.take(held + login_held(made.login.as_ref()))?;
             }
             if let Some(reason) = problem {
                 left_out(reason, &mut skipped);
@@ -1236,7 +1372,11 @@ impl SshConfigImport {
                         line: Some(proxy.line),
                         name: config.at(
                             proxy,
-                            &format!("{}: ProxyJump {}", hosts[index].name, proxy.args.join(" ")),
+                            &format!(
+                                "{}: ProxyJump {}",
+                                hosts[index].name,
+                                read[&(proxy.file, proxy.line)].shown
+                            ),
                         ),
                         host: None,
                         reason: Some(cap_reason(&format!(
@@ -1264,12 +1404,12 @@ impl SshConfigImport {
             &self.profiles,
             &self.existing_profiles,
         );
-        SshConfigPreview {
+        Ok(SshConfigPreview {
             hosts,
             skipped,
             included: config.included.clone(),
             proposed_profiles,
-        }
+        })
     }
 
     /// The entry a hop is: the one that logs in as the hop's user on its
@@ -1316,7 +1456,7 @@ impl SshConfigImport {
                     identity: values.identity,
                     proxy,
                     file: false,
-                    made: Vec::new(),
+                    made: HashMap::new(),
                 },
             );
         }
@@ -1331,20 +1471,7 @@ impl SshConfigImport {
         // A hop of a name that is no `Host` that gives no user or port takes
         // the one made for the name before, as it is the same machine.
         if !base.file {
-            let same = base.made.iter().find(|entry| {
-                let made = &hosts[**entry];
-                hop.user
-                    .as_ref()
-                    .is_none_or(|user| made.username.as_ref() == Some(user))
-                    && hop.port.is_none_or(|port| {
-                        made.host
-                            .as_ref()
-                            .and_then(|host| host.settings.port)
-                            .unwrap_or(22)
-                            == port
-                    })
-            });
-            if let Some(entry) = same {
+            if let Some(entry) = base.made.get(&(hop.user.clone(), hop.port)) {
                 return Ok(*entry);
             }
         }
@@ -1361,9 +1488,9 @@ impl SshConfigImport {
             }
         }
         let mut unique = name.clone();
-        let mut number = 1;
+        let number = state.numbers.entry(names::folded(&name)).or_insert(1);
         while state.ids.contains_key(&names::folded(&unique)) {
-            number += 1;
+            *number += 1;
             unique = format!("{name}-{number}");
         }
         let name = unique;
@@ -1399,14 +1526,22 @@ impl SshConfigImport {
             outcome: outcome_for(existing, &folded, target, &name),
             name,
             host: Some(host),
-            username: user,
+            username: user.clone(),
             login,
             note: Some(note),
         });
         state.proxies.push(proxy_line);
         if let Some(base) = state.bases.get_mut(&key) {
             if !base.file {
-                base.made.push(entry);
+                let port = Some(port.unwrap_or(22));
+                for made in [
+                    (None, None),
+                    (user.clone(), None),
+                    (None, port),
+                    (user, port),
+                ] {
+                    base.made.entry(made).or_insert(entry);
+                }
             }
         }
         state.ids.entry(key).or_insert(entry);
@@ -1478,28 +1613,18 @@ impl SshConfigImport {
             values.entry(line.keyword.to_lowercase()).or_insert(line);
         }
         let mut left_out = |line: &Line, keyword: &str, reason: String| {
-            if skipped.len() >= MAX_LEFT_OUT {
-                if skipped.len() == MAX_LEFT_OUT {
-                    skipped.push(ReportEntry {
-                        line: None,
-                        name: "More lines".into(),
-                        host: None,
-                        reason: Some(format!(
-                            "more than {MAX_LEFT_OUT} lines were left out; the rest are not listed"
-                        )),
-                    });
-                }
-                return;
-            }
-            skipped.push(ReportEntry {
+            let entry = ReportEntry {
                 line: Some(line.line),
                 name: config.at(line, &format!("{name}: {keyword}")),
                 host: None,
                 reason: Some(cap_reason(&reason)),
-            });
+            };
+            leave_out(skipped, entry, "lines");
         };
         check_import_name(name)?;
         let address = match values.get(HOSTNAME).and_then(|line| line.args.first()) {
+            // Too long as it is: said below.
+            Some(written) if written.len() > MAX_ADDRESS => written.clone(),
             Some(written) => expand_hostname(written, name)?,
             None => name.to_string(),
         };
@@ -1510,6 +1635,7 @@ impl SshConfigImport {
         }
         match bad_address(&address) {
             None => {}
+            Some(bad @ BadAddress::Hidden) => return Err(bad.reason(&address, |_| String::new())),
             Some(BadAddress::Space) => {
                 return Err(format!(
                     "the address has a space in it ({address}): write one host name or IP address"
@@ -1525,7 +1651,10 @@ impl SshConfigImport {
             None => None,
             Some(written) => match written.parse::<u16>() {
                 Ok(port) if port > 0 => Some(port),
-                _ => return Err(format!("Port {written} is not a port (1 to 65535)")),
+                _ => {
+                    let written = cut(written, 80);
+                    return Err(format!("Port {written} is not a port (1 to 65535)"));
+                }
             },
         };
         let mut settings = Settings {
@@ -1539,17 +1668,17 @@ impl SshConfigImport {
             let written = line.args.first().map_or("", |user| user.trim());
             if written.is_empty() {
                 // Nothing to propose.
-            } else if written.contains('%') {
-                left_out(
-                    line,
-                    "User",
-                    format!("User {written} uses a token, which the import does not expand"),
-                );
             } else if written.chars().count() > 256 {
                 left_out(
                     line,
                     "User",
                     "the username is longer than 256 characters".into(),
+                );
+            } else if written.contains('%') {
+                left_out(
+                    line,
+                    "User",
+                    format!("User {written} uses a token, which the import does not expand"),
                 );
             } else {
                 username = Some(written.to_string());
@@ -1648,6 +1777,8 @@ impl SshConfigImport {
         }
 
         // Forwards: every line of every matching block, as `ssh` opens them.
+        // How many have each name, not counting the number after it.
+        let mut named: HashMap<String, usize> = HashMap::new();
         for line in lines
             .iter()
             .filter(|line| line.is("LocalForward") || line.is("DynamicForward"))
@@ -1692,17 +1823,17 @@ impl SshConfigImport {
                 continue;
             }
             let base = format!("{}-{listens}", if local { "local" } else { "socks" });
-            let mut forward_name = base.clone();
-            let mut number = 1;
-            while settings.forwards.iter().any(|f| f.name == forward_name) {
-                number += 1;
-                forward_name = format!("{base}-{number}");
-            }
+            let number = named.get(&base).map_or(1, |number| number + 1);
+            let forward_name = match number {
+                1 => base.clone(),
+                _ => format!("{base}-{number}"),
+            };
             let setting = ForwardSetting::new(forward_name, spec);
             if let Some(Err(reason)) = setting.port_forward() {
                 left_out(line, &line.keyword, reason);
                 continue;
             }
+            named.insert(base, number);
             settings.forwards.push(setting);
         }
 
@@ -1812,6 +1943,46 @@ fn asks_for_legacy(keyword: &str, value: &str) -> bool {
                 entry.starts_with("ssh-rsa") || entry.starts_with("ssh-dss")
             }
         })
+}
+
+/// About how much memory a login takes, for a [`Budget`].
+fn login_held(login: Option<&ProfileLogin>) -> usize {
+    match login {
+        Some(ProfileLogin::KeyFile { path }) => path.len(),
+        _ => 0,
+    }
+}
+
+/// A `ProxyJump` line as read.
+struct Jump {
+    /// Its value, cut to the length of a reason.
+    shown: String,
+    /// Its hops, or why it cannot be used.
+    hops: Result<Vec<Hop>, String>,
+}
+
+impl Jump {
+    fn read(line: &Line) -> Self {
+        let value = line.args.join(" ");
+        let shown = cap_reason(&value);
+        let hops = if value.len() > MAX_PATH {
+            Err(format!("it is longer than {MAX_PATH} characters"))
+        } else if value.contains('%') {
+            Err(format!(
+                "ProxyJump {shown} uses a token, which the import does not expand; set the \
+                 host's Jump host by hand"
+            ))
+        } else {
+            parse_hops(&value).map_err(|reason| cap_reason(&reason))
+        };
+        let hops = hops.and_then(|hops| match hops.len() {
+            ..=MAX_HOPS => Ok(hops),
+            _ => Err(format!(
+                "it goes through more than {MAX_HOPS} hosts: set the host's Jump host by hand"
+            )),
+        });
+        Self { shown, hops }
+    }
 }
 
 /// One hop of a `ProxyJump`.

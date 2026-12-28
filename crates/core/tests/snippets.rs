@@ -10,7 +10,7 @@ use as_listed::AsListed;
 use std::fs;
 
 use enodix_core::steps::{Step, Steps, Wait};
-use enodix_core::template::{MissingVariables, Template, Variables};
+use enodix_core::template::{MissingVariables, Template, Unfilled, Variables};
 use enodix_core::workspace::{
     EditError, EntryNow, ExpandError, HostId, Snippet, Workspace, SNIPPETS_FILE,
 };
@@ -48,8 +48,15 @@ fn host_variables(workspace: &Workspace) -> Variables {
     workspace.resolve_host(&r1()).unwrap().variables()
 }
 
-fn fill(template: &str, values: &Variables) -> Result<String, MissingVariables> {
+fn fill(template: &str, values: &Variables) -> Result<String, Unfilled> {
     Template::parse(template).fill(values)
+}
+
+fn unfilled(error: Unfilled) -> Vec<String> {
+    match error {
+        Unfilled::Missing(missing) => names(missing),
+        other => panic!("{other}"),
+    }
 }
 
 fn names(missing: MissingVariables) -> Vec<String> {
@@ -84,7 +91,7 @@ fn fields_without_a_value_are_missing() {
     let values = host_variables(&workspace);
     // `model` is not set, `blank` is set to nothing, `vlan` is no field.
     let missing = fill("{{model}} {{vlan}} {{blank}} {{VLAN}} {{address}}", &values).unwrap_err();
-    assert_eq!(names(missing), ["model", "vlan", "blank"]);
+    assert_eq!(unfilled(missing), ["model", "vlan", "blank"]);
 }
 
 #[test]
@@ -140,7 +147,7 @@ fn web_links_fill_with_the_same_templating() {
         "https://10.0.0.1:8443/login"
     );
     let missing = link.fill(&Variables::new()).unwrap_err();
-    assert_eq!(names(missing), ["address", "custom.gui_port"]);
+    assert_eq!(unfilled(missing), ["address", "custom.gui_port"]);
 }
 
 // --- Multi-line expansion ---
@@ -171,7 +178,7 @@ fn a_snippet_expands_to_its_lines() {
 fn a_snippet_with_missing_variables_does_not_expand() {
     let snippet = Snippet::new("Vlan", "vlan {{vlan}}\n name {{vlan_name}}\n");
     let missing = snippet.expand(&Variables::new()).unwrap_err();
-    assert_eq!(names(missing), ["vlan", "vlan_name"]);
+    assert_eq!(unfilled(missing), ["vlan", "vlan_name"]);
     assert_eq!(snippet.variables(), ["vlan", "vlan_name"]);
 }
 

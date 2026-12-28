@@ -53,6 +53,11 @@
 //! folder ([`FileJobKey`]: exactly what it does, for this workspace, so any
 //! change asks again). Until then its path is not even looked at.
 //!
+//! A tenth: a workspace's snippet sent to a shell on this computer
+//! ([`ApprovedLocalSnippet`]: by the SHA-256 of all it holds, so a changed
+//! snippet asks again). On a device it does what its text says; here it runs
+//! programs as the user.
+//!
 //! One more is not asked for by a workspace, but by what the user chose
 //! themselves: a folder for config backups that lies inside another git
 //! repository, which every backup then commits into ([`GitFolderKey`]: the
@@ -75,6 +80,7 @@
 //! ones included, and takes them back.
 
 mod list;
+mod local_snippet;
 mod recorded;
 mod store;
 
@@ -82,6 +88,7 @@ pub use list::{
     ApprovalFileError, ApprovalKind, ApprovalList, ApprovalNames, Covered, KeptApproval,
     KeptApprovals, TakeBackError, TakenBack, UnknownApprovals,
 };
+pub use local_snippet::{ApprovedLocalSnippet, LocalSnippetQuestion};
 pub(crate) use recorded::Recorded;
 pub(crate) use store::{ApprovalFile, Document};
 
@@ -109,6 +116,7 @@ const RETENTIONS: &str = "retentions";
 const BREAK_SEQUENCES: &str = "breakSequences";
 const FILE_JOBS: &str = "fileJobs";
 const GIT_FOLDERS: &str = "gitFolders";
+const LOCAL_SNIPPETS: &str = "localSnippets";
 
 /// Why [`Approvals::approve_shown`] approved nothing.
 #[derive(Debug, thiserror::Error)]
@@ -366,6 +374,8 @@ struct Kept {
     login_backups: Vec<LoginBackupKey>,
     #[serde(default)]
     file_jobs: Vec<FileJobKey>,
+    #[serde(default)]
+    local_snippets: Vec<ApprovedLocalSnippet>,
 }
 
 /// The user's approvals on this computer. Cloning gives another handle to

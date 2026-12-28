@@ -1814,6 +1814,13 @@ async fn a_replaced_file_keeps_the_permissions_it_had() {
     assert_eq!(fs::read(&old).unwrap(), b"new");
     let mode = fs::metadata(&old).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode, 0o750);
+
+    // Not a setuid or setgid bit: the new file is another account's.
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o6755)).unwrap();
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/run.sh"));
+    done(outcome(watch).await);
+    let mode = fs::metadata(&old).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o755);
 }
 
 #[tokio::test]

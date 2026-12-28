@@ -33,7 +33,7 @@ enum File {
 
 impl File {
     /// What becomes of each entry, as the preview shows it; `None` for a file
-    /// that cannot be imported as it is (no column has addresses).
+    /// that cannot be imported as it is (no column has addresses, too large).
     fn preview(&self, workspace: &Workspace) -> Option<Vec<PreviewOutcome>> {
         Some(match self {
             Self::Csv(import) => {
@@ -41,7 +41,7 @@ impl File {
                 preview.rows.into_iter().map(|row| row.outcome).collect()
             }
             Self::Nornir(import) => {
-                let preview = import.preview(workspace).unwrap();
+                let preview = import.preview(workspace).ok()?;
                 preview.hosts.into_iter().map(|host| host.outcome).collect()
             }
             Self::Sessions(import) => {
@@ -49,7 +49,7 @@ impl File {
                 preview.hosts.into_iter().map(|host| host.outcome).collect()
             }
             Self::SshConfig(import) => {
-                let preview = import.preview(workspace).unwrap();
+                let preview = import.preview(workspace).ok()?;
                 preview.hosts.into_iter().map(|host| host.outcome).collect()
             }
             Self::NetBox(import) => {

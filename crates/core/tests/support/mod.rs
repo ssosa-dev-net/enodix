@@ -1200,6 +1200,11 @@ impl TestSshServer {
         &self.sftp_quirks
     }
 
+    /// From now on, accepts the `sftp` subsystem and says nothing on it.
+    pub fn start_no_sftp(&self) {
+        *self.sftp.lock().unwrap() = sftp::SftpMode::Silent;
+    }
+
     /// From now on, refuses the `sftp` subsystem (the default).
     pub fn refuse_sftp(&self) {
         *self.sftp.lock().unwrap() = sftp::SftpMode::Refuse;
@@ -3518,6 +3523,10 @@ impl Handler for ScriptedShell {
                 let server = sftp::FolderServer::new(root, self.sftp_quirks.clone());
                 let stream = sftp::Mangling::new(claimed.into_stream(), self.sftp_quirks.clone());
                 russh_sftp::server::run(stream, server).await;
+            }
+            ("sftp", sftp::SftpMode::Silent, _) => {
+                self.channels.remove(&channel);
+                session.channel_success(channel)?;
             }
             ("sftp", sftp::SftpMode::CloseAtOnce, _) => {
                 self.channels.remove(&channel);

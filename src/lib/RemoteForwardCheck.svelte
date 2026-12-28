@@ -8,7 +8,12 @@
   import { tick } from "svelte";
   import { cardHold } from "./cardHold.svelte";
   import { giveToCard } from "./keys";
-  import type { RemoteForwardDecision, RemoteForwardQuestion } from "./session";
+  import {
+    throughText,
+    type RemoteForwardDecision,
+    type RemoteForwardQuestion,
+  } from "./session";
+  import { visible, visibleName } from "./visible";
 
   interface Props {
     /** The question; a new question needs a new component. */
@@ -27,6 +32,9 @@
   const hold = cardHold();
   const live = $derived(ready && !hold.held);
 
+  // The workspace's own words.
+  const name = $derived(visibleName(question.name));
+  const forward = $derived(visible(question.forward));
   const bracketed = (host: string) => (host.includes(":") ? `[${host}]` : host);
   const listenPort = $derived(
     question.listenPort === 0
@@ -42,10 +50,10 @@
   const reaches = $derived(`${bracketed(question.toHost)}:${question.toPort}`);
   const title = $derived(
     question.kind === "remote"
-      ? `Let ${question.name} reach this computer?`
+      ? `Let ${name} reach this computer?`
       : question.kind === "dynamic"
-        ? `Open a SOCKS proxy through ${question.name}?`
-        : `Open a port to ${reaches} through ${question.name}?`,
+        ? `Open a SOCKS proxy through ${name}?`
+        : `Open a port to ${reaches} through ${name}?`,
   );
   const listen = $derived(
     question.listenAddress === "*"
@@ -54,7 +62,9 @@
         ? `${bracketed(question.listenAddress)}, ${listenPort}`
         : `${bracketed(question.listenAddress)}:${question.listenPort}`,
   );
-  const device = $derived(`${bracketed(question.host)}:${question.port}`);
+  const device = $derived(
+    visible(`${bracketed(question.host)}:${question.port}`),
+  );
   // The addresses the host resolved to: the only ones connected to.
   const target = $derived(
     question.toAddresses
@@ -110,11 +120,13 @@
     <h2>{title}</h2>
     {#if question.kind === "remote"}
       <p>
-        The workspace's forward <code>{question.forward}</code> (<code
+        The workspace's forward <code>{forward}</code> (<code
           data-remote-question-spec>{question.spec}</code
-        >) asks the device at <code data-remote-question-device>{device}</code>
-        to listen on <code data-remote-question-listen>{listen}</code> and send
-        every connection made there to
+        >) asks the device at
+        <code data-remote-question-device>{device}</code>{throughText(
+          question.through,
+        )} to listen on <code data-remote-question-listen>{listen}</code> and
+        send every connection made there to
         <code data-remote-question-target>{target}</code>{#if named}
           (<code data-remote-question-name>{named}</code>){/if}
         {question.toLoopback ? "on this computer." : "through this computer."}
@@ -136,17 +148,19 @@
       {/if}
     {:else}
       <p>
-        The workspace's forward <code>{question.forward}</code> (<code
+        The workspace's forward <code>{forward}</code> (<code
           data-remote-question-spec>{question.spec}</code
         >) would listen on this computer at
         <code data-remote-question-listen>{here}</code>
         {#if question.kind === "dynamic"}
           as a SOCKS5 proxy, and carry every connection made there through the
-          device at <code data-remote-question-device>{device}</code> to wherever
-          the program connecting asks.
+          device at <code data-remote-question-device>{device}</code
+          >{throughText(question.through)} to wherever the program connecting asks.
         {:else}
           and carry every connection made there through the device at
-          <code data-remote-question-device>{device}</code> to
+          <code data-remote-question-device>{device}</code>{throughText(
+            question.through,
+          )} to
           <code data-remote-question-target>{reaches}</code>, as the device
           reaches it.
         {/if}
@@ -188,7 +202,7 @@
         disabled={!live}
         onclick={() => ondecide("alwaysOpen")}
       >
-        Always open this forward on {question.name}
+        Always open this forward on {name}
       </button>
     </div>
   </div>

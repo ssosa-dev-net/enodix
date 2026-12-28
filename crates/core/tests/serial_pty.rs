@@ -263,6 +263,38 @@ async fn a_port_in_use_is_refused_and_free_again_once_the_session_closes() {
     manager.close(again).unwrap();
 }
 
+/// A terminal window's end is no serial port: it would take what is typed.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_terminal_that_a_program_runs_in_is_refused() {
+    use std::os::unix::process::CommandExt;
+    let (_window, port) = pseudo_terminal();
+    let end = File::options().read(true).write(true).open(&port).unwrap();
+    let mut shell = std::process::Command::new("sleep");
+    shell.arg("60").stdin(end);
+    // SAFETY: both calls are safe between fork and exec, and standard input
+    // is the terminal just opened.
+    unsafe {
+        shell.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut shell = shell.spawn().unwrap();
+    let manager = SessionManager::new(known_hosts());
+    let (_id, mut events) = manager.open(
+        SessionTarget::Serial(target(&port, SerialParameters::default())),
+        SIZE,
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let reason = closed_reason(&mut events).await.to_string();
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    assert!(reason.contains("programs run in"), "{reason}");
+}
+
 #[tokio::test]
 async fn the_other_end_going_away_ends_the_session_with_a_clear_message() {
     let (device, port) = pseudo_terminal();

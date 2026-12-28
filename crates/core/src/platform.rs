@@ -16,7 +16,8 @@
 //! Patterns are regular expressions in the syntax of the `regex` crate.
 
 use crate::guard::{TRUNK_NO_VLANS, TRUNK_VLANS};
-use regex::Regex;
+use crate::highlight::{MAX_PATTERN, PATTERN_SIZE_LIMIT};
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
 /// How the app drives a kind of device.
@@ -990,7 +991,16 @@ pub struct PlatformName {
 
 /// Whether `pattern` can be used.
 fn check_pattern(pattern: &str) -> Result<(), String> {
-    Regex::new(pattern)
+    // As large as the pattern of a highlight rule may be.
+    let length = pattern.chars().count();
+    if length > MAX_PATTERN {
+        return Err(format!(
+            "the pattern is longer than {MAX_PATTERN} characters ({length} given)"
+        ));
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(PATTERN_SIZE_LIMIT)
+        .build()
         .map(|_| ())
         .map_err(|error| format!("the pattern {pattern:?} cannot be used: {error}"))
 }

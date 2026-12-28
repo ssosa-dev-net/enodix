@@ -82,7 +82,7 @@ use crate::workspace::{HostId, Workspace};
 pub const AGENT_TOKEN_VARIABLE: &str = "ENODIX_AGENT_TOKEN";
 
 /// How many answered requests, and how many (folded) refused ones,
-/// [`AgentAccess::recent`] keeps; and as many sessions scripts were let
+/// [`AgentAccess::recent`] keeps; and as many tunnels opened, sessions scripts were let
 /// into, and refusals of a job's own script about sessions.
 pub const RECENT_REQUESTS: usize = 100;
 
@@ -271,7 +271,7 @@ pub enum AgentSessionUse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRequest {
-    /// When (the last time, for folded refusals; for a session, when the
+    /// When (the last time, for folded requests; for a session, when the
     /// user let the script in), in milliseconds since 1970.
     pub at_ms: u64,
     pub kind: AgentRequestKind,
@@ -285,7 +285,7 @@ pub struct AgentRequest {
     /// The asking program's file, if the system says.
     pub program: Option<String>,
     /// The asking process's id, if the system says (the last one's, for
-    /// folded refusals about sessions).
+    /// folded requests).
     pub process: Option<u32>,
     /// The job it was answered for, or whose token it showed (its
     /// script's name), if any.
@@ -300,7 +300,8 @@ pub struct AgentRequest {
     /// An answer of nothing (a name that is not there) is not.
     pub found: bool,
     /// How many times it was asked: requests that handed nothing out, the
-    /// same in every other field (the time aside), are kept as one.
+    /// same in every other field (the time aside), are kept as one, and so
+    /// are those of one program (or job) that got the same.
     pub count: u32,
     /// What the script did so far in the session it was let into, each once
     /// (empty for every other request).
@@ -485,6 +486,8 @@ struct Kept {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum List {
     Given,
+    /// Tunnels opened, which name their hosts in any order and number.
+    Tunnels,
     Nothing,
     /// The sessions scripts were let into.
     LetIn,
@@ -514,8 +517,10 @@ struct State {
     grants: HashMap<AgentToken, Grant>,
     /// The id the next grant gets.
     next_grant: u64,
-    /// Requests that handed something out, oldest first.
+    /// Requests that handed something out, folded by what they got, oldest
+    /// first (by their last turn), and the tunnels opened.
     given: VecDeque<Kept>,
+    tunnels: VecDeque<Kept>,
     /// Those that handed nothing out (refused, or nothing there), folded,
     /// oldest first (by their last turn): never pushing a given one out.
     nothing: VecDeque<Kept>,
@@ -543,6 +548,7 @@ impl Default for State {
             grants: HashMap::new(),
             next_grant: 1,
             given: VecDeque::new(),
+            tunnels: VecDeque::new(),
             nothing: VecDeque::new(),
             let_in: VecDeque::new(),
             own_refused: VecDeque::new(),
@@ -582,8 +588,8 @@ impl State {
     }
 
     /// Keeps `request` (made with the grant `run`, about `session`) in
-    /// `list`; the request if it is new, `None` if it was folded into one
-    /// kept.
+    /// `list`; what the listener is told: the entry, or `None` if a refusal
+    /// was folded into one kept.
     fn keep(
         &mut self,
         list: List,
@@ -595,22 +601,29 @@ impl State {
         self.turn += 1;
         let kept = match list {
             List::Given => &mut self.given,
+            List::Tunnels => &mut self.tunnels,
             List::Nothing => &mut self.nothing,
             List::LetIn => &mut self.let_in,
             List::OwnRefused => &mut self.own_refused,
         };
-        if matches!(list, List::Nothing | List::OwnRefused) {
+        if matches!(list, List::Given | List::Nothing | List::OwnRefused) {
+            let same = if list == List::Given {
+                same_given
+            } else {
+                same_refusal
+            };
             if let Some(index) = kept
                 .iter()
-                .position(|kept| kept.run == run && same_refusal(&kept.request, &request))
+                .position(|kept| kept.run == run && same(&kept.request, &request))
             {
                 let mut again = kept.remove(index).expect("found");
                 again.turn = turn;
                 again.request.count = again.request.count.saturating_add(1);
                 again.request.at_ms = request.at_ms;
                 again.request.process = request.process;
+                let told = (list == List::Given).then(|| again.request.clone());
                 kept.push_back(again);
-                return None;
+                return told;
             }
         }
         if kept.len() == RECENT_REQUESTS {
@@ -624,6 +637,17 @@ impl State {
         });
         Some(request)
     }
+}
+
+/// Whether two answered requests got the same: each call of the headless
+/// binary is another process, and names are the same whatever their case.
+fn same_given(a: &AgentRequest, b: &AgentRequest) -> bool {
+    a.kind == b.kind
+        && a.scope == b.scope
+        && names::folded(a.name.trim()) == names::folded(b.name.trim())
+        && a.program == b.program
+        && a.job == b.job
+        && a.outside == b.outside
 }
 
 fn same_refusal(a: &AgentRequest, b: &AgentRequest) -> bool {
@@ -734,21 +758,43 @@ impl AgentAccess {
     /// answered for. A secret kept in a secret manager is read for it by no
     /// client in a folder the workspace controls (#177).
     pub fn set_open_workspaces<'a>(&self, workspaces: impl IntoIterator<Item = &'a Workspace>) {
-        self.lock().open = workspaces
-            .into_iter()
-            .map(|workspace| {
-                (
-                    workspace.credential_scope(),
-                    Some(workspace.folders_it_controls()),
-                )
-            })
-            .collect();
+        self.open_now(
+            workspaces
+                .into_iter()
+                .map(|workspace| {
+                    (
+                        workspace.credential_scope(),
+                        Some(workspace.folders_it_controls()),
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    /// `open` are the scopes open now: a question about another one closes
+    /// unanswered, as the user no longer sees the workspace it is about.
+    fn open_now(&self, open: HashMap<String, Option<Vec<PathBuf>>>) {
+        let closed: Vec<u64> = {
+            let mut state = self.lock();
+            state.open = open;
+            let State {
+                open, questions, ..
+            } = &*state;
+            questions
+                .iter()
+                .filter(|(_, question)| !open.contains_key(&question.scope))
+                .map(|(_, question)| question.id)
+                .collect()
+        };
+        for id in closed {
+            self.close(id);
+        }
     }
 
     /// [`Self::set_open_workspaces`] by their credential scopes alone: with
     /// their folders not known, no secret manager is asked for them.
     pub fn set_open_scopes(&self, scopes: impl IntoIterator<Item = String>) {
-        self.lock().open = scopes.into_iter().map(|scope| (scope, None)).collect();
+        self.open_now(scopes.into_iter().map(|scope| (scope, None)).collect());
     }
 
     /// Calls `listener` with each request from now on that is kept as a
@@ -873,13 +919,15 @@ impl AgentAccess {
     }
 
     /// The requests asked lately, newest first: up to [`RECENT_REQUESTS`]
-    /// that handed something out, and as many (folded) that handed nothing
-    /// out (refused, or nothing there); and as many sessions scripts were
-    /// let into, and (folded) refusals of a job's own script about sessions.
+    /// (folded) that handed something out, as many tunnels, and as many
+    /// (folded) that handed nothing out (refused, or nothing there); and as
+    /// many sessions scripts were let into, and (folded) refusals of a job's
+    /// own script about sessions.
     pub fn recent(&self) -> Vec<AgentRequest> {
         let state = self.lock();
         let mut all: Vec<&Kept> = [
             &state.given,
+            &state.tunnels,
             &state.nothing,
             &state.let_in,
             &state.own_refused,
@@ -1242,6 +1290,8 @@ impl AgentAccess {
             if let Some(outcome) = state.outcomes.remove(&id) {
                 return outcome.ok_or_else(|| "the user said no".to_string());
             }
+            // Not open any more: the yes would be for a workspace the user
+            // no longer sees.
             if !state.questions.iter().any(|(_, q)| q.id == id) {
                 return Err("the question closed unanswered".into());
             }
@@ -1322,7 +1372,11 @@ impl AgentAccess {
             count: 1,
             uses: Vec::new(),
         };
-        let list = if found { List::Given } else { List::Nothing };
+        let list = match (found, kind) {
+            (false, _) => List::Nothing,
+            (true, AgentRequestKind::Tunnel) => List::Tunnels,
+            (true, _) => List::Given,
+        };
         let new = self.lock().keep(list, request, None, None);
         self.tell(new);
     }

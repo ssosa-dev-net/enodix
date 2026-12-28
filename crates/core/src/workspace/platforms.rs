@@ -90,6 +90,12 @@ const OPTIONAL: [&str; 20] = [
     CONFIG_MIN_LINES,
 ];
 
+/// The most definitions of a workspace's own: each has patterns that are tried
+/// out as it is read.
+const MOST_PLATFORMS: usize = 200;
+/// The most other names of one: each is looked at for every host.
+const MOST_OTHER_NAMES: usize = 100;
+
 /// The definitions of the platforms file (`document`) and the built-in
 /// ones, in order, and a message for each problem in it (file order).
 pub(super) fn load(document: &Mapping) -> (Vec<ListedPlatform>, Vec<String>) {
@@ -101,6 +107,7 @@ pub(super) fn load(document: &Mapping) -> (Vec<ListedPlatform>, Vec<String>) {
         .map(|(at, listed)| (trimmed_key(&listed.definition.name), at))
         .collect();
     let mut errors = Vec::new();
+    let mut own_ones = 0;
     for (key, values) in document {
         let Some(name) = scalar_text(key).map(|name| name.trim().to_string()) else {
             errors.push("platform names must be text".into());
@@ -122,6 +129,23 @@ pub(super) fn load(document: &Mapping) -> (Vec<ListedPlatform>, Vec<String>) {
                 continue;
             }
         };
+        let there = named.get(&trimmed_key(&name));
+        if there.is_some_and(|&at| listed[at].source != PlatformSource::BuiltIn) {
+            errors.push(format!("platform `{name}` is defined twice"));
+            continue;
+        }
+        if original.is_none() {
+            own_ones += 1;
+            if own_ones > MOST_PLATFORMS {
+                if own_ones == MOST_PLATFORMS + 1 {
+                    errors.push(format!(
+                        "it has more than {MOST_PLATFORMS} platforms of its own: those from \
+                         `{name}` on are left out"
+                    ));
+                }
+                continue;
+            }
+        }
         let error = definition.check().err();
         if let Some(error) = &error {
             errors.push(format!("platform `{name}`: {error}"));
@@ -137,10 +161,7 @@ pub(super) fn load(document: &Mapping) -> (Vec<ListedPlatform>, Vec<String>) {
             unverified: original.is_some_and(|original| original.unverified),
         };
         match named.entry(trimmed_key(&name)) {
-            Entry::Occupied(at) if listed[*at.get()].source == PlatformSource::BuiltIn => {
-                listed[*at.get()] = entry;
-            }
-            Entry::Occupied(_) => errors.push(format!("platform `{name}` is defined twice")),
+            Entry::Occupied(at) => listed[*at.get()] = entry,
             Entry::Vacant(at) => {
                 at.insert(listed.len());
                 listed.push(entry);
@@ -212,6 +233,11 @@ fn other_names(fields: &Mapping) -> Result<Option<Vec<String>>, String> {
         Some(value) => vec![scalar_text(value)
             .ok_or_else(|| format!("`{OTHER_NAMES}` must be a name or a list of names"))?],
     };
+    if names.len() > MOST_OTHER_NAMES {
+        return Err(format!(
+            "`{OTHER_NAMES}` has more than {MOST_OTHER_NAMES} names"
+        ));
+    }
     Ok(Some(buttons::clean(&names)))
 }
 

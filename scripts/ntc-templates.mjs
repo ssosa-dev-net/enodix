@@ -68,8 +68,27 @@ function fetchAt(ref) {
   };
 }
 
+/** The symbolic links among what `update` copies, from `git ls-tree -r`: a
+ * copy would hold what the link leads to on this computer. */
+export function linksIn(listing) {
+  return listing
+    .split("\n")
+    .filter((line) => line.startsWith("120000 "))
+    .map((line) => line.slice(line.indexOf("\t") + 1))
+    .filter((path) =>
+      /^"?(ntc_templates|LICENSE|pyproject\.toml)\b/.test(path),
+    );
+}
+
 function update(ref) {
   const at = fetchAt(ref);
+  const links = linksIn(
+    run("git", ["-C", CLONE, "ls-tree", "-r", "HEAD"], {
+      stdio: ["ignore", "pipe", "inherit"],
+    }),
+  );
+  if (links.length > 0)
+    throw new Error(`symbolic links are not taken: ${links.join(", ")}`);
   const project = readFileSync(join(CLONE, "pyproject.toml"), "utf8");
   const version = project.match(/^version = "([^"]+)"/m)?.[1] ?? "";
   const templates = join(CLONE, "ntc_templates", "templates");
@@ -140,13 +159,15 @@ function compare() {
   ]);
 }
 
-const [what, ref] = process.argv.slice(2);
-try {
-  if (what === "update") update(ref ?? "master");
-  else if (what !== "compare")
-    throw new Error("say `update` or `compare` (see the top of this file)");
-  compare();
-} catch (error) {
-  console.error(`ntc-templates: ${error.message}`);
-  process.exit(1);
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const [what, ref] = process.argv.slice(2);
+  try {
+    if (what === "update") update(ref ?? "master");
+    else if (what !== "compare")
+      throw new Error("say `update` or `compare` (see the top of this file)");
+    compare();
+  } catch (error) {
+    console.error(`ntc-templates: ${error.message}`);
+    process.exit(1);
+  }
 }

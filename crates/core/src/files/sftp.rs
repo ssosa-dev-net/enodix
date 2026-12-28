@@ -38,6 +38,10 @@ pub(super) const WRITE_WINDOW: u64 = REQUESTS_IN_FLIGHT as u64 * WRITE_SIZE as u
 /// stall rule fires (#164; the spec's rule counts bytes, not requests).
 pub(super) const STALL_TIMEOUTS: u32 = 3;
 
+/// The stall limits a single request may take in all, whatever else the
+/// device sends meanwhile: a quarter of an hour with the default timeouts.
+const ONE_REQUEST_STALLS: u32 = 20;
+
 /// russh-sftp's own limit for a request's answer: a backstop only. Every
 /// request is guarded by the byte-counting stall rule instead, because a
 /// request queued behind 2 MiB of others on a slow link can wait longer than
@@ -311,7 +315,16 @@ impl FileConnection {
             answered: answered.clone(),
             received: received.clone(),
         };
-        match Sftp::over(stream, received, self.ended(), timeout, permit).await {
+        let starting = Sftp::over(stream, received, self.ended(), timeout, permit);
+        // Silence is not a no: a slow device may well have SFTP.
+        let Ok(started) = tokio::time::timeout(timeout, starting).await else {
+            return Err(if self.is_open() {
+                StartError::Connection(FileError::TimedOut { after: timeout }.to_string())
+            } else {
+                lost()
+            });
+        };
+        match started {
             Ok(sftp) => Ok(sftp),
             Err(error) => {
                 // Read in this order: once the connection has ended, every
@@ -357,7 +370,9 @@ impl Shared {
     /// a request the device dropped stalls even while another transfer
     /// keeps bytes coming, and one the device answers late but within the
     /// limit does not. Answers may come out of order, so only the call's own
-    /// request counts: a request lost elsewhere never fails it.
+    /// request counts: a request lost elsewhere never fails it. However
+    /// slowly its answer comes, it is given up after [`ONE_REQUEST_STALLS`]
+    /// stall limits.
     async fn unless_stalled<T, E>(
         &self,
         operation: impl Future<Output = Result<T, E>>,
@@ -368,7 +383,8 @@ impl Shared {
         let tick = (limit / 50).clamp(Duration::from_millis(5), Duration::from_millis(100));
         let from = self.router.sent();
         let mut seen = self.received.load(Ordering::Acquire);
-        let mut since = tokio::time::Instant::now();
+        let asked = tokio::time::Instant::now();
+        let mut since = asked;
         let mut passed: Option<tokio::time::Instant> = None;
         tokio::pin!(operation);
         loop {
@@ -384,6 +400,9 @@ impl Shared {
                     }
                     if one_request && passed.is_none() && self.router.answered_since(from) {
                         passed = Some(tokio::time::Instant::now());
+                    }
+                    if one_request && asked.elapsed() >= limit * ONE_REQUEST_STALLS {
+                        return Err(stalled(limit * ONE_REQUEST_STALLS));
                     }
                     if passed.is_some_and(|passed| passed.elapsed() >= limit) {
                         return Err(stalled(limit));

@@ -51,9 +51,9 @@ use serde::{Deserialize, Serialize};
 use super::recorded::Recorded;
 use super::store::{ApprovalFile, Document, Entry};
 use super::{
-    Approvals, ApprovedAntiIdleText, ApprovedBreakSequence, ApprovedPlatform, CaFileKey,
-    FileJobAction, FileJobKey, GitFolderKey, LogFolderKey, LoginBackupKey, ProxyCommandKey,
-    RetentionKey, RetentionKind,
+    Approvals, ApprovedAntiIdleText, ApprovedBreakSequence, ApprovedLocalSnippet, ApprovedPlatform,
+    CaFileKey, FileJobAction, FileJobKey, GitFolderKey, LogFolderKey, LoginBackupKey,
+    ProxyCommandKey, RetentionKey, RetentionKind,
 };
 use crate::app_state::KnownWorkspace;
 use crate::job::JobTarget;
@@ -88,6 +88,8 @@ pub enum ApprovalKind {
     FileJob,
     /// Config backups committed into the repository around their folder.
     GitFolder,
+    /// A workspace's snippet that runs in a shell on this computer.
+    LocalSnippet,
     /// The SSH agent always forwarded to a host (#26).
     AgentForwarding,
     /// X11 always forwarded from a host, limited (#687).
@@ -98,11 +100,12 @@ pub enum ApprovalKind {
 
 impl ApprovalKind {
     /// Every kind, in the order they are listed.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Platform,
         Self::LoginBackup,
         Self::FileJob,
         Self::ProxyCommand,
+        Self::LocalSnippet,
         Self::AgentForwarding,
         Self::X11Forwarding,
         Self::PortForward,
@@ -127,6 +130,7 @@ impl ApprovalKind {
             Self::Retention => "Deleting old history",
             Self::FileJob => "Saved job that moves files",
             Self::GitFolder => "Backups into another git repository",
+            Self::LocalSnippet => "Snippet in a shell on this computer",
             Self::AgentForwarding => "Agent forwarding",
             Self::X11Forwarding => "X11 forwarding (limited)",
             Self::PortForward => "Port forward",
@@ -158,6 +162,7 @@ impl ApprovalKind {
             Self::Retention => super::RETENTIONS,
             Self::FileJob => super::FILE_JOBS,
             Self::GitFolder => super::GIT_FOLDERS,
+            Self::LocalSnippet => super::LOCAL_SNIPPETS,
             Self::AgentForwarding | Self::X11Forwarding | Self::PortForward => KEPT_KEYS,
         }
     }
@@ -179,6 +184,7 @@ impl ApprovalKind {
             Self::Retention => all::<RetentionKey>(document, list),
             Self::FileJob => all::<FileJobKey>(document, list),
             Self::GitFolder => all::<GitFolderKey>(document, list),
+            Self::LocalSnippet => all::<ApprovedLocalSnippet>(document, list),
             Self::AgentForwarding | Self::X11Forwarding => {
                 all::<AgentForwardingKey>(document, list)
             }
@@ -542,6 +548,7 @@ fn listed(
         ApprovalKind::Retention => all(kind, document.entries(list)?, |key| retention(key, names)),
         ApprovalKind::FileJob => all(kind, document.entries(list)?, |key| file_job(key, names)),
         ApprovalKind::GitFolder => all(kind, document.entries(list)?, git_folder),
+        ApprovalKind::LocalSnippet => all(kind, document.entries(list)?, local_snippet),
         ApprovalKind::AgentForwarding => all(kind, document.entries(list)?, |key| {
             agent_forwarding(key, names)
         }),
@@ -604,7 +611,7 @@ fn covered(label: &'static str, value: impl AsRef<str>) -> Covered {
 
 /// `text` with every control character, and every character that shows as
 /// nothing or turns the text around, written out.
-fn inert(text: &str) -> String {
+pub(super) fn inert(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() || crate::platform::invisible(c) {
@@ -807,6 +814,20 @@ fn proxy_command(key: &ProxyCommandKey) -> Told {
     }
 }
 
+fn local_snippet(key: &ApprovedLocalSnippet) -> Told {
+    Told {
+        allows: "This snippet runs in a shell on this computer, as you, when you send it there, \
+                 in every workspace that has it."
+            .into(),
+        covers: vec![
+            covered("Snippet", &key.name),
+            covered("Text", &key.text),
+            covered("Snippet (SHA-256)", &key.sha256),
+        ],
+        note: None,
+    }
+}
+
 fn anti_idle_text(key: &ApprovedAntiIdleText) -> Told {
     typed_text(
         "Sessions type this text into an idle device, as if you typed it, on every host \
@@ -902,6 +923,11 @@ fn host_of(
     covers
 }
 
+/// The way to the host that an approval holds for, if it is not direct.
+fn way(through: &[String]) -> Option<Covered> {
+    (!through.is_empty()).then(|| covered("Through", through.join(", ")))
+}
+
 fn agent_forwarding(key: &AgentForwardingKey, names: &ApprovalNames) -> Told {
     Told {
         allows: "Sessions to this host forward your SSH agent: while one is open, the device \
@@ -912,7 +938,10 @@ fn agent_forwarding(key: &AgentForwardingKey, names: &ApprovalNames) -> Told {
             (&key.workspace, &key.folder),
             &key.host,
             (&key.address, key.port),
-        ),
+        )
+        .into_iter()
+        .chain(way(&key.through))
+        .collect(),
         note: key.folder.as_os_str().is_empty().then_some(NO_FOLDER),
     }
 }
@@ -937,6 +966,7 @@ fn port_forward(key: &RemoteForwardKey, names: &ApprovalNames) -> Told {
         &key.host,
         (&key.address, key.port),
     ));
+    covers.extend(way(&key.through));
     Told {
         allows: inert(&what_opens(&key.forward)),
         covers,

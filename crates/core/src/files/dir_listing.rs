@@ -89,6 +89,17 @@ const ELSEWHERE: [&str; 9] = [
 /// The longest path `dir` is asked about.
 const PATH_MAX: usize = 512;
 
+/// Whether `path` is on another machine (`tftp://192.0.2.1/x`): a device
+/// told to look at it might ask there.
+pub(super) fn elsewhere(path: &str) -> bool {
+    path.split_once(':').is_some_and(|(system, rest)| {
+        rest.starts_with("//")
+            || ELSEWHERE
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(system.trim()))
+    })
+}
+
 /// The command that lists `path`, a file system or a folder of one
 /// (`flash:`, `flash:/images`). The device's own command line reads it, and
 /// no quoting is trusted to get through that: a path that does not begin
@@ -107,12 +118,7 @@ pub(super) fn command(path: &str) -> Result<String, String> {
     if !named {
         return refused("it must begin with a file system, like flash: or bootflash:");
     }
-    // `tftp://192.0.2.1/x`: the device might ask another machine.
-    if rest.starts_with("//")
-        || ELSEWHERE
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(system))
-    {
+    if elsewhere(path) {
         return refused("only the device's own file systems are");
     }
     let plain = |c: char| {
@@ -299,6 +305,23 @@ mod tests {
 
     fn names(listing: &DirListing) -> Vec<&str> {
         listing.entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_place_on_another_machine_is_told_from_the_devices_own() {
+        for path in ["tftp://192.0.2.1/x", "FTP:/x", "abc://192.0.2.1/x"] {
+            assert!(elsewhere(path), "{path}");
+        }
+        for path in ["flash:/x", "bootflash:x", "/var/tmp/x", "x"] {
+            assert!(!elsewhere(path), "{path}");
+        }
+        let how = super::super::SpaceCheck::Command {
+            template: "dir {folder}".into(),
+            errors: None,
+            ignored: None,
+        };
+        assert!(how.line("tftp://192.0.2.1/x").is_err());
+        assert_eq!(how.line("flash:/x").unwrap(), "dir flash:/");
     }
 
     #[test]

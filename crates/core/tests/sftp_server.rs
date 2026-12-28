@@ -1839,3 +1839,36 @@ async fn a_device_with_outdated_algorithms_only_is_refused_and_logged() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// A write of nothing leaves a file as long as it was, wherever it points.
+#[tokio::test]
+async fn a_write_without_data_uses_nothing_of_the_total() {
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let device = device(&server).await;
+    let mut sftp = device.raw_sftp().await;
+    let handle = opened(&mut sftp, "/r1.cfg", OpenFlags::WRITE | OpenFlags::CREATE).await;
+    for (id, offset, data) in [(2, 1 << 20, vec![]), (3, 0, b"hostname r1\n".to_vec())] {
+        let handle = handle.clone();
+        let write = Write {
+            id,
+            handle,
+            offset,
+            data,
+        };
+        sftp.send(vec![Packet::Write(write)]).await;
+        match sftp.answer().await {
+            Packet::Status(status) => assert_eq!(status.status_code, StatusCode::Ok),
+            other => panic!("{other:?}"),
+        }
+    }
+    sftp.send(vec![Packet::Close(Close { id: 4, handle })])
+        .await;
+    match settled(&server, SftpOperation::Upload, "/r1.cfg").await {
+        SftpOutcome::Received { bytes, .. } => assert_eq!(bytes, 12),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.status().uploaded_bytes, 12);
+}

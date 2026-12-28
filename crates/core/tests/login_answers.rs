@@ -1203,6 +1203,25 @@ fn a_telnet_login_waits_when_its_jump_hosts_change() {
 }
 
 #[test]
+fn a_new_telnet_host_says_how_its_login_would_go() {
+    let mut lab = Lab::new(&[("r1.yaml", "address: 10.0.0.1\n".to_owned())]);
+    assert!(lab.profiles().logins_waiting().unwrap().is_empty());
+    lab.rewrite(
+        "new.yaml",
+        &telnet_host(23, &format!("{ANSWER}proxy: socks5://198.51.100.7:1080\n")),
+    );
+    let waiting = lab.profiles().logins_waiting().unwrap();
+    let said: Vec<String> = waiting.iter().map(ToString::to_string).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains(
+            " port 23 over telnet in clear through the proxy socks5://198.51.100.7:1080 is new on this computer"
+        ),
+        "{said:?}"
+    );
+}
+
+#[test]
 fn a_telnet_place_kept_before_jump_hosts_were_recorded_asks_nothing_once() {
     let jump = |address: &str| format!("address: {address}\n");
     let mut lab = Lab::new(&[

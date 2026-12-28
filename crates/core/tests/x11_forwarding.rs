@@ -904,6 +904,7 @@ async fn a_workspace_host_asks_before_anything_reaches_the_device() {
             name: "r1".into(),
             host: "127.0.0.1".into(),
             port: server.port(),
+            through: Vec::new(),
             kind: X11Kind::Limited,
         }
     );

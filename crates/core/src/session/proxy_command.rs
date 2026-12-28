@@ -47,6 +47,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 
 use crate::approvals::Approvals;
 pub use crate::approvals::{ArgumentFile, ProxyCommandKey};
+use crate::plain_file;
 use crate::policy::{self, ProxyCommands};
 use crate::python::RunFolder;
 
@@ -610,7 +611,43 @@ pub(crate) fn refuse_program_text(program: &str) -> Result<(), String> {
             "the program {program} names the Windows device {device}, which is never opened"
         ));
     }
+    if is_per_process(program) {
+        return Err(format!("the program {program} {PER_PROCESS}"));
+    }
     Ok(())
+}
+
+/// Whether the full path `text` leads somewhere else in each process
+/// (`/proc/self/cwd`, `/dev/fd/3`), so that the app and the command find
+/// different files there. Never on Windows, which has no such paths.
+fn is_per_process(text: &str) -> bool {
+    let tidy = tidied(text);
+    cfg!(unix)
+        && ["/proc", "/dev/fd", "/dev/stdin"].iter().any(|place| {
+            tidy.strip_prefix(place)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+}
+
+/// What is said of an [`is_per_process`] path.
+const PER_PROCESS: &str =
+    "is in /proc or /dev/fd, which lead elsewhere in each program: write the file's own full path";
+
+/// `text` (with `/` between its parts) without empty parts and `.`, and with
+/// each `..` taken back.
+fn tidied(text: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for (at, part) in text.split('/').enumerate() {
+        match part {
+            "" | "." if at > 0 => {}
+            ".." if parts.len() > 1 => {
+                parts.pop();
+            }
+            ".." if parts == [""] => {}
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 /// Whether the folder `text` is compared as text only, never looked at:
@@ -633,41 +670,113 @@ fn url_scheme(text: &str) -> Option<usize> {
     valid.then_some(colon + 3)
 }
 
+/// How far the host and port of a URL go in the text after its `://`.
+/// `None` if no host stands there: `x:///etc/x` names a path, and
+/// `x://:../y` is a list.
+fn url_end(rest: &str) -> Option<usize> {
+    let host_end = rest.find(['/', '\\', ',']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    let after_brackets = host.rfind(']').map_or(host, |at| &host[at..]);
+    let port = after_brackets.rsplit_once(':').map(|(_, port)| port);
+    let is_host = !host.is_empty()
+        && !host.starts_with(':')
+        && port.is_none_or(|port| port.contains('@') || is_port(port));
+    is_host.then_some(host_end)
+}
+
+fn is_port(text: &str) -> bool {
+    text == "%p" || text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The path that a program reading a list (`NAME=x://home/me:...`) finds in
+/// the URL `url`, whose scheme ends at `scheme` and whose host ends at
+/// `host_end`: `//home/me`, which is `/home/me`. A port after the host makes it a plain URL, but
+/// for `set`: the value of a variable (`NAME=`), which may be a list anyway.
+/// `None` as well for a URL alone, neither set (`glued`) nor going on.
+fn listed_path(url: &str, scheme: usize, host_end: usize, set: bool, glued: bool) -> Option<&str> {
+    let until = url[scheme..]
+        .find([':', ','])
+        .map_or(url.len(), |at| scheme + at);
+    let goes_on = url[until..].starts_with(':');
+    let port = goes_on && until < host_end && is_port(&url[until + 1..host_end]);
+    let list = set || (!port && (goes_on || glued));
+    list.then(|| &url[scheme - 1..until])
+}
+
+/// Where the scheme of a URL starts whose `://` is at `colon` of `arg`, if one
+/// does, not before `from`.
+fn scheme_before(arg: &str, from: usize, colon: usize) -> Option<usize> {
+    if !arg[colon..].starts_with("://") {
+        return None;
+    }
+    (from..colon)
+        .filter(|at| arg.is_char_boundary(*at))
+        .find(|at| url_scheme(&arg[*at..]) == Some(colon + 3 - at))
+}
+
 /// The absolute paths an argument names, read from its text alone (no
 /// file is looked at): the argument is cut at `=`, `@`, `,` and at a `:`
 /// that is not a drive letter's, and each piece, an option's dashes and
-/// one glued letter taken off (`-F/x`, `-FC:\x`), is a URL (`https://`,
-/// `ssh://`: not a path, never opened), a plain word (`bastion`,
-/// `user@bastion`, `%h:%p`, `proxy:1080`, `portNumber=22`), or a path.
+/// one glued letter taken off (`-F/x`, `-FC:\x`), is a URL ([`url_end`]),
+/// a plain word (`bastion`, `user@bastion`, `%h:%p`, `proxy:1080`,
+/// `portNumber=22`), or a path.
 /// Refused, before anything is opened: a network or device path, a
 /// `file:` URL, and a relative path (one holding a `/` or `\` that is not
 /// absolute, or one starting with `~`), which the command would read
-/// against a folder the app does not check. The rest are the absolute
-/// paths, which the approval covers.
+/// against a folder the app does not check. Behind a URL's host only what is
+/// absolute, starts with `~` or goes up with `..` counts as a path. The rest
+/// are the absolute paths, which the approval covers.
 fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
     let bytes = arg.as_bytes();
     let is_sep = |at: usize| matches!(bytes.get(at), Some(b'/' | b'\\'));
     let mut paths = Vec::new();
+    // The value of a variable: `NAME=...`.
+    let variable = arg.find('=').filter(|at| {
+        let name = &bytes[..*at];
+        name.first().is_some_and(|b| !b.is_ascii_digit())
+            && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    });
     let mut start = 0;
+    // What is before this is in a URL, behind its host.
+    let mut url_until = 0;
     while start <= arg.len() {
         let rest = &arg[start..];
-        // A URL runs to the next `,`.
         if let Some(scheme) = url_scheme(rest) {
-            if rest[..scheme].eq_ignore_ascii_case("file://") {
+            if rest[..scheme].to_ascii_lowercase().contains("file") {
                 return Err(format!(
                     "the argument {arg} holds a file: URL: write the file's absolute path instead"
                 ));
             }
-            match rest.find(',') {
-                Some(comma) => {
-                    start += comma + 1;
-                    continue;
+            let Some(host) = url_end(&rest[scheme..]) else {
+                // What stands where the host does is read as any other piece.
+                start += scheme;
+                continue;
+            };
+            let host_end = scheme + host;
+            if cfg!(unix) {
+                let set = variable.is_some_and(|at| at + 1 == start);
+                let glued = start > 0 && bytes[start - 1] == b'=';
+                if let Some(listed) = listed_path(rest, scheme, host_end, set, glued) {
+                    if is_per_process(listed) {
+                        return Err(format!(
+                            "the argument {arg} names a path that {PER_PROCESS}"
+                        ));
+                    }
+                    paths.push(listed);
                 }
-                None => break,
             }
+            // Its path is the server's, up to a `:`, where a list goes on.
+            let tail = start + host_end;
+            url_until = arg[tail..].find(',').map_or(arg.len(), |at| tail + at);
+            start = match arg[tail..url_until].find(':').map(|at| tail + at) {
+                Some(colon) => scheme_before(arg, tail, colon).unwrap_or(colon + 1),
+                None => url_until + 1,
+            };
+            continue;
         }
+        let in_url = start < url_until;
         // The piece, to the next cut.
-        let mut end = arg.len();
+        let (mut end, mut next) = (arg.len(), arg.len() + 1);
         for (at, c) in rest.char_indices() {
             let at = start + at;
             // A drive letter's `:` (Windows only): one letter, alone at the
@@ -690,7 +799,10 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
                             && option.as_bytes()[0].is_ascii_alphabetic())
                 };
             if matches!(c, '=' | '@' | ',') || (c == ':' && !drive_colon) {
-                end = at;
+                (end, next) = (at, at + 1);
+                if let Some(scheme) = scheme_before(arg, start, at).filter(|_| in_url) {
+                    (end, next) = (scheme, scheme);
+                }
                 break;
             }
         }
@@ -713,6 +825,15 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
             ));
         }
         let separator = path.contains(['/', '\\']);
+        let servers = in_url
+            && device_name(path).is_none()
+            && !path.starts_with(['~', '/', '\\'])
+            && !Path::new(path).is_absolute()
+            && !path.split(['/', '\\']).any(|part| part.ends_with(".."));
+        if servers {
+            start = next;
+            continue;
+        }
         if path.starts_with('~') || (separator && !Path::new(path).is_absolute()) {
             return Err(format!(
                 "the argument {arg} holds a relative path, which the command would read against a folder the app does not check: write it as an absolute path, which the approval can cover ({})",
@@ -729,9 +850,14 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
             ));
         }
         if separator {
+            if is_per_process(path) {
+                return Err(format!(
+                    "the argument {arg} names a path that {PER_PROCESS}"
+                ));
+            }
             paths.push(path);
         }
-        start = end + 1;
+        start = next;
     }
     Ok(paths)
 }
@@ -744,6 +870,7 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
 fn named_paths(arg: &str) -> Result<Vec<&str>, String> {
     let blanks = |text: &str| text.chars().filter(|c| c.is_whitespace()).count();
     let whole = arg_paths(arg)?;
+    on_this_computer(arg, &whole)?;
     let in_paths: usize = whole
         .iter()
         .filter(|path| {
@@ -764,7 +891,19 @@ fn named_paths(arg: &str) -> Result<Vec<&str>, String> {
     for word in arg.split_whitespace() {
         paths.extend(arg_paths(word)?);
     }
+    on_this_computer(arg, &paths)?;
     Ok(paths)
+}
+
+/// Refuses one of `paths` that a link leads to a network share: looking at it
+/// would sign in there, as for one written so.
+fn on_this_computer(arg: &str, paths: &[&str]) -> Result<(), String> {
+    for path in paths {
+        plain_file::refuse_shares_on_the_way(Path::new(path)).map_err(|why| {
+            format!("the path {path} in the argument {arg} cannot be used: {why}")
+        })?;
+    }
+    Ok(())
 }
 
 /// Whether `text` (in [`comparable`] form) holds the folder `folder`
@@ -826,9 +965,10 @@ fn fingerprint(
         .collect();
     for arg in argv {
         let text = comparable(arg);
+        let tidy = tidied(&text);
         if let Some((folder, _)) = mentions
             .iter()
-            .find(|(_, mention)| holds_folder(&text, mention))
+            .find(|(_, mention)| holds_folder(&text, mention) || holds_folder(&tidy, mention))
         {
             return Err(refusal(arg, folder));
         }
@@ -959,8 +1099,12 @@ pub fn resolve_program(program: &str) -> Result<PathBuf, String> {
     let path = Path::new(program);
     refuse_program_text(program)?;
     if path.is_absolute() {
-        return if is_program(path) {
-            Ok(path.to_path_buf())
+        // Before it is looked at.
+        plain_file::refuse_shares_on_the_way(path)
+            .map_err(|why| format!("the program {program} cannot be used: {why}"))?;
+        let path = as_started(path, cfg!(windows));
+        return if is_program(&path) {
+            Ok(path)
         } else {
             Err(format!(
                 "the program {program} does not exist, or is not a program"
@@ -999,13 +1143,29 @@ pub fn resolve_program(program: &str) -> Result<PathBuf, String> {
         for extension in &extensions {
             let mut name = OsString::from(program);
             name.push(extension);
-            let candidate = folder.join(name);
+            let candidate = as_started(&folder.join(name), cfg!(windows));
             if is_program(&candidate) {
                 return Ok(candidate);
             }
         }
     }
     Err(format!("the program {program} was not found on the PATH"))
+}
+
+/// The file that starts for `path`: on Windows, the one with `.exe` added to
+/// a name without it, if that is there (`relay` starts `relay.exe`).
+fn as_started(path: &Path, windows: bool) -> PathBuf {
+    let ends_in_exe = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    if windows && !ends_in_exe {
+        let mut with = path.as_os_str().to_owned();
+        with.push(".exe");
+        if is_program(Path::new(&with)) {
+            return with.into();
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Whether `path` is a file this computer may run.
@@ -1833,6 +1993,107 @@ mod tests {
         assert!(files("ProxyCommand=ssh -W 10.0.0.7:22 bastion".into()).is_empty());
     }
 
+    /// However a path in an argument is written, the file the command would
+    /// find is the one that is looked at.
+    #[cfg(unix)]
+    #[test]
+    fn no_spelling_of_a_path_gets_round_the_checks() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let real = std::fs::canonicalize(temp.path()).unwrap();
+        let workspace = real.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let program = real.join("relay.exe");
+        std::fs::write(&program, "x").unwrap();
+        let at = real.display().to_string();
+        let bare = at.trim_start_matches('/');
+        for arg in [
+            format!("git+file://{at}/./ws"),
+            format!("xy://{at}/./ws/tools"),
+            format!("NAME=xy://{bare}/./ws/tools"),
+            format!("NAME=xy://{bare}"),
+            format!("NAME=xy://:{at}/./ws/tools"),
+            format!("NAME=https://host.example/x:{at}/./ws/tools"),
+            "NAME=xy://:../../home/me/ws".into(),
+            "NAME=xy://a:../../home/me/ws".into(),
+            "NAME=xy://a/b:../../home/me/ws".into(),
+            "/proc/self/cwd/relay.py".into(),
+            "-F/./proc/self/cwd/relay.py".into(),
+            "--x=/dev/../dev/fd/3".into(),
+        ] {
+            let refused = fingerprint(
+                &program,
+                std::slice::from_ref(&arg),
+                std::slice::from_ref(&workspace),
+            );
+            assert!(refused.is_err(), "{arg}");
+        }
+        assert!(resolve_program("/proc/self/exe").is_err());
+        for arg in [
+            "https://proxy.example:8443/connect?to=a/b",
+            "ssh://me@bastion:22/x",
+            "http://me:secret@proxy.example/x",
+            "wss://[2001:db8::1]:443/x",
+            "tcp://%h:%p",
+            "a=https://one.example/x,https://two.example/y",
+            "wss://gw.example/%h:%p/ssh",
+            "wss://gw.example/connect?target=tcp://%h:%p",
+            "wss://gw.example/x:1/tcp://%h:%p",
+            "https://gw/x?t=10:30/a",
+            "unix:///run/enodix-no-such.sock",
+        ] {
+            let taken = fingerprint(&program, &[arg.into()], std::slice::from_ref(&workspace));
+            assert_eq!(taken.unwrap().1, [], "{arg}");
+        }
+    }
+
+    /// Nothing is looked at behind a link that leads to a network share.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_share_is_refused_before_it_is_followed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let program = temp.path().join("relay.exe");
+        std::fs::write(&program, "x").unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink("//server.invalid/share", &link).unwrap();
+        let through = link.join("relay");
+        let refused = resolve_program(&through.display().to_string()).unwrap_err();
+        assert!(refused.contains("network share"), "{refused}");
+        for arg in [
+            format!("-F{}", through.display()),
+            format!("--x={} %h", through.display()),
+        ] {
+            let refused = fingerprint(&program, std::slice::from_ref(&arg), &[]).unwrap_err();
+            assert!(refused.contains("network share"), "{arg}: {refused}");
+        }
+    }
+
+    /// Windows adds `.exe` to a name without it when that file is there: that
+    /// is the one shown, hashed and started.
+    #[test]
+    fn the_file_that_starts_is_the_one_checked() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let file = |name: &str| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        };
+        let (relay, versioned) = (file("relay"), file("relay.v2"));
+        assert_eq!(as_started(&relay, true), relay);
+        let (exe, versioned_exe) = (file("relay.exe"), file("relay.v2.exe"));
+        assert_eq!(as_started(&relay, true), exe);
+        assert_eq!(as_started(&versioned, true), versioned_exe);
+        assert_eq!(as_started(&exe, true), exe);
+        assert_eq!(as_started(&relay, false), relay);
+        if cfg!(windows) {
+            assert_eq!(resolve_program(&relay.display().to_string()), Ok(exe));
+        }
+    }
+
     /// A folder that holds the workspace leads to its files too.
     #[test]
     fn a_folder_that_holds_the_workspace_is_refused_in_an_argument() {
@@ -1904,6 +2165,8 @@ mod tests {
             format!("@{}", config.display()),
             format!("k=v,cfg={}", config.display()),
             format!("--config={}", config.display()),
+            #[cfg(unix)]
+            format!("unix://{}", config.display()),
         ] {
             let (_, files) = fingerprint(&program, std::slice::from_ref(&arg), &[]).unwrap();
             assert_eq!(files.len(), 1, "{arg}");
@@ -1935,16 +2198,70 @@ mod tests {
             "portNumber=%p",
             "-o",
             "StrictHostKeyChecking=yes",
-            "https://proxy.example/connect",
-            "--url=ssh://bastion:22/x",
             "a~b",
         ] {
             assert_eq!(arg_paths(arg), Ok(Vec::new()), "{arg}");
         }
+        for arg in [
+            "https://proxy.example/connect",
+            "http://home:3128",
+            "--proxy=http://home:3128",
+            "--url=ssh://bastion:22/x",
+            "https://:443",
+            "http://:80",
+            "socks5://",
+        ] {
+            assert_eq!(arg_paths(arg), Ok(Vec::new()), "{arg}");
+        }
+        for arg in [
+            "https://gw/x:~/a",
+            "https://gw/x:a/../../b",
+            "https://gw/x:-F../b",
+            "https://gw/x:1,a/b",
+        ] {
+            assert!(arg_paths(arg).is_err(), "{arg}");
+        }
+        #[cfg(unix)]
+        for (arg, path) in [
+            ("unix:///x", "/x"),
+            ("unix:///var/run/x.sock", "/var/run/x.sock"),
+            ("unix:///run/relay/secret.sock", "/run/relay/secret.sock"),
+            ("NAME=xy://home:3128", "/home"),
+            ("--x=xy://home/me", "/home/me"),
+            ("xy://home/me:b", "/home/me"),
+        ] {
+            assert_eq!(arg_paths(arg), Ok(vec![path]), "{arg}");
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            arg_paths("https://gw/x:/etc/y"),
+            Ok(vec!["/gw/x", "/etc/y"])
+        );
         assert!(ProxyCommandSpec::parse(
             "ssh -W [%h]:%p -J a,b user@bastion -o portNumber=%p proxy:1080 TCP:%h:%p"
         )
         .is_ok());
+    }
+
+    /// Whatever is written is read or refused, and what is read is a part of
+    /// it.
+    #[test]
+    fn no_argument_stops_the_reading() {
+        const PARTS: &[&str] = &[
+            "://", ":", "/", "\\", "=", "@", ",", "-", "~", "..", "x", "unix", "file", "C:", "%p",
+            "22", "[", "]", " ", "\u{e9}", "?", "NAME=", "://:", "xy://",
+        ];
+        let mut state = 1u32;
+        for _ in 0..200_000 {
+            let mut arg = String::new();
+            for _ in 0..8 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                arg.push_str(PARTS[(state >> 16) as usize % PARTS.len()]);
+            }
+            for path in arg_paths(&arg).unwrap_or_default() {
+                assert!(arg.contains(path), "{arg}");
+            }
+        }
     }
 
     /// A relative path, glued to an option or not, is refused with a

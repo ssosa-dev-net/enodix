@@ -9,7 +9,7 @@ mod support;
 use as_listed::AsListed;
 use std::fs;
 
-use enodix_core::platform::{PlatformDefinition, PlatformSource, BUILT_IN_PLATFORMS};
+use enodix_core::platform::{find_listed, PlatformDefinition, PlatformSource, BUILT_IN_PLATFORMS};
 use enodix_core::workspace::{EditError, HostId, Workspace, PLATFORMS_FILE};
 use support::workspaces::{fixture, fixture_copy, read};
 use tempfile::TempDir;
@@ -926,4 +926,30 @@ fn secret_patterns_are_read_and_checked() {
         mine.error
     );
     assert_eq!(matched(&workspace, "mine"), None);
+}
+
+#[test]
+fn a_name_finds_the_same_definition_in_the_list_of_names() {
+    let (_temp, workspace) = workspace_with(
+        "one:\n  prompt: '#'\n  other_names: [Two, shared, ios]\ntwo:\n  prompt: '('\nthree:\n  prompt: '#'\n  other_names: [Shared, THIRD]\n",
+    );
+    let names = workspace.platform_names();
+    for name in ["one", "two", "shared", "ios", "third", "three"] {
+        let found = find_listed(workspace.platforms(), name).unwrap();
+        assert_eq!(names[name].definition, found.definition.name, "{name}");
+        assert_eq!(names[name].usable, found.error.is_none(), "{name}");
+    }
+}
+
+#[test]
+fn a_definition_has_a_number_of_other_names() {
+    let names = |count: usize| {
+        let names: Vec<String> = (0..count).map(|n| format!("n{n}")).collect();
+        format!("x:\n  prompt: '#'\n  other_names: [{}]\n", names.join(","))
+    };
+    let (_temp, workspace) = workspace_with(&names(100));
+    assert!(workspace.problems().is_empty());
+    let (_temp, workspace) = workspace_with(&names(101));
+    let said = &workspace.problems()[0].message;
+    assert!(said.contains("more than 100 names"), "{said}");
 }

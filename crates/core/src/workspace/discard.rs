@@ -111,6 +111,7 @@ impl Workspace {
 
     /// What the folder at `path` holds on disk now.
     pub(super) fn folder_contents(&self, path: &str) -> Result<FolderContents, EditError> {
+        super::no_link_above(&self.root, &format!("{path}/"))?;
         let mut contents = FolderContents {
             nothing_to_lose: true,
             ..FolderContents::default()
@@ -177,6 +178,14 @@ impl Workspace {
     /// Deletes the files and folders `paths` of the workspace, each to the
     /// recycle bin where there is one; answers for each.
     pub(super) fn discard(&self, paths: &[&str]) -> Vec<Result<(), EditError>> {
+        // None is deleted if one of them is no longer in the workspace.
+        for path in paths {
+            if let Err(refused) = super::no_link_above(&self.root, path) {
+                let why = refused.to_string();
+                let refused = paths.iter().map(|_| Err(EditError::Invalid(why.clone())));
+                return refused.collect();
+            }
+        }
         let files: Vec<PathBuf> = paths.iter().map(|path| self.root.join(path)).collect();
         let binned = if self.recycle_bin {
             bin::recycle(&files)

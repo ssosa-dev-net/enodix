@@ -136,6 +136,18 @@ impl ProxySetting {
         if host.is_empty() {
             return Err(format!("`{text}` names no host: it {PROXY_RULE}"));
         }
+        if !super::forward::plain_host(host) {
+            let other: Vec<String> = host
+                .chars()
+                .filter(|c| !super::forward::plain_host(c.encode_utf8(&mut [0; 4])))
+                .map(|c| format!("U+{:04X}", u32::from(c)))
+                .take(5)
+                .collect();
+            return Err(format!(
+                "the proxy's host is written with letters, digits, `.`, `-` and `_` only, so that it reads as what it is, and this one holds {}: write an international name in its xn-- form",
+                other.join(", ")
+            ));
+        }
         let port = port
             .parse::<u16>()
             .ok()

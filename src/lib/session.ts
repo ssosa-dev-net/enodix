@@ -15,6 +15,7 @@ import {
 } from "./jumps.svelte";
 import type { TabId } from "./layout";
 import type { InputOrigin } from "./terminalInput";
+import { visible } from "./visible";
 import type {
   FlowControl,
   Parity,
@@ -400,6 +401,15 @@ export interface AgentForwardingQuestion {
   /** The address and port connected to. */
   host: string;
   port: number;
+  /** What the connection goes through: the proxy, then each jump host's
+   * address and port. */
+  through: string[];
+}
+
+/** The way to the host of a question about a forwarding, to stand after its
+ * address: nothing if it is direct. */
+export function throughText(through: string[]): string {
+  return through.length > 0 ? `, through ${visible(through.join(", "))}` : "";
 }
 
 /**
@@ -443,6 +453,9 @@ export interface RemoteForwardQuestion {
   /** The address and port connected to. */
   host: string;
   port: number;
+  /** What the connection goes through: the proxy, then each jump host's
+   * address and port. */
+  through: string[];
   /** The forward's name in the workspace, and as written. */
   forward: string;
   spec: string;
@@ -542,8 +555,9 @@ export interface Session {
     question: Pick<RemoteForwardQuestion, "id" | "spec">,
     decision: RemoteForwardDecision,
   ): void;
-  /** Answers the backup on login's question (`asking`). */
-  decideLoginBackup(decision: LoginBackupDecision): void;
+  /** Answers the backup on login's question (`asking`) by its `id`; dropped
+   * if another question waits by then. */
+  decideLoginBackup(question: number, decision: LoginBackupDecision): void;
   resize(size: TerminalSize): void;
   /**
    * Closes the session once the input queued before it has gone. A paste
@@ -769,6 +783,7 @@ export type LoginBackupOutcome =
 
 /** What a backup on login asks before it first runs for a host (#89). */
 export interface LoginBackupQuestion {
+  id: number;
   /** The host's name. */
   name: string;
   /** The lines it sends, in order. */
@@ -1200,8 +1215,8 @@ export async function openSession(
         spec: question.spec,
         decision,
       }),
-    decideLoginBackup: (decision) =>
-      send(id, "session_decide_login_backup", { decision }),
+    decideLoginBackup: (question, decision) =>
+      send(id, "session_decide_login_backup", { question, decision }),
     resize: (size) => send(id, "session_resize", { size }),
     close: () => stopSession(id, "session_close"),
     async reconnect(size, automatic = false, confirmed = []) {

@@ -25,6 +25,13 @@ enum Part {
     Variable(String),
 }
 
+/// The longest text a template is filled to, in bytes: four times what a
+/// workspace file may hold.
+pub const MOST_FILLED: usize = 16 << 20;
+
+/// The longest web address or path a template is filled to, in bytes.
+pub const MOST_IN_AN_ADDRESS: usize = 16 << 10;
+
 const OPEN: &str = "{{";
 const CLOSE: &str = "}}";
 
@@ -77,17 +84,15 @@ impl Template {
     }
 
     /// The text with every variable replaced by its value in `values`; if
-    /// some have none, which ones (and no text).
-    pub fn fill(&self, values: &Variables) -> Result<String, MissingVariables> {
-        let missing: Vec<String> = self
-            .variables()
-            .into_iter()
-            .filter(|name| values.get(name).is_none())
-            .collect();
-        if !missing.is_empty() {
-            return Err(MissingVariables { names: missing });
-        }
-        let mut text = String::new();
+    /// some have none, which ones (and no text). None longer than
+    /// [`MOST_FILLED`] is made.
+    pub fn fill(&self, values: &Variables) -> Result<String, Unfilled> {
+        self.fill_up_to(values, MOST_FILLED)
+    }
+
+    /// [`Self::fill`], for a text of at most `most` bytes.
+    pub fn fill_up_to(&self, values: &Variables, most: usize) -> Result<String, Unfilled> {
+        let mut text = String::with_capacity(self.length(values, |_| false, most)?);
         for part in &self.parts {
             match part {
                 Part::Text(literal) => text.push_str(literal),
@@ -99,20 +104,15 @@ impl Template {
 
     /// The template filled from `values`, but for the variables `later`
     /// says are filled later (snippet steps' captured values, #162): those
-    /// stay as their names. If some others have no value, which ones.
+    /// stay as their names. If some others have no value, which ones. No
+    /// more than `most` bytes are filled.
     pub(crate) fn fill_except(
         &self,
         values: &Variables,
         later: impl Fn(&str) -> bool,
-    ) -> Result<Vec<Filled>, MissingVariables> {
-        let missing: Vec<String> = self
-            .variables()
-            .into_iter()
-            .filter(|name| !later(name) && values.get(name).is_none())
-            .collect();
-        if !missing.is_empty() {
-            return Err(MissingVariables { names: missing });
-        }
+        most: usize,
+    ) -> Result<Vec<Filled>, Unfilled> {
+        self.length(values, &later, most)?;
         let mut filled: Vec<Filled> = Vec::new();
         let push_text = |filled: &mut Vec<Filled>, text: &str| match filled.last_mut() {
             Some(Filled::Text(last)) => last.push_str(text),
@@ -128,6 +128,35 @@ impl Template {
             }
         }
         Ok(filled)
+    }
+
+    /// How long the text is once filled, worked out before any of it is
+    /// made: a value counts wherever its variable stands.
+    fn length(
+        &self,
+        values: &Variables,
+        later: impl Fn(&str) -> bool,
+        most: usize,
+    ) -> Result<usize, Unfilled> {
+        let missing: Vec<String> = self
+            .variables()
+            .into_iter()
+            .filter(|name| !later(name) && values.get(name).is_none())
+            .collect();
+        if !missing.is_empty() {
+            return Err(Unfilled::Missing(MissingVariables { names: missing }));
+        }
+        let length = self.parts.iter().fold(0usize, |length, part| {
+            length.saturating_add(match part {
+                Part::Text(literal) => literal.len(),
+                Part::Variable(name) if later(name) => name.len(),
+                Part::Variable(name) => values.get(name).map_or(0, str::len),
+            })
+        });
+        if length > most {
+            return Err(Unfilled::TooLong { most });
+        }
+        Ok(length)
     }
 }
 
@@ -216,6 +245,22 @@ pub struct MissingVariables {
     pub names: Vec<String>,
 }
 
+fn size(bytes: usize) -> String {
+    match bytes >> 20 {
+        0 => format!("{} KB", bytes >> 10),
+        megabytes => format!("{megabytes} MB"),
+    }
+}
+
+/// Why a template was not filled.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Unfilled {
+    #[error(transparent)]
+    Missing(MissingVariables),
+    #[error("it is longer than {} with the values of its variables", size(*.most))]
+    TooLong { most: usize },
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -257,5 +302,21 @@ mod tests {
         assert_eq!(template.fill(&values).unwrap().len(), 300_000);
         let took = started.elapsed();
         assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+
+    #[test]
+    fn a_text_is_not_made_longer_than_it_may_be() {
+        let value = "x".repeat(1 << 20);
+        let values = Variables::from_iter([("n", value.as_str())]);
+        let filled = |times: usize| Template::parse(&"{{n}}".repeat(times)).fill(&values);
+        assert_eq!(filled(16).unwrap().len(), MOST_FILLED);
+        for times in [17, 200_000] {
+            let most = MOST_FILLED;
+            assert_eq!(filled(times), Err(Unfilled::TooLong { most }));
+        }
+        let steps = Template::parse("{{n}}{{n}}{{kept}}");
+        let kept = |name: &str| name == "kept";
+        assert!(steps.fill_except(&values, kept, 3 << 20).is_ok());
+        assert!(steps.fill_except(&values, kept, 2 << 20).is_err());
     }
 }

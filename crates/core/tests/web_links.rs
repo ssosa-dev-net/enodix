@@ -301,3 +301,17 @@ fn a_filled_link_is_checked_too() {
         Err(WebLinkError::NotAUrl { .. })
     ));
 }
+
+#[test]
+fn a_link_longer_than_an_address_is_not_opened() {
+    let link = WebLink::new("GUI", format!("http://x/{}", "{{n}}".repeat(200_000)));
+    let filled = |value: &str| link.open_url(&[("n", value)].into_iter().collect());
+    let error = filled(&"1".repeat(1_000_000)).unwrap_err();
+    assert!(matches!(error, WebLinkError::TooLong(_)), "{error:?}");
+    assert!(error.to_string().contains("longer than 16 KB"), "{error}");
+    let link = WebLink::new("GUI", "http://x/{{n}}");
+    let value = "1".repeat(8_000);
+    assert!(link
+        .open_url(&[("n", value.as_str())].into_iter().collect())
+        .is_ok());
+}

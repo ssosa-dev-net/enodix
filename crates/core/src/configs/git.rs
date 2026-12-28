@@ -563,10 +563,7 @@ fn write_if_changed(root: &Path, relative: &str, text: &[u8]) -> Result<(), Stri
         }
     }
     let folder = names::open_folder_creating(root, folders).map_err(refusal_text)?;
-    if names::read_plain_file(root, &folder, name)
-        .map_err(refusal_text)?
-        .is_some_and(|kept| kept == text)
-    {
+    if names::plain_file_holds(root, &folder, name, text).map_err(refusal_text)? {
         return Ok(());
     }
     names::replace_file(root, &folder, name, text).map_err(refusal_text)

@@ -115,6 +115,25 @@ test("a host new on this computer is asked about as such (#343)", () => {
   );
 });
 
+test("a host new on this computer says its way, jump hosts and proxy", () => {
+  show([
+    {
+      ...moved,
+      was: null,
+      way: "telnet",
+      now: {
+        address: "203.0.113.9",
+        port: 23,
+        via: "socks5://198.51.100.7:1080",
+        jumps: ["10.0.0.9"],
+      },
+    },
+  ]);
+  expect(target.querySelector("[data-address-change]")?.textContent).toBe(
+    "r1 at 203.0.113.9 port 23 over telnet in clear through the jump host 10.0.0.9 and the proxy socks5://198.51.100.7:1080 is new on this computer: the login of the profile lab has not gone to it from here before",
+  );
+});
+
 test("a typed password is named as one, beside a jump host's stored one", () => {
   show([
     { ...moved, profile: "" },
@@ -191,4 +210,16 @@ test("the host-key card of a host that did not move says nothing of it", () => {
   });
   flushSync();
   expect(target.querySelector("[data-host-key-moved]")).toBeNull();
+});
+
+test("letters that look like others are said in plain ones", () => {
+  show([
+    {
+      ...moved,
+      now: { ...moved.now, address: "core.ex\u0430mple.net", via: null },
+    },
+  ]);
+  expect(target.querySelector("[data-address-change]")?.textContent).toContain(
+    "core.ex\u0430mple.net (in plain letters core.xn--exmple-4nf.net)",
+  );
 });

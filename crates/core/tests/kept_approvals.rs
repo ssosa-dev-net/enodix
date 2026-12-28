@@ -25,7 +25,7 @@ use enodix_core::session::{
     AgentApprovals, AgentForwardingKey, AntiIdleText, RemoteForwardApprovals, RemoteForwardKey,
     X11Approvals,
 };
-use enodix_core::workspace::{SavedJob, Workspace};
+use enodix_core::workspace::{SavedJob, Snippet, Workspace};
 use serde_json::{json, Value};
 use support::jobs::{folder, host, snippet, Lab};
 use support::TestSshServer;
@@ -78,6 +78,7 @@ fn agent_to(host: &str) -> AgentForwardingKey {
         host: host.into(),
         address: "10.0.0.2".into(),
         port: 22,
+        through: Vec::new(),
     }
 }
 
@@ -90,6 +91,7 @@ fn forward(spec: &str) -> RemoteForwardKey {
         port: 22,
         forward: spec.into(),
         to_addresses: Vec::new(),
+        through: vec!["10.0.0.1:22".into()],
     }
 }
 
@@ -139,6 +141,15 @@ fn give_every_kind(data: &Path) {
     let mut workspace = Workspace::open(folder.path()).unwrap();
     approvals.save_job(&mut workspace, None, &send).unwrap();
     approvals.approve_git_folder(git_folder()).unwrap();
+    workspace
+        .save_snippet(None, &Snippet::new("Ping", "ping 10.0.0.1"))
+        .unwrap();
+    let asked = approvals
+        .local_snippet_question(&workspace, "Ping")
+        .unwrap();
+    approvals
+        .approve_local_snippet(&workspace, "Ping", &asked.digest)
+        .unwrap();
     AgentApprovals::in_data_folder(data)
         .remember(agent_to("r1.yaml"))
         .unwrap();
@@ -268,6 +279,7 @@ fn every_kind_is_listed_with_what_it_covers_and_when_it_was_given() {
     assert!(x11.allows.contains("what you copy"), "{}", x11.allows);
     let opened = one(&list, ApprovalKind::PortForward);
     assert_eq!(values(opened, "Forward"), ["L 8080:db:5432"]);
+    assert_eq!(values(opened, "Through"), ["10.0.0.1:22"]);
     assert!(
         opened.allows.contains("127.0.0.1:8080") && opened.allows.contains("db:5432"),
         "{}",
@@ -479,7 +491,8 @@ fn an_entry_given_now_holds_what_earlier_versions_read_and_a_date() {
     let mut forward = json_of(&data.path().join(FORWARDS_FILE))["always"][0].clone();
     assert!(forward.as_object_mut().unwrap().remove("given").is_some());
     assert_eq!(forward["forward"], "L 8080:db:5432");
-    assert_eq!(forward.as_object().unwrap().len(), 7);
+    assert_eq!(forward["through"], json!(["10.0.0.1:22"]));
+    assert_eq!(forward.as_object().unwrap().len(), 8);
 }
 
 /// A file a newer version wrote: its fields and its own kinds survive an
@@ -837,4 +850,61 @@ async fn a_job_is_stopped_in_pre_flight_again_once_its_definition_is_taken_back(
         Err(StartError::NotApproved(vec!["mine".into()]))
     );
     assert_eq!(server.connections(), 0);
+}
+
+/// A snippet runs in a shell on this computer once the user said yes to what
+/// it holds, whatever it is called; changed, it asks again.
+#[test]
+fn a_snippet_asks_once_before_it_runs_on_this_computer() {
+    let data = TempDir::new().unwrap();
+    let folder = TempDir::new().unwrap();
+    let mut workspace = Workspace::open(folder.path()).unwrap();
+    let approvals = Approvals::in_data_folder(data.path());
+    let ping = workspace
+        .save_snippet(
+            None,
+            &Snippet::new("Ping", "ping {{address}}\necho \u{202e}x"),
+        )
+        .unwrap();
+
+    let asked = approvals
+        .local_snippet_question(&workspace, "Ping")
+        .unwrap();
+    assert_eq!(asked.lines, ["ping {{address}}", "echo \\u{202E}x"]);
+    assert_eq!(approvals.local_snippet_question(&workspace, "None"), None);
+    approvals
+        .approve_local_snippet(&workspace, "Ping", &asked.digest)
+        .unwrap();
+    assert_eq!(approvals.local_snippet_question(&workspace, "Ping"), None);
+
+    // The same under another name; another text, or steps, is another thing.
+    let renamed = Snippet {
+        name: "Reach".into(),
+        ..ping.clone()
+    };
+    workspace.save_snippet(Some(&ping), &renamed).unwrap();
+    assert_eq!(approvals.local_snippet_question(&workspace, "Reach"), None);
+    let changed = Snippet::new("Reach", "ping {{address}}; whoami");
+    workspace.save_snippet(Some(&renamed), &changed).unwrap();
+    let again = approvals
+        .local_snippet_question(&workspace, "Reach")
+        .unwrap();
+    let refused = approvals.approve_local_snippet(&workspace, "Reach", &asked.digest);
+    assert!(refused.unwrap_err().to_string().contains("has changed"));
+    approvals
+        .approve_local_snippet(&workspace, "Reach", &again.digest)
+        .unwrap();
+
+    // Taken back, it asks again.
+    let listed = list(data.path());
+    let text = "ping {{address}}; whoami";
+    let kept = listed.approvals.iter().find(|approval| {
+        approval.kind == ApprovalKind::LocalSnippet && values(approval, "Text") == [text]
+    });
+    KeptApprovals::in_data_folder(data.path())
+        .take_back(ApprovalKind::LocalSnippet, &kept.unwrap().id)
+        .unwrap();
+    assert!(approvals
+        .local_snippet_question(&workspace, "Reach")
+        .is_some());
 }

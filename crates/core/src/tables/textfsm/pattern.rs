@@ -256,11 +256,15 @@ fn possessive(chars: &[char], at: usize) -> bool {
 /// What a `{` starts, if it is a repetition (`{3}`, `{1,3}`, `{,3}`) and not a
 /// brace of the text: what is in it, and how many characters it takes.
 fn repeat(rest: &[char]) -> Option<(String, usize)> {
-    let end = rest.iter().position(|c| *c == '}')?;
+    // Looked at no further than a repetition goes: what comes after may be long.
+    let count = |c: &char| c.is_ascii_digit() || *c == ',';
+    let end = rest.iter().position(|c| !count(c))?;
+    if rest[end] != '}' {
+        return None;
+    }
     let body: String = rest[..end].iter().collect();
     let counts = body.split(',').count() <= 2 && !body.is_empty() && body != ",";
-    let digits = body.chars().all(|c| c.is_ascii_digit() || c == ',');
-    (counts && digits).then_some((body, end + 1))
+    counts.then_some((body, end + 1))
 }
 
 /// Writes the set of characters that starts at `at`, after its `[`; where it

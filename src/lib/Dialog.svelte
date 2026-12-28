@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
+  import FolderGives from "./FolderGives.svelte";
   import type { DialogRequest } from "./inventory.svelte";
   import { keyMark, keysFree } from "./keys";
   import { covered, overWindow } from "./overWindow";
@@ -132,6 +133,10 @@
         </label>
       {/if}
     {/each}
+
+    {#if request.hostIn !== undefined}
+      <FolderGives folder={request.hostIn} />
+    {/if}
 
     {#if error}
       <p class="error" role="alert">{error}</p>

@@ -178,11 +178,11 @@ pub fn check_pattern(pattern: &str) -> Result<(), String> {
 
 /// The longest pattern of a rule, in characters: room for a list of hundreds
 /// of names.
-const MAX_PATTERN: usize = 10_000;
+pub(crate) const MAX_PATTERN: usize = 10_000;
 
 /// How large a compiled pattern may be, in bytes: room for a count such as
 /// `[\w.-]{1,63}`, which is large with every letter there is.
-const PATTERN_SIZE_LIMIT: usize = 4 << 20;
+pub(crate) const PATTERN_SIZE_LIMIT: usize = 4 << 20;
 
 fn compile(pattern: &str) -> Result<Regex, String> {
     let length = pattern.chars().count();

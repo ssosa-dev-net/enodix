@@ -168,6 +168,9 @@ pub struct Transfer {
     /// An upload of what the user saved in the editor, which the record of
     /// the log folder tells apart (#616).
     pub(super) edited: bool,
+    /// A download to a file of the app's own, which the user never opens: it
+    /// gets no mark of where it came from.
+    pub(super) scratch: bool,
 }
 
 /// Where a download that replaces nothing without a yes goes (#524).
@@ -257,6 +260,7 @@ impl Transfer {
             landing: None,
             content: None,
             edited: false,
+            scratch: false,
         }
     }
 
@@ -620,6 +624,10 @@ pub enum TransferError {
     /// No byte moved for the stall limit (three connect timeouts).
     #[error("no byte moved for {} s: the device stopped answering", .after.as_secs())]
     Stalled { after: Duration },
+    /// Bytes came, but so few that the transfer would not end: in a job,
+    /// which nobody may be watching.
+    #[error("hardly anything moved for {} minutes: the device is too slow or keeps the transfer open", .after.as_secs() / 60)]
+    TooSlow { after: Duration },
     /// After an SFTP upload the device holds another size than was sent.
     #[error("the device holds {found} bytes of the {sent} sent")]
     SizeOnDevice { sent: u64, found: u64 },
@@ -3609,7 +3617,9 @@ async fn sftp_upload(
                 },
             }
         }
-        Ok(there) => Some(there.permissions.map(|mode| mode & 0o7777)),
+        // Not the setuid, setgid and sticky bits: the new file is this
+        // login's, whoever owned the old one.
+        Ok(there) => Some(there.permissions.map(|mode| mode & 0o777)),
         Err(TransferError::Device(_)) => None,
         Err(error) => {
             let partial = if resumed.is_some() {
@@ -4411,6 +4421,9 @@ async fn finish_download(
 /// only the file the yes was for, as it was then, is replaced; beside
 /// anything else it gets a numbered name (#524).
 async fn place_download(part: &Path, local: &Path, options: &Transfer, mut done: Done) -> Outcome {
+    if !options.scratch {
+        crate::downloaded::mark(part);
+    }
     let there = tokio::fs::symlink_metadata(local).await.ok();
     if let Some(landing) = &options.landing {
         let agreed = match (landing.replaces, &there) {
@@ -4636,6 +4649,21 @@ fn says_it_is_no_file(message: &str) -> bool {
         .any(|words| message.contains(words))
 }
 
+/// The mode an SCP upload announces for a local file: the usual one, without
+/// the reading the file itself does not allow others here.
+fn sent_mode(metadata: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        0o600 | (metadata.permissions().mode() & 0o044)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        super::scp::USUAL_MODE
+    }
+}
+
 async fn scp_upload(
     connect: &dyn Connect,
     local: &Path,
@@ -4656,8 +4684,12 @@ async fn scp_upload(
         Ok(file) => file,
         Err(error) => return failed(local_error("open", local, error)),
     };
-    let (size, modified) = match file.metadata().await {
-        Ok(metadata) => (metadata.len(), metadata.modified().ok()),
+    let (size, modified, mode) = match file.metadata().await {
+        Ok(metadata) => (
+            metadata.len(),
+            metadata.modified().ok(),
+            sent_mode(&metadata),
+        ),
         Err(error) => return failed(local_error("read", local, error)),
     };
     let modified = modified.filter(|_| keep_time);
@@ -4678,7 +4710,7 @@ async fn scp_upload(
         progress,
     };
     let sent = connection
-        .scp_send_timed(remote, size, &mut source, cancelled(cancel), modified)
+        .scp_send_timed(remote, size, &mut source, cancelled(cancel), modified, mode)
         .await;
     let outcome = match sent {
         Ok(()) => Outcome::Done(Done {

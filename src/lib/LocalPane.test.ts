@@ -331,6 +331,8 @@ test("a folder's summary lists the files saved under another name", async () => 
     files: 1,
     folders: 1,
     bytes: 5,
+    hidden: ["logs/.profile"],
+    hiddenCount: 1,
     skipped: [],
     skippedCount: 0,
     notEnoughSpace: null,
@@ -356,6 +358,9 @@ test("a folder's summary lists the files saved under another name", async () => 
     deletesHeld: null,
   }));
   await click("[data-files-entry-action=download-folder]");
+  expect(
+    target.querySelector("[data-files-folder-hidden]")!.textContent,
+  ).toContain("logs/.profile");
   await click("[data-files-transfer-action=confirm]");
   await settle();
   flushSync();

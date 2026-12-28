@@ -2,10 +2,12 @@
   import { tick } from "svelte";
   import { cardHold } from "./cardHold.svelte";
   import { giveToCard } from "./keys";
-  import type {
-    AgentForwardingDecision,
-    AgentForwardingQuestion,
+  import {
+    throughText,
+    type AgentForwardingDecision,
+    type AgentForwardingQuestion,
   } from "./session";
+  import { visible, visibleName } from "./visible";
 
   interface Props {
     /** The question; a new question needs a new component. */
@@ -21,7 +23,7 @@
   const hold = cardHold();
   const live = $derived(ready && !hold.held);
 
-  const where = $derived(`${question.host} port ${question.port}`);
+  const where = $derived(visible(`${question.host} port ${question.port}`));
   let card: HTMLElement;
 
   // The terminal has focus; take it once the buttons work. The safe answer,
@@ -61,12 +63,13 @@
     tabindex="-1"
     onkeydown={keydown}
   >
-    <h2>Forward your SSH agent to {question.name}?</h2>
+    <h2>Forward your SSH agent to {visibleName(question.name)}?</h2>
     <p>
       The workspace's settings ask to forward your SSH agent to
-      <code data-agent-question-where>{where}</code>. While this session is
-      open, anyone with administrator rights on that device can use the keys in
-      your agent to log in as you elsewhere.
+      <code data-agent-question-where>{where}</code>{throughText(
+        question.through,
+      )}. While this session is open, anyone with administrator rights on that
+      device can use the keys in your agent to log in as you elsewhere.
     </p>
     <p class="hint">
       Forward it only to a device you trust. Your answer stays on this computer;

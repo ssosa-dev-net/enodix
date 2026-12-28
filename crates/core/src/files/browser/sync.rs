@@ -692,6 +692,13 @@ impl FileBrowsers {
                     found.walk.skip(shown, *why);
                     continue;
                 }
+                if let Some(r) = r.as_ref().filter(|_| goes_across(mode, Side::Remote)) {
+                    let folder = matches!(r.kind, Kind::Folder);
+                    if let Err(why) = super::folder::left_out(&name, folder) {
+                        found.walk.skip(shown, why);
+                        continue;
+                    }
+                }
                 let local_path = at.local.join(&name);
                 let remote_path = join_path(&at.remote, &name);
                 let child = |local_exists, remote_exists| Pending {

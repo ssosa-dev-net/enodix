@@ -602,6 +602,23 @@ pub struct SshTarget {
     pub proxy: Option<Proxy>,
 }
 
+impl SshTarget {
+    /// What the connection goes through, in order: the proxy, then each jump
+    /// host's address and port. A proxy command by its program only: which
+    /// arguments it runs with is approved for itself.
+    pub fn through(&self) -> Vec<String> {
+        let proxy = self.proxy.as_ref().map(|proxy| match proxy {
+            Proxy::Server { address, .. } => address.to_string(),
+            Proxy::Command(command) => format!("proxy command {}", command.spec.program),
+        });
+        let jumps = self
+            .jump_hosts
+            .iter()
+            .map(|jump| forward::address_and_port(&jump.host, jump.port));
+        proxy.into_iter().chain(jumps).collect()
+    }
+}
+
 /// A telnet server (or, in [`SessionTarget::Raw`], a raw TCP port).
 /// Telnet has no login of its own: the device asks for one in its output,
 /// and the user answers in the terminal.
@@ -980,7 +997,7 @@ impl QuestionId {
     /// no id is given twice, whichever connection asks (a counter per
     /// connection gave a reconnect's first question the id of the question
     /// before it).
-    fn next() -> Self {
+    pub(crate) fn next() -> Self {
         Self(LAST_QUESTION.fetch_add(1, Ordering::Relaxed) + 1)
     }
 }
@@ -2648,7 +2665,7 @@ impl SessionManager {
         of: SessionId,
         size: TerminalSize,
     ) -> Result<(SessionId, SessionEvents), SessionError> {
-        let (target, of) = {
+        let (target, of, as_of) = {
             let sessions = self.inner.sessions();
             let entry = sessions.get(&of).ok_or(SessionError::NotFound)?;
             if entry.target.transport() != Transport::Ssh {
@@ -2660,16 +2677,15 @@ impl SessionManager {
             if !open.connected.load(Ordering::Acquire) {
                 return Err(SessionError::NotConnected);
             }
-            (entry.target.clone(), of)
+            (entry.target.clone(), of, self.logins_generation())
         };
         // It carries jobs (the backup on login): never the agent.
         let options = OpenOptions {
             of_a_job: true,
             ..OpenOptions::default()
         };
-        Ok(self
-            .add(target, options, None, Some(of), None, size, None, false)
-            .expect("unchecked"))
+        let as_of = Some(as_of);
+        self.add(target, options, None, Some(of), None, size, as_of, false)
     }
 
     /// Adds a session and starts it; `copied`: the session it duplicates,
@@ -2891,7 +2907,7 @@ impl SessionManager {
         id: SessionId,
         size: TerminalSize,
     ) -> Result<(SessionId, SessionEvents), SessionError> {
-        let (target, options, origin, channel_of, copied) = {
+        let (target, options, origin, channel_of, copied, as_of) = {
             let sessions = self.inner.sessions();
             let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
             // It follows the answer the tab it copies gave about forwarding
@@ -2923,20 +2939,20 @@ impl SessionManager {
                 entry.origin.clone(),
                 entry.channel_of,
                 copied,
+                // Read with the login: a lock from here on refuses the copy.
+                self.logins_generation(),
             )
         };
-        Ok(self
-            .add(
-                target,
-                options,
-                origin,
-                channel_of,
-                Some(copied),
-                size,
-                None,
-                false,
-            )
-            .expect("unchecked"))
+        self.add(
+            target,
+            options,
+            origin,
+            channel_of,
+            Some(copied),
+            size,
+            Some(as_of),
+            false,
+        )
     }
 
     /// The hosts of `moves` in the workspace at `root` have new ids (#99):
@@ -3218,8 +3234,7 @@ impl SessionManager {
                     (!channel && entry.options.own_forwards).then_some(&self.inner.own_forwards);
                 let host = remote_approval::HostForwards::of(
                     origin,
-                    &ssh.host,
-                    ssh.port,
+                    ssh,
                     forward_options,
                     own,
                     &self.inner.remote_approvals,
@@ -3254,6 +3269,7 @@ impl SessionManager {
                         name: origin.name().to_owned(),
                         host: ssh.host.clone(),
                         port: ssh.port,
+                        through: ssh.through(),
                     },
                     approvals: self.inner.agent_approvals.clone(),
                     answer: entry.agent_answer.clone(),
@@ -3275,6 +3291,7 @@ impl SessionManager {
                         name: origin.name().to_owned(),
                         host: ssh.host.clone(),
                         port: ssh.port,
+                        through: ssh.through(),
                         kind,
                     },
                     approvals: self.inner.x11_approvals.clone(),
@@ -3514,6 +3531,14 @@ impl SessionManager {
     /// discarded).
     pub fn transport(&self, id: SessionId) -> Result<Transport, SessionError> {
         self.target(id, SessionTarget::transport)
+    }
+
+    /// Whether what is typed into the session `id` runs on this computer: a
+    /// local shell, not the system's ssh client. One that is not there
+    /// counts as one.
+    pub fn runs_here(&self, id: SessionId) -> bool {
+        self.target(id, |target| matches!(target, SessionTarget::Local(_)))
+            .unwrap_or(true)
     }
 
     fn target<T>(

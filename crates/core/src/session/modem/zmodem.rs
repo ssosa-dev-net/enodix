@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use super::super::QuestionId;
 use super::{
-    crc16, create_new, no_answer, seconds, Allowance, Announced, ReceiveLimits, SendFile, Transfer,
+    crc16, no_answer, seconds, Allowance, Announced, ReceiveLimits, SendFile, Transfer,
     TransferDirection, TransferQuestion, TransferState, MAX_RECEIVE_FILES, ROOM_CHECK,
 };
 
@@ -1167,7 +1167,7 @@ impl Incoming {
             } else {
                 folder.join(format!("{base}.{count}.part"))
             };
-            match create_new(&part) {
+            match crate::downloaded::create_new(&part) {
                 Ok(file) => {
                     return Ok(Self {
                         name: name.to_string(),
@@ -1223,7 +1223,7 @@ impl Incoming {
             let path = folder.join(candidate);
             // Claimed first (never replacing anything, never through a
             // link), then the part file put in its place.
-            match create_new(&path) {
+            match crate::downloaded::create_new(&path) {
                 Ok(claimed) => {
                     drop(claimed);
                     return match fs::rename(&self.part, &path) {
@@ -1880,8 +1880,9 @@ impl Receiver {
 /// chosen folder and be a name every system takes as it is, by the one
 /// rule for a name a device gives ([`crate::names::plain_file_name`], the
 /// TFTP server's and the Files tab's too, #351), no longer than
-/// [`MAX_NAME`] bytes, UTF-8, and not one of this receive's own part files
-/// (`.<name>.<key>.part`, which a resume would go on with).
+/// [`MAX_NAME`] bytes, UTF-8, not one Windows acts on by itself
+/// ([`crate::downloaded::acts_by_itself`]) and not one of this receive's own
+/// part files (`.<name>.<key>.part`, which a resume would go on with).
 pub(super) fn checked_name(given: &[u8]) -> Result<String, &'static str> {
     if given.is_empty() {
         return Err("no name");
@@ -1893,6 +1894,7 @@ pub(super) fn checked_name(given: &[u8]) -> Result<String, &'static str> {
         return Err("a name that is not UTF-8");
     };
     crate::names::plain_file_name(name)?;
+    crate::downloaded::acts_by_itself(name)?;
     if name.starts_with('.') && name.to_ascii_lowercase().ends_with(".part") {
         return Err("a name this app keeps for a file cut short");
     }

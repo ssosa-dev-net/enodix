@@ -1342,7 +1342,7 @@ struct ReceiveFile {
 impl ReceiveFile {
     /// A new file at `path`; an error if there is one already.
     fn create(path: PathBuf, size: Option<u64>) -> io::Result<Self> {
-        let file = create_new(&path)?;
+        let file = crate::downloaded::create_new(&path)?;
         Ok(Self {
             writing: path.clone(),
             path,
@@ -1370,7 +1370,7 @@ impl ReceiveFile {
                 format!(".{name}.{count}.part")
             };
             let writing = folder.join(part);
-            match create_new(&writing) {
+            match crate::downloaded::create_new(&writing) {
                 Ok(file) => break (writing, file),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists && count < 1000 => {
                     count += 1;
@@ -2040,13 +2040,6 @@ fn folder_of(path: &Path) -> &Path {
     path.parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
-}
-
-fn create_new(path: &Path) -> io::Result<File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
 }
 
 /// A wait as the reasons say it: "60 seconds", "0.8 seconds".

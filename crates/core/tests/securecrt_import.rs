@@ -607,3 +607,12 @@ fn old_algorithms_are_said_not_turned_on_and_scripts_are_listed_not_read() {
     let shown = serde_json::to_string(&preview).unwrap();
     assert!(!shown.contains("MADE-UP-SCRIPT-BODY"));
 }
+
+#[test]
+fn a_text_of_nothing_but_ampersands_is_read_at_once() {
+    let started = std::time::Instant::now();
+    let text = format!("<VanDyke>{}</VanDyke>", "&".repeat(4_000_000));
+    assert!(SecureCrt::parse_xml(&text).is_err());
+    let took = started.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}

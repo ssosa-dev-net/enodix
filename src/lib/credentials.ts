@@ -166,6 +166,24 @@ export interface AddressChanges {
   changes: AddressChange[];
 }
 
+/** `address` with its host name in the letters of the internet's own names
+ * after it, if it has others: one may look like a letter it is not. */
+function inPlainLetters(address: string): string {
+  const other = /[^\u0000-\u007F]/;
+  if (!other.test(address)) return address;
+  const names = address
+    .split(/[\s/:@[\]]/)
+    .filter((name) => other.test(name))
+    .map((name) => {
+      try {
+        return new URL(`http://${name}/`).hostname;
+      } catch {
+        return "no valid host name";
+      }
+    });
+  return `${address} (in plain letters ${names.join(", ")})`;
+}
+
 /** How `place` reached `way` reads, as the core says it. */
 function placeText(
   place: LoginPlace,
@@ -175,10 +193,31 @@ function placeText(
   tls: boolean,
 ): string {
   if (way === "serial") return `the serial port ${place.address}`;
-  let at = ports ? `${place.address} port ${place.port}` : place.address;
+  let at = inPlainLetters(place.address);
+  if (ports) at += ` port ${place.port}`;
   if (tls) at += place.tls ? " over TLS" : " in clear";
   if (ways) at = `over ${way === "telnet" ? "telnet" : "SSH"} at ${at}`;
   return at;
+}
+
+/** What `place` is reached through, as the core says it; "" for nothing. */
+function throughText(place: LoginPlace, jumps: boolean, proxies: boolean) {
+  const through: string[] = [];
+  if (jumps && place.jumps?.length)
+    through.push(
+      `the jump host${place.jumps.length > 1 ? "s" : ""} ${place.jumps.map(inPlainLetters).join(", ")}`,
+    );
+  if (proxies && place.via)
+    through.push(`the proxy ${inPlainLetters(place.via)}`);
+  return through.length > 0 ? ` through ${through.join(" and ")}` : "";
+}
+
+/** How the place of a host not seen before reads, as the core says it. */
+function newPlaceText(place: LoginPlace, way: LoginWay): string {
+  let at = placeText(place, way, place.port !== 22, false, false);
+  if (way === "telnet")
+    at += place.tls ? " over telnet with TLS" : " over telnet in clear";
+  return at + throughText(place, true, true);
 }
 
 /** "r1 was 10.0.0.1 and is now 203.0.113.9", as the core says it. */
@@ -187,11 +226,11 @@ export function addressChangeText(change: AddressChange): string {
   const way = change.way ?? "ssh";
   const was = change.was;
   if (!was && way === "proxy")
-    return `the proxy login ${change.name} has not gone to a proxy from this computer before and would now go to the proxy ${change.now.address}`;
+    return `the proxy login ${change.name} has not gone to a proxy from this computer before and would now go to the proxy ${inPlainLetters(change.now.address)}`;
   if (!was)
-    return `${kind}${change.name} at ${placeText(change.now, way, change.now.port !== 22, false, false)} is new on this computer: the login of the profile ${change.profile} has not gone to it from here before`;
+    return `${kind}${change.name} at ${newPlaceText(change.now, way)} is new on this computer: the login of the profile ${change.profile} has not gone to it from here before`;
   if (way === "proxy")
-    return `the proxy login ${change.name} went to the proxy ${was.address} and would now go to the proxy ${change.now.address}`;
+    return `the proxy login ${change.name} went to the proxy ${inPlainLetters(was.address)} and would now go to the proxy ${inPlainLetters(change.now.address)}`;
   const wasWay = change.wasWay ?? way;
   const ways = wasWay !== way;
   const ports = ways || was.port !== change.now.port || change.now.port !== 22;
@@ -201,14 +240,8 @@ export function addressChangeText(change: AddressChange): string {
   const jumps = otherJumps(was, change.now);
   const place = (place: LoginPlace, way: LoginWay) => {
     const at = placeText(place, way, ports, ways, tls);
-    const through: string[] = [];
-    if (jumps && place.jumps?.length)
-      through.push(
-        `the jump host${place.jumps.length > 1 ? "s" : ""} ${place.jumps.join(", ")}`,
-      );
-    if (proxies && place.via) through.push(`the proxy ${place.via}`);
-    if (through.length > 0) return `${at} through ${through.join(" and ")}`;
-    return proxies || jumps ? `${at} directly` : at;
+    const through = throughText(place, jumps, proxies);
+    return at + (through || (proxies || jumps ? " directly" : ""));
   };
   const same =
     was.port === change.now.port &&

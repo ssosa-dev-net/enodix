@@ -5,7 +5,7 @@
   import { giveToCard } from "./keys";
   import type { HostKeyDecision, HostKeyQuestion } from "./session";
   import type { WorkspaceRoot } from "./madeFor";
-  import { visible } from "./visible";
+  import { visible, visibleName } from "./visible";
   import { allHosts, resolveSettings } from "./workspace";
 
   interface Props {
@@ -37,7 +37,7 @@
   /** The text with each space visible: a text of spaces is not blank. */
   const visibleSpaces = $derived(antiIdle?.shown.replaceAll(" ", "␠") ?? "");
   const rememberable = $derived(!question.cannotRemember);
-  const where = $derived(`${question.host}:${question.port}`);
+  const where = $derived(visible(`${question.host}:${question.port}`));
   /** The host of the workspace at that address and port: a jump host on the
    * way, say, whose address the user did not choose. Trust is decided by it,
    * so none is named where it could be another device: several hosts have the
@@ -54,7 +54,8 @@
     let stale = false;
     resolveSettings(workspace, { kind: "host", id: at[0].id }).then(
       (settings) => {
-        if (!stale && (settings.port?.value ?? 22) === port) known = at[0].name;
+        if (!stale && (settings.port?.value ?? 22) === port)
+          known = visibleName(at[0].name);
       },
       () => {
         // The address alone, then.
@@ -189,7 +190,7 @@
       </p>
       <dl>
         <dt>File</dt>
-        <dd><code data-ca-file-path>{visible(caFile.path)}</code></dd>
+        <dd><code data-ca-file-path>{visibleName(caFile.path)}</code></dd>
         <dt>Contents SHA-256</dt>
         <dd>
           <code data-fingerprint="presented">{question.key.fingerprint}</code>
@@ -197,7 +198,7 @@
         {#each caFile.authorities as authority, index (index)}
           <dt>Certificate authority</dt>
           <dd data-ca-file-authority>
-            <span>{visible(authority.subject)}</span>
+            <span>{visibleName(authority.subject)}</span>
             <code>{authority.fingerprint}</code>
           </dd>
         {/each}
@@ -259,7 +260,7 @@
     {/if}
     {#if question.moved && !antiIdle}
       <p class="moved" data-host-key-moved>
-        {visible(question.moved)}: its stored login last went to the address
+        {visibleName(question.moved)}: its stored login last went to the address
         before. Connect only if you know why the address changed.
       </p>
     {/if}

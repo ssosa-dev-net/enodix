@@ -704,3 +704,21 @@ fn a_registry_key_with_letters_that_change_length_keeps_the_session_name() {
     let sources: Vec<&str> = putty.sessions.iter().map(|s| s.source.as_str()).collect();
     assert_eq!(sources, ["router1", "\u{e9}cole"]);
 }
+
+#[test]
+fn many_sessions_with_one_address_find_their_proxy_at_once() {
+    let started = std::time::Instant::now();
+    let lines: &[&str] = &[
+        "\"HostName\"=\"gw\"",
+        "\"ProxyMethod\"=dword:00000006",
+        "\"ProxyHost\"=\"gw\"",
+        "\"ProxyPort\"=dword:00000016",
+    ];
+    let names: Vec<String> = (0..60_000).map(|n| format!("s{n}")).collect();
+    let sessions: Vec<(&str, &[&str])> = names.iter().map(|n| (n.as_str(), lines)).collect();
+    let putty = Putty::parse_reg(&reg(&sessions)).unwrap();
+    let notes = session(&putty, "s7").left_out.join(" | ");
+    assert!(notes.contains("several sessions here"), "{notes}");
+    let took = started.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}

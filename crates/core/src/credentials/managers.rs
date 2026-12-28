@@ -356,6 +356,10 @@ pub enum FailureReason {
     SeveralItems {
         reference: String,
     },
+    /// The name was found only as a part of another item's.
+    OtherItem {
+        reference: String,
+    },
     /// It is encrypted to no key that is here.
     NotDecrypted {
         reference: String,
@@ -430,6 +434,7 @@ impl FailureReason {
             | Self::WrongPassphrase => Reach::Account,
             Self::NoSuchItem { .. }
             | Self::SeveralItems { .. }
+            | Self::OtherItem { .. }
             | Self::NotDecrypted { .. }
             | Self::Forbidden { .. }
             | Self::Empty
@@ -473,6 +478,9 @@ impl FailureReason {
             }
             Self::SeveralItems { reference } => format!(
                 "more than one item fits {reference}. Use the item's id in the profile"
+            ),
+            Self::OtherItem { reference } => format!(
+                "it has no item named {reference}, only another one that fits. Use the item's whole name or its id in the profile"
             ),
             Self::NotDecrypted { reference } => format!(
                 "{reference} could not be decrypted: no key it is encrypted to is here"

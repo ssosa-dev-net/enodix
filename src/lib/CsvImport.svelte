@@ -5,6 +5,7 @@
   import { giveToView } from "./keys";
   import { ImportState } from "./importState.svelte";
   import "./importView.css";
+  import FolderGives from "./FolderGives.svelte";
   import { inventory, runCsvImport, workspaceHere } from "./inventory.svelte";
   import {
     allHosts,
@@ -331,6 +332,7 @@
           {/each}
         </select>
       </label>
+      <FolderGives folder={flow.target} several />
       <label class="target">
         <input
           type="checkbox"

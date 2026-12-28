@@ -206,13 +206,10 @@ pub(super) fn arguments(reference: &SecretReference) -> Vec<String> {
             arguments.push(reference.clone());
             arguments
         }
-        SecretReference::Bitwarden { item, field } => {
-            let object = match field.as_str() {
-                "password" => "password",
-                "notes" => "notes",
-                _ => "item",
-            };
-            owned(&["get", object, item, "--nointeraction", "--raw"])
+        SecretReference::Bitwarden { item, .. } => {
+            // The whole item, whatever the field: its name says which one
+            // was found ([`bitwarden_field`]).
+            owned(&["get", "item", item, "--nointeraction", "--raw"])
         }
         SecretReference::Vault { path, field } => {
             owned(&["kv", "get", &format!("-field={field}"), path])
@@ -434,8 +431,8 @@ fn plain(folder: PathBuf) -> PathBuf {
 fn secret_in(reference: &SecretReference, output: &[u8]) -> SecretValueOrReason {
     let text = std::str::from_utf8(output).map_err(|_| FailureReason::NotOneLine)?;
     match reference {
-        SecretReference::Bitwarden { item, field } if field != "password" && field != "notes" => {
-            return custom_field(text, item, field);
+        SecretReference::Bitwarden { item, field } => {
+            return bitwarden_field(text, item, field);
         }
         SecretReference::Pass { entry } => {
             // A folder of the store is listed, as a tree under its name.
@@ -472,13 +469,22 @@ fn checked(text: &str) -> SecretValueOrReason {
     Ok(SecretValue::new(text))
 }
 
-/// The custom field `field` in a Bitwarden item, as `bw get item` prints
-/// it.
-fn custom_field(text: &str, item: &str, field: &str) -> SecretValueOrReason {
+/// The field `field` of the Bitwarden item `item`, as `bw get item` prints
+/// it. The client looks for a name anywhere in its items, so what it found is
+/// taken only if it has that id or that whole name, in any letter case.
+fn bitwarden_field(text: &str, item: &str, field: &str) -> SecretValueOrReason {
     #[derive(Deserialize)]
     struct Item {
+        id: Option<String>,
+        name: Option<String>,
+        login: Option<Login>,
+        notes: Option<SecretValue>,
         #[serde(default)]
         fields: Option<Vec<Field>>,
+    }
+    #[derive(Deserialize)]
+    struct Login {
+        password: Option<SecretValue>,
     }
     #[derive(Deserialize)]
     struct Field {
@@ -490,6 +496,24 @@ fn custom_field(text: &str, item: &str, field: &str) -> SecretValueOrReason {
     };
     let found: Item =
         serde_json::from_str(text).map_err(|_| FailureReason::Ended { code: Some(0) })?;
+    let is_it = |found: &Option<String>| {
+        found
+            .as_deref()
+            .is_some_and(|found| crate::names::same_trimmed_name(found, item))
+    };
+    if !is_it(&found.id) && !is_it(&found.name) {
+        return Err(FailureReason::OtherItem {
+            reference: item.to_owned(),
+        });
+    }
+    let own = match field {
+        "password" => Some(found.login.and_then(|login| login.password)),
+        "notes" => Some(found.notes),
+        _ => None,
+    };
+    if let Some(own) = own {
+        return checked(own.ok_or(FailureReason::Empty)?.expose());
+    }
     let mut named = found
         .fields
         .unwrap_or_default()

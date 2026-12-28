@@ -45,6 +45,8 @@ pub enum SftpMode {
     /// As `CloseAtOnce`, and then the whole connection is closed: what
     /// IOS-XE really does (it ends the connection when a channel ends).
     CloseAndHangUp,
+    /// Accepted, and nothing is ever said on the channel.
+    Silent,
     /// This folder is served.
     Serve(PathBuf),
 }

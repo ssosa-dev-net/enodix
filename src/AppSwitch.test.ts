@@ -388,6 +388,14 @@ test("nor does one asked before the switch and answered after it", async () => {
 
 /** A session whose snippet asks for its variable; what the session gets. */
 async function askedForVlan() {
+  const events = await sentSnippet({ kind: "missing", names: ["vlan"] });
+  expect(find("[data-snippet-variables]")).not.toBeNull();
+  return events;
+}
+
+/** A session a snippet is sent to, which the shell answers with
+ * `expansion`. */
+async function sentSnippet(expansion: unknown) {
   const snippet = {
     name: "Show VLAN",
     group: null,
@@ -398,7 +406,7 @@ async function askedForVlan() {
     snippets: [snippet],
   }));
   await start("snippets");
-  shell.answer("snippet_expand", () => ({ kind: "missing", names: ["vlan"] }));
+  shell.answer("snippet_expand", () => expansion);
   shell.answer("layout_edit", () => ({ layout: layout(3, [1]), created: 1 }));
   shell.answer("session_buttons", () => []);
   shell.answer("snippet_buttons", () => []);
@@ -414,9 +422,41 @@ async function askedForVlan() {
   events.connected();
   await settled();
   await click('[data-snippet="Show VLAN"]');
-  expect(find("[data-snippet-variables]")).not.toBeNull();
   return events;
 }
+
+test("a snippet runs on this computer once the user said yes to it", async () => {
+  const question = {
+    name: "Show VLAN",
+    lines: ["show vlan {{vlan}}"],
+    digest: "d1",
+  };
+  await sentSnippet({ kind: "askHere", question });
+  expect(find("[data-snippet-here-text]")!.textContent).toBe(
+    "show vlan {{vlan}}",
+  );
+  // Enter by reflex says no.
+  expect(document.activeElement).toBe(
+    find("[data-snippet-here-answer=cancel]"),
+  );
+  await click("[data-snippet-here-answer=cancel]");
+  expect(find("[data-snippet-here]")).toBeNull();
+  expect(shell.called("snippet_approve_here")).toEqual([]);
+  expect(shell.called("snippet_expand")).toHaveLength(1);
+
+  await click('[data-snippet="Show VLAN"]');
+  shell.answer("snippet_expand", () => ({ kind: "missing", names: ["vlan"] }));
+  await click("[data-snippet-here-answer=run]");
+  await settled();
+  expect(shell.called("snippet_approve_here")[0].args).toEqual({
+    workspace: A,
+    name: "Show VLAN",
+    digest: "d1",
+  });
+  expect(shell.called("snippet_expand")).toHaveLength(3);
+  expect(shell.called("snippet_expand")[2].args.id).toBe(7);
+  expect(find("[data-snippet-variables]")).not.toBeNull();
+});
 
 test("the question about a snippet closes with its workspace, the session stays", async () => {
   await askedForVlan();

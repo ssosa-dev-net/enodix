@@ -13,8 +13,14 @@ use crate::names;
 /// The most a compiled regular expression may take (bytes); a pattern
 /// needing more is refused.
 const REGEX_SIZE_LIMIT: usize = 256 * 1024;
-/// The longest pattern accepted (characters).
+/// The longest pattern or text accepted (characters).
 const PATTERN_LIMIT: usize = 1000;
+/// The most characters of a condition's regular expressions together: about
+/// what fits in [`REGEX_SIZE_LIMIT`], which is only looked at once all of them
+/// are read.
+const REGEX_TEXT_LIMIT: usize = 10_000;
+/// The most values of a condition.
+const VALUES_LIMIT: usize = 10_000;
 
 /// A condition's alternatives, ready to test a field's value.
 pub(super) enum Matcher {
@@ -147,6 +153,15 @@ pub(super) fn compile(condition: &Condition) -> Result<Matcher, String> {
     if values.iter().any(|value| value.is_empty()) {
         return Err(format!("`{field}` has no value"));
     }
+    if values.len() > VALUES_LIMIT {
+        return Err(format!("`{field}` has more than {VALUES_LIMIT} values"));
+    }
+    let lengths = values.iter().map(|value| value.chars().count());
+    if let Some(long) = lengths.clone().find(|length| *length > PATTERN_LIMIT) {
+        return Err(format!(
+            "`{field}`: the pattern is longer than {PATTERN_LIMIT} characters ({long} given)"
+        ));
+    }
     if field == TEXT {
         if condition.kind != MatchKind::Glob {
             return Err("`text` is searched as words; it takes no pattern kind".into());
@@ -173,13 +188,11 @@ pub(super) fn compile(condition: &Condition) -> Result<Matcher, String> {
             values.iter().map(|value| names::folded(value)).collect(),
         )),
         MatchKind::Regex => {
-            if let Some(long) = values
-                .iter()
-                .find(|value| value.chars().count() > PATTERN_LIMIT)
-            {
+            let together: usize = lengths.sum();
+            if together > REGEX_TEXT_LIMIT {
                 return Err(format!(
-                    "`{field}`: the pattern is longer than {PATTERN_LIMIT} characters ({} given)",
-                    long.chars().count()
+                    "`{field}`: its expressions are longer than {REGEX_TEXT_LIMIT} characters \
+                     together ({together} given)"
                 ));
             }
             RegexSetBuilder::new(&values)

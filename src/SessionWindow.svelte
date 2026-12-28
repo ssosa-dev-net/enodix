@@ -106,7 +106,11 @@
     trackSessionWindows,
     windowMoves,
   } from "./lib/sessionWindows.svelte";
-  import { expandSnippetForSession } from "./lib/workspace";
+  import {
+    approveSnippetHere,
+    expandSnippetForSession,
+    type LocalSnippetQuestion,
+  } from "./lib/workspace";
   import {
     askMainWindow,
     closeSessionWindow,
@@ -195,6 +199,10 @@
     group: boolean;
     /** The workspace whose snippet it is, by its root (#518). */
     workspace: WorkspaceRoot;
+    /** Set: asked is not a value, but whether it may run on this computer;
+     * `answers` are what the user gave before. */
+    here?: LocalSnippetQuestion;
+    answers?: Record<string, string>;
   } | null>(null);
   /** A production tab waiting for the user's yes before joining (#87). */
   let joining = $state<{
@@ -927,7 +935,7 @@
   /** What this window holds about `tab`'s session that a move would lose. */
   function windowQuestionOf(tab: TabId): string | null {
     if (asking?.tab === tab)
-      return "Not while the snippet's variables are asked";
+      return "Not while a question about the snippet is open";
     if (
       groupPasteQuestion?.tab === tab ||
       joining?.tab === tab ||
@@ -977,6 +985,11 @@
       expansion = await expandSnippetForSession(workspace, id, name, answers);
     } catch (reason) {
       error = `Cannot send ${name}: ${reason}`;
+      return;
+    }
+    if (expansion.kind === "askHere") {
+      const here = expansion.question;
+      asking = { tab, name, names: [], group: false, workspace, here, answers };
       return;
     }
     if (expansion.kind === "missing") {
@@ -1523,6 +1536,20 @@
               asking = null;
               requestKeys();
               void sendSnippet(workspace, tab, snippet, answers, group);
+            }}
+            onrunhere={async () => {
+              if (!asking?.here) return;
+              const { here, name: snippet, workspace } = asking;
+              const answers = asking.answers;
+              asking = null;
+              requestKeys();
+              try {
+                await approveSnippetHere(workspace, here);
+              } catch (reason) {
+                error = `Cannot send ${snippet}: ${reason}`;
+                return;
+              }
+              await sendSnippet(workspace, tab, snippet, answers, false);
             }}
             oncancel={() => {
               asking = null;

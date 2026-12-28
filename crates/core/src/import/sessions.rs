@@ -19,7 +19,7 @@ use super::csv::HostField;
 use super::{
     cap_reason, existing_hosts, profiles_to_set_up, settle_entries, write_planned, ExistingProfile,
     FieldValue, ImportReport, ImportedHost, Planned, PreviewEntry, PreviewOutcome, ProfileChoice,
-    ProposedProfile, ReportEntry,
+    ProposedProfile, ReportEntry, VALUE,
 };
 use crate::names;
 use crate::workspace::import::check_import_name;
@@ -78,6 +78,14 @@ pub struct Session {
     pub sync: Option<super::SyncMark>,
     /// `existing` takes the session's name (a rename the sync follows).
     pub rename: bool,
+}
+
+impl Session {
+    /// Whether it is an SSH session that is imported.
+    pub(crate) fn is_ssh(&self) -> bool {
+        self.unsupported.is_none()
+            && self.settings.protocol == Some(crate::workspace::Protocol::Ssh)
+    }
 }
 
 /// Hosts that all claim to be one session (see [`Session::ambiguous`]).
@@ -247,7 +255,7 @@ impl SessionImport {
             for reason in &session.left_out {
                 skipped.push(ReportEntry {
                     line: Some(host.line),
-                    name: session.source.clone(),
+                    name: cap_reason(&session.source),
                     host: None,
                     reason: Some(cap_reason(reason)),
                 });
@@ -447,7 +455,6 @@ impl Folders {
         let mut existing = workspace.folder(&current);
         let names = path.into_iter().map(str::trim);
         for name in names.filter(|name| !name.is_empty()) {
-            let name = check_import_name(name)?;
             let child = existing.and_then(|folder| {
                 folder
                     .folders
@@ -457,7 +464,8 @@ impl Folders {
             current = match child {
                 Some(child) => child.path.clone(),
                 None => {
-                    let path = join(&current, name);
+                    // One that is there keeps its name, whatever it is.
+                    let path = join(&current, check_import_name(name)?);
                     self.new.get(&names::folded(&path)).cloned().unwrap_or(path)
                 }
             };
@@ -522,6 +530,46 @@ pub(crate) fn source_of(folders: &[String], name: &str) -> String {
         .chain([name])
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// The SSH sessions of a file by where they log in, to find the one that
+/// another goes through: the sessions of each host and port, and of each
+/// username there (`Some`), as how many and the key of the first.
+pub(crate) struct Endpoints(HashMap<(String, u16, Option<Option<String>>), (usize, String)>);
+
+impl Endpoints {
+    pub(crate) fn of(sessions: &[Session]) -> Self {
+        let mut found = HashMap::new();
+        for session in sessions.iter().filter(|session| session.is_ssh()) {
+            let host = session.address.to_lowercase();
+            let port = session.settings.port.unwrap_or(22);
+            let user = session.username.clone();
+            for endpoint in [(host.clone(), port, None), (host, port, Some(user))] {
+                found
+                    .entry(endpoint)
+                    .or_insert_with(|| (0, session.key.clone()))
+                    .0 += 1;
+            }
+        }
+        Self(found)
+    }
+
+    /// How many log in at `host` and `port`, and the key of the first; with
+    /// `user`, only those that log in as it (`Some(None)`: as nobody named).
+    pub(crate) fn at(&self, host: &str, port: u16, user: Option<Option<&str>>) -> (usize, &str) {
+        let user = user.map(|user| user.map(str::to_string));
+        self.0
+            .get(&(host.to_lowercase(), port, user))
+            .map_or((0, ""), |(count, key)| (*count, key))
+    }
+}
+
+/// About how much the place of a session takes, for a
+/// [`Budget`](super::Budget): each session keeps the names of its folders,
+/// and its place as text three times (where it is, its key, its jump host's).
+pub(crate) fn place_held(folders: &[String], name: &str) -> usize {
+    let folders: usize = folders.iter().map(|name| VALUE + name.len()).sum();
+    4 * (folders + name.len())
 }
 
 /// The session of a file that could not be read, with why.

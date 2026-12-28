@@ -245,6 +245,57 @@ async fn names_a_device_lists_that_could_leave_the_folder_are_skipped_not_writte
     assert!(!scratch.path().join("escape.txt").exists());
 }
 
+/// Hidden files are named before the yes, and Git's own folder is not
+/// fetched: there may be a repository where the folder goes.
+#[tokio::test]
+async fn hidden_files_are_named_and_gits_own_folder_is_left_out() {
+    let remote = TempDir::new().unwrap();
+    let top = remote.path().join("top");
+    fs::create_dir_all(top.join("sub/.Git")).unwrap();
+    fs::create_dir_all(top.join(".git")).unwrap();
+    fs::write(top.join(".git/config"), b"theirs").unwrap();
+    fs::write(top.join("sub/.profile"), b"p").unwrap();
+    // A submodule has a file of that name.
+    fs::create_dir_all(top.join("module")).unwrap();
+    fs::write(top.join("module/.git"), b"gitdir: x").unwrap();
+    fs::write(top.join("today.txt.LNK"), b"x").unwrap();
+    fs::write(top.join("a.txt"), b"a").unwrap();
+    let into = TempDir::new().unwrap();
+    fs::create_dir_all(into.path().join("top/.git")).unwrap();
+    fs::write(into.path().join("top/.git/config"), b"mine").unwrap();
+
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = browsers
+        .plan_download_folder(id, "/", "top", into.path())
+        .await
+        .unwrap();
+    assert_eq!(plan.files, 2);
+    assert_eq!(plan.hidden, ["top/sub/.profile"]);
+    assert_eq!(plan.hidden_count, 1);
+    let mut skipped: Vec<_> = plan.skipped.iter().map(|each| &each.path).collect();
+    skipped.sort();
+    let expected = [
+        "top/.git",
+        "top/module/.git",
+        "top/sub/.Git",
+        "top/today.txt.LNK",
+    ];
+    assert_eq!(skipped, expected);
+    let why = |path: &str| {
+        let found = plan.skipped.iter().find(|each| each.path == path);
+        found.unwrap().reason.as_str()
+    };
+    assert!(why("top/.git").starts_with("Git's own folder"));
+    assert!(why("top/module/.git").starts_with("Git's own file"));
+    assert!(why("top/today.txt.LNK").contains("shortcut"));
+
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    assert_eq!(summary(&browsers, started.run).await.done, 2);
+    let mine = fs::read(into.path().join("top/.git/config")).unwrap();
+    assert_eq!(mine, b"mine");
+    assert!(!into.path().join("top/sub/.Git").exists());
+}
+
 #[tokio::test]
 async fn a_folder_name_that_is_not_one_plain_name_is_refused() {
     let remote = TempDir::new().unwrap();

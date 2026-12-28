@@ -856,7 +856,19 @@ export interface SnippetSteps {
 export type Expansion =
   | { kind: "lines"; lines: string[] }
   | { kind: "missing"; names: string[] }
-  | { kind: "steps" };
+  | { kind: "steps" }
+  /** It goes to a shell on this computer, for the first time: ask, then
+   * `approveSnippetHere`, then expand again. */
+  | { kind: "askHere"; question: LocalSnippetQuestion };
+
+/** What is asked before a snippet first runs on this computer. */
+export interface LocalSnippetQuestion {
+  name: string;
+  /** Its lines, hidden characters written out by the core. */
+  lines: string[];
+  /** What identifies it as shown. */
+  digest: string;
+}
 
 export interface WorkspaceView {
   /** Higher is newer: a view older than the one shown is stale. */
@@ -1535,6 +1547,9 @@ export interface NornirPreview {
   skipped: ReportEntry[];
   /** The folders the groups would make, parents first. */
   newFolders: string[];
+  /** The port and platform some of them get from their group, by path; the
+   * hosts below take them from the folder. */
+  folderSettings: [string, { port: number | null; platform: string | null }][];
 }
 
 export interface NornirPreviewHost {
@@ -2145,18 +2160,20 @@ export function secretAnswers(step: JobStep) {
 }
 
 /**
- * The lines of the snippet `name` for a session to the inventory host
+ * The lines of the snippet `name` for the session `id` to the inventory host
  * `host` (null: no inventory host), its variables filled from the host's
  * fields and then from `answers`; or the variables still to ask for.
  */
 export function expandSnippet(
   workspace: WorkspaceRoot,
+  id: number,
   name: string,
   host: string | null,
   answers: Record<string, string>,
 ) {
   return invoke<Expansion>("snippet_expand", {
     workspace,
+    id,
     name,
     host,
     answers,
@@ -2179,6 +2196,16 @@ export function expandSnippetForSession(
     name,
     answers,
   });
+}
+
+/** Lets the snippet of `question` run in the shells of this computer from now
+ * on; refused, with the reason, if it changed since it was shown. */
+export function approveSnippetHere(
+  workspace: WorkspaceRoot,
+  question: LocalSnippetQuestion,
+) {
+  const { name, digest } = question;
+  return invoke<void>("snippet_approve_here", { workspace, name, digest });
 }
 
 /** A snippet made ready for each member of the multi-send group. */

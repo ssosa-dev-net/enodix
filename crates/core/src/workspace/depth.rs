@@ -47,9 +47,71 @@ const MOST_EXPANDED: usize = 64 * 1024 * 1024;
 /// About what a value takes beside its text once it is read.
 const VALUE: usize = 64;
 
+/// The most keys of one mapping that are no whole number or text. The YAML
+/// library finds those only by comparing each with all the others.
+const MOST_ODD_KEYS: usize = 10_000;
+
+/// Refuses `text` if a mapping in it has more than [`MOST_ODD_KEYS`] keys that
+/// are fractions, lists, mappings or aliases.
+fn refuse_odd_keys(text: &str) -> Result<(), String> {
+    // Such a key and its `:` take four characters at least.
+    if text.len() < 4 * MOST_ODD_KEYS {
+        return Ok(());
+    }
+    /// An open list, or a mapping with its odd keys so far.
+    enum Open {
+        List,
+        Mapping { key_next: bool, odd: usize },
+    }
+    let fraction = |scalar: &str| {
+        scalar.parse::<f64>().is_ok()
+            && scalar.parse::<u64>().is_err()
+            && scalar.parse::<i64>().is_err()
+    };
+    let mut open: Vec<Open> = Vec::new();
+    let mut too_many = false;
+    each_event(text, |event| {
+        if matches!(event.what, What::End) {
+            open.pop();
+            return ControlFlow::Continue(());
+        }
+        if let Some(Open::Mapping { key_next, odd }) = open.last_mut() {
+            let is_odd = match event.what {
+                What::Scalar(_) => fraction(&text[event.span.clone()]),
+                _ => true,
+            };
+            *odd += usize::from(*key_next && is_odd);
+            *key_next = !*key_next;
+            too_many = *odd > MOST_ODD_KEYS;
+        }
+        match event.what {
+            What::Sequence { .. } => open.push(Open::List),
+            What::Mapping { .. } => open.push(Open::Mapping {
+                key_next: true,
+                odd: 0,
+            }),
+            _ => {}
+        }
+        if too_many {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    if too_many {
+        return Err(format!(
+            "it has more than {MOST_ODD_KEYS} keys in one place that are fractions, lists or \
+             aliases, so it is not read: put the keys in quotes"
+        ));
+    }
+    Ok(())
+}
+
 /// Refuses `text` if its aliases stand for more than [`MOST_EXPANDED`]: each
-/// becomes a copy of what it names as the file is read.
+/// becomes a copy of what it names as the file is read. And if its keys take
+/// too long to tell apart ([`MOST_ODD_KEYS`]).
 pub(crate) fn refuse_expanding(text: &str) -> Result<(), String> {
+    refuse_odd_keys(text)?;
     if !text.contains('*') {
         return Ok(());
     }
@@ -123,6 +185,33 @@ mod tests {
             let text = format!("{before}{}", "[".repeat(9));
             assert!(nested_deeper_than(&text, open + 8), "{before:?}");
             assert!(!nested_deeper_than(&text, open + 9), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn a_mapping_has_a_number_of_keys_that_are_slow_to_tell_apart() {
+        let keys = |count: usize, key: &dyn Fn(usize) -> String| -> String {
+            (0..count).map(|n| format!("{}: x\n", key(n))).collect()
+        };
+        for key in [
+            &|n| format!("{}.5", n) as String,
+            &|n| format!("? [{n}.5]\n"),
+            &|n| format!("? {{a: {n}}}\n"),
+        ] as [&dyn Fn(usize) -> String; 3]
+        {
+            refuse_expanding(&keys(10_000, key)).unwrap();
+            let error = refuse_expanding(&keys(10_001, key)).unwrap_err();
+            assert!(error.contains("in quotes"), "{error}");
+        }
+        // Hosts by address or number, texts, and fractions as values.
+        for key in [
+            &|n| format!("10.0.{}.{}", n / 250, n % 250) as String,
+            &|n| n.to_string(),
+            &|n| format!("'{n}.5'"),
+            &|n| format!("r{n}: {n}.5\ns{n}"),
+        ] as [&dyn Fn(usize) -> String; 4]
+        {
+            refuse_expanding(&keys(30_000, key)).unwrap();
         }
     }
 

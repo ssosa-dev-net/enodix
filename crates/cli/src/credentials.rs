@@ -172,7 +172,7 @@ pub fn host(args: &[String]) -> Result<(), Failure> {
     }
     let store = open_store()?;
     // A password the host's address changed under is not handed out (#93).
-    let places = LoginPlaces::in_data_folder(&data_folder()?);
+    let places = login_places(&data_folder()?);
     let profile = Profiles::new(store.store(), &workspace)
         .for_command_line()
         .with_places(places)
@@ -263,7 +263,7 @@ fn hosts(args: &[String]) -> Result<(), Failure> {
         }
     }
     let store = open_store()?;
-    let places = LoginPlaces::in_data_folder(&data_folder()?);
+    let places = login_places(&data_folder()?);
     let profiles = Profiles::new(store.store(), &workspace)
         .for_command_line()
         .with_places(places)
@@ -302,7 +302,7 @@ pub fn secret(args: &[String]) -> Result<(), Failure> {
     crate::job_scope(&workspace)?;
     let store = open_store()?;
     // Not for a folder the workspace's identifier was not approved at (#93).
-    let places = LoginPlaces::in_data_folder(&data_folder()?);
+    let places = login_places(&data_folder()?);
     let value = Secrets::new(store.store(), &workspace)
         .with_places(&places, &workspace)
         .get(name)
@@ -529,6 +529,22 @@ fn keychain(data: &Path) -> FolderKeychain {
         _ => current,
     };
     FolderKeychain::new(prefix, data, &installed_folders())
+}
+
+/// Where the logins used with the data folder `data` may go: what it keeps
+/// itself and, while the logins are the installed app's ([`keychain`]), what
+/// that one keeps too.
+pub(crate) fn login_places(data: &Path) -> LoginPlaces {
+    let places = LoginPlaces::in_data_folder(data);
+    let own = std::env::var_os(DATA_DIR_VARIABLE).is_none()
+        || Vault::exists(&vault_file(data))
+        || keychain(data).is_the_folders();
+    match platform_data_folder() {
+        Some(settings) if !own => {
+            places.with_those_of(LoginPlaces::in_data_folder(&settings.join(IDENTIFIER)))
+        }
+        _ => places,
+    }
 }
 
 /// `<workspace> <value>`; after `--`, an argument that starts with `-` is

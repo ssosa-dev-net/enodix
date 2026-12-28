@@ -27,8 +27,8 @@ use enodix_core::workspace::Workspace;
 use serde::Serialize;
 
 use crate::credentials::{
-    data_folder, has_terminal, open_store_here, open_workspace, refuse_while_the_app_runs,
-    seen_by_someone,
+    data_folder, has_terminal, login_places, open_store_here, open_workspace,
+    refuse_while_the_app_runs, seen_by_someone,
 };
 use crate::{
     option_and_value, option_value, print, print_pretty, set_once, unknown_option, Failure,
@@ -133,7 +133,7 @@ fn approved_workspace(root: &str) -> Result<(Workspace, LoginPlaces), Failure> {
     }
     let workspace = open_workspace(root)?;
     refuse_while_the_app_runs()?;
-    let places = LoginPlaces::in_data_folder(&data_folder()?);
+    let places = login_places(&data_folder()?);
     refuse_unapproved(places.folder_access(&workspace))?;
     Ok((workspace, places))
 }

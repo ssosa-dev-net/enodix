@@ -85,7 +85,8 @@ use crate::paste::{
 };
 use crate::session::{OutputWatch, SessionId, SessionManager};
 use crate::template::{
-    each_once, same_variable, variable_key, Filled, MissingVariables, Template, Variables,
+    each_once, same_variable, variable_key, Filled, MissingVariables, Template, Unfilled,
+    Variables, MOST_FILLED,
 };
 use crate::workspace::Encoding;
 
@@ -113,6 +114,9 @@ pub const MAX_PATTERN_CHARS: usize = 1024;
 /// How large a pattern's compiled expression may grow, in bytes (the
 /// `regex` crate's own limit is 10 MiB).
 const PATTERN_SIZE_LIMIT: usize = 1024 * 1024;
+
+/// The most patterns the steps of one snippet may have: each is compiled.
+pub const MAX_PATTERNS: usize = 1000;
 
 /// What a step waits for after its line (or, with no line, by itself).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +415,14 @@ impl Steps {
         if self.steps.is_empty() {
             add(StepField::Steps, "it has no steps".into());
         }
+        let patterns = self.pattern_count();
+        if patterns > MAX_PATTERNS {
+            add(
+                StepField::Steps,
+                format!("it has {patterns} patterns; a snippet can have at most {MAX_PATTERNS}"),
+            );
+            return found;
+        }
         if let Some(message) = timeout(self.timeout_secs) {
             add(StepField::SnippetTimeout, message);
         }
@@ -534,6 +546,16 @@ impl Steps {
         found
     }
 
+    /// How many patterns these steps have, of every kind.
+    pub(crate) fn pattern_count(&self) -> usize {
+        let of_step = |step: &Step| {
+            usize::from(matches!(step.wait, Wait::For(_)))
+                + usize::from(step.condition.is_some())
+                + step.capture.len()
+        };
+        self.steps.iter().map(of_step).sum::<usize>() + self.answers.len() + self.stops.len()
+    }
+
     /// Whether a step keeps a value called `name` (#162).
     pub fn keeps(&self, name: &str) -> bool {
         self.steps.iter().any(|step| step.keeps(name))
@@ -609,48 +631,22 @@ impl Steps {
     /// `None`: [`DEFAULT_PROMPT`]). Without a value for every variable,
     /// which ones are missing.
     pub fn fill(&self, values: &Variables, prompt: Option<&str>) -> Result<StepsPlan, FillError> {
+        self.ready()?.fill(values, prompt)
+    }
+
+    /// The steps with their patterns compiled, to fill for one host after
+    /// another: a pattern holds no variables, so every host shares it.
+    pub(crate) fn ready(&self) -> Result<ReadySteps<'_>, FillError> {
         // Steps read from the snippets file were checked as they were read;
         // these may come from elsewhere.
         if let Some(problem) = self.problem() {
             return Err(FillError::Invalid(problem));
         }
-        let missing: Vec<String> = self
-            .variables()
-            .into_iter()
-            .filter(|name| values.get(name).is_none())
-            .collect();
-        if !missing.is_empty() {
-            return Err(FillError::Missing(MissingVariables { names: missing }));
-        }
-        // A value filled into a line is held to the rule of the line itself
-        // (#342): it is named, never shown (it may be a secret's).
-        for name in self.variables() {
-            if let Some(problem) = values.get(&name).and_then(holds_controls) {
-                return Err(FillError::Invalid(format!(
-                    "the value of {{{{{name}}}}} {problem}"
-                )));
-            }
-        }
-        let fill = |template: &str| {
-            Template::parse(template)
-                .fill(values)
-                .map_err(FillError::Missing)
-        };
         let pattern = |source: &str| Pattern::new(source).map_err(FillError::Invalid);
-        let (prompt, prompt_end) = prompt_end(prompt).map_err(FillError::Invalid)?;
-        let mut steps = Vec::new();
-        for step in &self.steps {
-            let parts = match &step.send {
-                Some(line) => Some(one_line_parts(
-                    Template::parse(line)
-                        .fill_except(values, |name| self.keeps(name))
-                        .map_err(FillError::Missing)?,
-                )),
-                None => None,
-            };
-            steps.push(PlannedStep {
-                send: parts.as_deref().map(shown_line),
-                parts: parts.unwrap_or_default(),
+        let step = |step: &Step| {
+            Ok(PlannedStep {
+                send: None,
+                parts: Vec::new(),
                 wait: match &step.wait {
                     Wait::Prompt => PlannedWait::Prompt,
                     Wait::For(source) => PlannedWait::For(pattern(source)?),
@@ -671,26 +667,112 @@ impl Steps {
                         Ok((capture.name.trim().to_string(), pattern(&capture.pattern)?))
                     })
                     .collect::<Result<_, FillError>>()?,
-            });
-        }
-        let mut answers = Vec::new();
+            })
+        };
         let secret = Regex::new(record::SECRET_QUESTION).expect("it is one");
-        for answer in &self.answers {
-            answers.push(PlannedAnswer {
+        let answer = |answer: &Answer| {
+            Ok(PlannedAnswer {
                 when: pattern(&answer.when)?,
-                send: one_line(fill(&answer.send)?),
+                send: String::new(),
                 secret: secret.is_match(&answer.when) || secret.is_match(&answer.send),
-            });
-        }
-        let stops = self
-            .stops
+            })
+        };
+        Ok(ReadySteps {
+            written: self,
+            variables: self.variables(),
+            steps: self
+                .steps
+                .iter()
+                .map(step)
+                .collect::<Result<_, FillError>>()?,
+            answers: self
+                .answers
+                .iter()
+                .map(answer)
+                .collect::<Result<_, FillError>>()?,
+            stops: self
+                .stops
+                .iter()
+                .map(|source| pattern(source))
+                .collect::<Result<_, _>>()?,
+            prompts: HashMap::new(),
+        })
+    }
+}
+
+/// [`Steps`] with their patterns compiled (see [`Steps::ready`]).
+pub(crate) struct ReadySteps<'a> {
+    written: &'a Steps,
+    variables: Vec<String>,
+    /// The steps and the answers, but for what they send.
+    steps: Vec<PlannedStep>,
+    answers: Vec<PlannedAnswer>,
+    stops: Vec<Pattern>,
+    /// The prompts waited for so far, by the pattern given: hosts of one
+    /// platform share theirs.
+    prompts: HashMap<Option<String>, (String, Arc<Regex>)>,
+}
+
+impl ReadySteps<'_> {
+    /// As [`Steps::fill`].
+    pub(crate) fn fill(
+        &mut self,
+        values: &Variables,
+        prompt: Option<&str>,
+    ) -> Result<StepsPlan, FillError> {
+        let missing: Vec<String> = self
+            .variables
             .iter()
-            .map(|source| pattern(source))
-            .collect::<Result<_, _>>()?;
+            .filter(|name| values.get(name).is_none())
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(FillError::Missing(MissingVariables { names: missing }));
+        }
+        // A value filled into a line is held to the rule of the line itself
+        // (#342): it is named, never shown (it may be a secret's).
+        for name in &self.variables {
+            if let Some(problem) = values.get(name).and_then(holds_controls) {
+                return Err(FillError::Invalid(format!(
+                    "the value of {{{{{name}}}}} {problem}"
+                )));
+            }
+        }
+        // What the lines of all steps may still take together.
+        let mut left = MOST_FILLED;
+        let given = prompt.map(str::to_string);
+        let (prompt, prompt_end) = match self.prompts.get(&given) {
+            Some(known) => known.clone(),
+            None => {
+                let (prompt, end) = prompt_end(prompt).map_err(FillError::Invalid)?;
+                let made = (prompt, Arc::new(end));
+                self.prompts.insert(given, made.clone());
+                made
+            }
+        };
+        let mut steps = self.steps.clone();
+        for (planned, step) in steps.iter_mut().zip(&self.written.steps) {
+            let Some(line) = &step.send else {
+                continue;
+            };
+            planned.parts = one_line_parts(Template::parse(line).fill_except(
+                values,
+                |name| self.written.keeps(name),
+                left,
+            )?);
+            let send = shown_line(&planned.parts);
+            left = left.saturating_sub(send.len());
+            planned.send = Some(send);
+        }
+        let mut answers = self.answers.clone();
+        for (planned, answer) in answers.iter_mut().zip(&self.written.answers) {
+            planned.send = one_line(Template::parse(&answer.send).fill_up_to(values, left)?);
+            left = left.saturating_sub(planned.send.len());
+        }
         Ok(StepsPlan {
             steps,
             answers,
-            stops,
+            stops: self.stops.clone(),
             prompt,
             prompt_end,
             name: String::new(),
@@ -784,12 +866,24 @@ pub enum FillError {
     Invalid(String),
 }
 
+impl From<Unfilled> for FillError {
+    fn from(error: Unfilled) -> Self {
+        match error {
+            Unfilled::Missing(missing) => Self::Missing(missing),
+            Unfilled::TooLong { .. } => Self::Invalid(format!(
+                "its lines are longer than {} MB with the values of its variables",
+                MOST_FILLED >> 20
+            )),
+        }
+    }
+}
+
 /// A pattern looked for in a device's output: plain text, or a regular
-/// expression between slashes.
+/// expression between slashes. Its clones share it.
 #[derive(Debug, Clone)]
 pub struct Pattern {
-    source: String,
-    regex: Regex,
+    source: Arc<str>,
+    regex: Arc<Regex>,
 }
 
 impl Pattern {
@@ -819,8 +913,8 @@ impl Pattern {
             .build()
             .map_err(|error| format!("the pattern {source:?} cannot be used: {error}"))?;
         Ok(Self {
-            source: source.to_string(),
-            regex,
+            source: source.into(),
+            regex: Arc::new(regex),
         })
     }
 
@@ -877,7 +971,7 @@ pub struct StepsPlan {
     /// The prompt pattern, as given.
     prompt: String,
     /// The prompt at the end of the line being shown.
-    prompt_end: Regex,
+    prompt_end: Arc<Regex>,
     /// The snippet they come from, for the record of who ran what (#153);
     /// not part of the digest. Empty when not known.
     name: String,
@@ -1061,6 +1155,23 @@ impl StepsPlan {
 
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty()
+    }
+
+    /// The memory it takes, about, without what it shares with the plans
+    /// of other hosts (the compiled patterns).
+    pub(crate) fn size(&self) -> usize {
+        let lines = self.steps.iter().map(|step| {
+            // The line, and the parts it is made of.
+            let captures = step.captures.iter();
+            size_of::<PlannedStep>()
+                + 2 * step.send.as_ref().map_or(0, String::len)
+                + captures
+                    .map(|(name, _)| size_of::<(String, Pattern)>() + name.len())
+                    .sum::<usize>()
+        });
+        let answers = self.answers.iter();
+        let answers = answers.map(|answer| size_of::<PlannedAnswer>() + answer.send.len());
+        lines.chain(answers).sum::<usize>() + self.stops.len() * size_of::<Pattern>()
     }
 
     /// The prompt pattern its waits for the prompt look for.
@@ -1661,6 +1772,38 @@ impl StepRuns {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether [`Self::start`] would start `plan` now, or why not.
+    pub fn may_start(
+        &self,
+        manager: &SessionManager,
+        session: SessionId,
+        plan: &StepsPlan,
+        permission: &Permission,
+    ) -> Result<(), StartError> {
+        if permission.in_group {
+            return Err(StartError::InGroup);
+        }
+        // The encoding the open session writes in, not the host's in the
+        // workspace (as the paste gate does).
+        let encoding = manager
+            .encoding(session)
+            .unwrap_or(permission.safety.encoding);
+        let unencodable = plan.unencodable_shown(encoding);
+        if !unencodable.is_empty() {
+            return Err(StartError::Unencodable(unencodable));
+        }
+        if permission.previewed != plan.digest() {
+            return Err(StartError::Changed);
+        }
+        if !permission.confirmed && permission.asks(plan) {
+            return Err(StartError::NotConfirmed);
+        }
+        if self.running(session) {
+            return Err(StartError::AlreadyRunning);
+        }
+        Ok(())
+    }
+
     /// Runs `plan` on the connected session `session`, telling `report`
     /// each step, each answer and how it ended (always last), as
     /// `permission` allows: refused unless it is the plan the user was
@@ -1679,24 +1822,10 @@ impl StepRuns {
         permission: &Permission,
         mut report: impl FnMut(RunEvent) + Send + 'static,
     ) -> Result<(), StartError> {
-        if permission.in_group {
-            return Err(StartError::InGroup);
-        }
-        // The encoding the open session writes in, not the host's in the
-        // workspace (as the paste gate does).
+        self.may_start(manager, session, &plan, permission)?;
         let encoding = manager
             .encoding(session)
             .unwrap_or(permission.safety.encoding);
-        let unencodable = plan.unencodable_shown(encoding);
-        if !unencodable.is_empty() {
-            return Err(StartError::Unencodable(unencodable));
-        }
-        if permission.previewed != plan.digest() {
-            return Err(StartError::Changed);
-        }
-        if !permission.confirmed && permission.asks(&plan) {
-            return Err(StartError::NotConfirmed);
-        }
         let line_delay = Duration::from_millis(u64::from(
             permission
                 .safety
@@ -2599,5 +2728,41 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_plans_of_all_hosts_share_their_patterns() {
+        let steps = Steps::new(vec![Step::send("show {{a}}")
+            .waiting(Wait::For("/done/".into()))
+            .capturing("kept", "/v(.*)/")])
+        .stopping_at("boom");
+        let mut ready = steps.ready().unwrap();
+        let mut plan = |a: &str, prompt| {
+            let values = [("a", a)].into_iter().collect();
+            ready.fill(&values, prompt).unwrap()
+        };
+        let (one, two) = (plan("1", Some("r#")), plan("2", Some("r#")));
+        assert_eq!(one.lines(), ["show 1"]);
+        assert_eq!(two.lines(), ["show 2"]);
+        let (PlannedWait::For(first), PlannedWait::For(second)) =
+            (&one.steps[0].wait, &two.steps[0].wait)
+        else {
+            panic!("it waits for a pattern");
+        };
+        assert!(Arc::ptr_eq(&first.regex, &second.regex));
+        assert!(Arc::ptr_eq(
+            &one.steps[0].captures[0].1.regex,
+            &two.steps[0].captures[0].1.regex
+        ));
+        assert!(Arc::ptr_eq(&one.stops[0].regex, &two.stops[0].regex));
+        assert!(Arc::ptr_eq(&one.prompt_end, &two.prompt_end));
+        // Another platform's hosts wait for their own prompt.
+        assert_eq!(plan("3", Some("s>")).prompt(), "s>");
+        assert_eq!(plan("4", None).prompt(), DEFAULT_PROMPT);
     }
 }

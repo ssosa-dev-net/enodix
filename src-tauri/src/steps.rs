@@ -90,11 +90,13 @@ pub(super) fn steps_preview(
     records: State<'_, SessionRecords>,
     preferred: State<'_, UserPreferences>,
     manager: State<'_, SessionManager>,
+    scripts: State<'_, ScriptSessions>,
     workspace: MadeFor,
     id: u64,
     name: String,
     answers: BTreeMap<String, String>,
 ) -> Result<StepsPreview, String> {
+    scripts.no_line_left(SessionId(id))?;
     let (planned, safety, guard) = plan(&shell, &records, &workspace, id, &name, answers)?;
     match planned {
         Ok(plan) => Ok(StepsPreview::Ready {
@@ -147,15 +149,30 @@ pub(super) async fn steps_start(
     confirmed: bool,
     on_event: Channel<RunEvent>,
 ) -> Result<(), String> {
+    if manager.runs_here(SessionId(id)) {
+        let asks = read_of(&shell, &workspace, |workspace| {
+            shell.approvals.local_snippet_question(workspace, &name)
+        })?;
+        if asks.is_some() {
+            return Err(format!(
+                "{name} was not approved to run on this computer: send it again"
+            ));
+        }
+    }
     let (planned, safety, guard) = plan(&shell, &records, &workspace, id, &name, answers)?;
     let plan = planned.map_err(|error| error.to_string())?;
     let in_group = tabs.lock().member_showing(SessionId(id)).is_some();
     let permission = permission(&preferred, safety, guard, previewed, confirmed, in_group);
+    // Steps take the session back from a script that drives it (#161), but
+    // not those that would not start.
+    runs.may_start(&manager, SessionId(id), &plan, &permission)
+        .map_err(|error| error.to_string())?;
+    scripts.before_steps(SessionId(id))?;
     runs.start(&manager, SessionId(id), plan, &permission, move |event| {
         let _ = on_event.send(event);
     })
     .map_err(|error| error.to_string())?;
-    // Steps take the session back from a script that drives it (#161).
+    // From one it was granted to meanwhile.
     scripts.steps_started(SessionId(id));
     Ok(())
 }

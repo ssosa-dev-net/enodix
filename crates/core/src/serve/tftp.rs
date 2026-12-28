@@ -459,9 +459,7 @@ impl Shared {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut state = self.lock();
-            if state.log.len() >= MAX_LOG {
-                state.log.pop_front();
-            }
+            super::log::make_room(&mut state.log, |line| line.operation == TftpOperation::Read);
             state.log.push_back(TftpLogEntry {
                 id,
                 at: now_millis(),

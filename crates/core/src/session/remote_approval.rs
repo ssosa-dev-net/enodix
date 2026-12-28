@@ -8,8 +8,8 @@
 //! so on this computer, seeing exactly where it listens and what it
 //! reaches: for that tab (until it is closed), or always for that forward
 //! of that host. A connection that opens them without a terminal
-//! ([`super::ForwardConnections`]) asks through the same [`Gate`]. The types keep the name of the remote forwards they were
-//! made for; [`RemoteForwardQuestion::kind`] says which kind is asked
+//! ([`super::ForwardConnections`]) asks through the same [`Gate`]. The types
+//! keep the name of the remote forwards they were made for; [`RemoteForwardQuestion::kind`] says which kind is asked
 //! about.
 //!
 //! A forward the session's caller gives without a workspace host (a
@@ -20,9 +20,9 @@
 //! As for agent forwarding ([`super::AgentApprovals`]), "always" is kept in
 //! the per-user application data folder, in [`FILE_NAME`], never in a
 //! workspace, and covers only what the user saw ([`RemoteForwardKey`]): a
-//! changed address on either side, another host, the same files opened as
-//! another workspace, or a copy of the workspace (the same id) open from
-//! another folder ask again. A denial is kept for the tab only, as
+//! changed address on either side, another way to the host, another host, the
+//! same files opened as another workspace, or a copy of the workspace (the
+//! same id) open from another folder ask again. A denial is kept for the tab only, as
 //! agent forwarding's is. A session opened by its target alone (no
 //! workspace host) never requests an `R` forward.
 //!
@@ -79,6 +79,10 @@ pub struct RemoteForwardKey {
     /// the device looks up).
     #[serde(default)]
     pub to_addresses: Vec<String>,
+    /// What the connection goes through, as
+    /// [`super::AgentForwardingKey::through`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<String>,
 }
 
 /// Which kind of forward a [`RemoteForwardQuestion`] is about.
@@ -113,6 +117,8 @@ pub struct RemoteForwardQuestion {
     /// The address and port the session connects to.
     pub host: String,
     pub port: u16,
+    /// What the connection goes through ([`super::SshTarget::through`]).
+    pub through: Vec<String>,
     /// The forward's name in the workspace, and as written.
     pub forward: String,
     pub spec: String,
@@ -142,12 +148,13 @@ pub struct RemoteForwardQuestion {
 }
 
 impl RemoteForwardQuestion {
-    /// The question about `forward` for the host `name` at `host:port`; a
-    /// remote forward's service at `target` (empty for the other kinds).
+    /// The question about `forward` for the host `name` at `host:port`,
+    /// reached `through`; a remote forward's service at `target` (empty for
+    /// the other kinds).
     pub(super) fn about(
         name: &str,
-        host: &str,
-        port: u16,
+        (host, port): (&str, u16),
+        through: &[String],
         forward: &PortForward,
         target: &[SocketAddr],
     ) -> Self {
@@ -164,6 +171,7 @@ impl RemoteForwardQuestion {
             name: name.to_owned(),
             host: host.to_owned(),
             port,
+            through: through.to_vec(),
             forward: forward.name.clone(),
             spec: forward.spec(),
             kind,
@@ -273,29 +281,29 @@ pub(super) struct HostForwards {
 }
 
 impl HostForwards {
-    /// The forwards of `origin`'s host for a connection to `address` and
-    /// `port`: the workspace's (`forwards`), each asked about unless
+    /// The forwards of `origin`'s host for a connection to `ssh`: the
+    /// workspace's (`forwards`), each asked about unless
     /// approved, and the user's own from `own` (`None`: not opened there),
     /// which replace a workspace forward of the same name and open without
     /// asking while the host is reached as when they were kept.
     pub(super) fn of(
         origin: &HostOrigin,
-        address: &str,
-        port: u16,
+        ssh: &super::SshTarget,
         forwards: Vec<PortForward>,
         own: Option<&OwnForwards>,
         approvals: &RemoteForwardApprovals,
         answers: &TabAnswers,
     ) -> Self {
-        let own = own.map_or_else(Vec::new, |own| own.for_session(origin, address, port));
+        let own = own.map_or_else(Vec::new, |own| own.for_session(origin, &ssh.host, ssh.port));
         let folder = crate::app_state::resolved_path(origin.workspace());
         let gate = |forward: &PortForward, own: bool| Gate {
             workspace: origin.workspace_identity(),
             folder: folder.clone(),
             host: origin.host().to_string(),
             name: origin.name().to_owned(),
-            address: address.to_owned(),
-            port,
+            address: ssh.host.clone(),
+            port: ssh.port,
+            through: ssh.through(),
             forward: forward.clone(),
             approvals: approvals.clone(),
             answers: answers.clone(),
@@ -353,13 +361,14 @@ pub(super) async fn settle_all(
 #[derive(Clone)]
 pub(super) struct Gate {
     /// The workspace's identity, the folder it is open from (resolved), and
-    /// the host's id, name, address and port.
+    /// the host's id, name, address and port, and the way there.
     pub(super) workspace: String,
     pub(super) folder: PathBuf,
     pub(super) host: String,
     pub(super) name: String,
     pub(super) address: String,
     pub(super) port: u16,
+    pub(super) through: Vec<String>,
     pub(super) forward: PortForward,
     pub(super) approvals: RemoteForwardApprovals,
     /// The tab's answers, shared with the manager's entry.
@@ -417,6 +426,7 @@ impl Gate {
                 addresses.sort();
                 addresses
             },
+            through: self.through,
         };
         if self.own {
             return Some(Settled::Open(target));
@@ -443,8 +453,8 @@ impl Gate {
         }
         let question = RemoteForwardQuestion::about(
             &self.name,
-            &self.address,
-            self.port,
+            (&self.address, self.port),
+            &key.through,
             &self.forward,
             &target,
         );

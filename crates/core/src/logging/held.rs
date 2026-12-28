@@ -65,6 +65,30 @@ impl Held {
     }
 }
 
+/// Refuses `folder`, below `root`, if it or a folder on the way to it is a
+/// link or a junction. What is not there is none.
+pub(super) fn check_links(root: &Path, folder: &Path) -> io::Result<()> {
+    let Ok(below) = folder.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut path = root.to_path_buf();
+    for part in below.components() {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::other(format!(
+                    "{} is a link, and links in the log folder are not followed",
+                    path.display()
+                )))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// `error` of opening the folder at `path`, in words if a link or a file is
 /// there.
 fn explained(error: io::Error, path: &Path) -> io::Error {

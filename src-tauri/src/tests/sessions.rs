@@ -729,6 +729,58 @@ fn a_local_shell_starts_in_the_workspace_and_is_told_where_it_is() {
     session.close();
 }
 
+/// A workspace's snippet reaches a shell on this computer once the user said
+/// yes to it, by its text or by its steps.
+#[test]
+fn a_snippet_goes_to_a_local_shell_once_it_was_approved() {
+    let snippets = "Where:\n  text: echo here\nSteps:\n  steps:\n    - echo here\n";
+    let (_temp, root) = workspace(&[("_snippets.yaml", snippets.into())]);
+    let app = TestApp::start();
+    let root = open(&app, &root);
+    let session = app.open_session(json!({ "kind": "local", "shell": null }));
+    session.connected();
+    let id = session.opened["id"].clone();
+    let (on_event, _events) = app.channel();
+
+    let sent = |name: &str| {
+        app.call(
+            "snippet_expand",
+            json!({ "workspace": root, "id": id, "name": name, "host": null, "answers": {} }),
+        )
+    };
+    let first = sent("Where");
+    assert_eq!(first["kind"], "askHere", "{first}");
+    assert_eq!(first["question"]["lines"], json!(["echo here"]));
+    let approve = |name: &str, digest: &serde_json::Value| {
+        app.invoke(
+            "snippet_approve_here",
+            json!({ "workspace": root, "name": name, "digest": digest }),
+        )
+    };
+    assert!(approve("Where", &json!("another")).is_err());
+    approve("Where", &first["question"]["digest"]).unwrap();
+    assert_eq!(
+        sent("Where"),
+        json!({ "kind": "lines", "lines": ["echo here"] })
+    );
+
+    // A yes to one is none to another.
+    let steps = sent("Steps");
+    assert_eq!(steps["kind"], "askHere", "{steps}");
+    let started = app.invoke(
+        "steps_start",
+        json!({
+            "workspace": root, "id": id, "name": "Steps", "answers": {},
+            "previewed": "", "confirmed": true, "onEvent": on_event,
+        }),
+    );
+    let refused = started.unwrap_err().to_string();
+    assert!(refused.contains("not approved"), "{refused}");
+    approve("Steps", &steps["question"]["digest"]).unwrap();
+    assert_eq!(sent("Steps"), json!({ "kind": "steps" }));
+    session.close();
+}
+
 #[test]
 fn the_system_ssh_tab_opens_and_runs_the_systems_client() {
     // Nothing listens there: the client says so and ends, having asked

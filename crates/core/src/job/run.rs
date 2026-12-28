@@ -916,6 +916,8 @@ struct HostRunner {
     /// While a snippet's steps run (#162): the answers to secret-looking
     /// variables, never kept in the output should the device echo them.
     step_secrets: Vec<String>,
+    /// The same answers, for an echo the device broke inside one.
+    broken: BrokenSecrets,
     /// [`HostResult::login_warnings`].
     login_warnings: Vec<String>,
 }
@@ -1284,7 +1286,7 @@ impl HostRunner {
             patterns: Arc::default(),
             configs,
             neighbours: None,
-            text: PlainText::new(),
+            text: PlainText::with_columns(JOB_TERMINAL_SIZE.cols),
             backup: None,
             typed_secret: None,
             echo: None,
@@ -1306,6 +1308,7 @@ impl HostRunner {
             allowed: Allowed::Definition,
             barred: false,
             step_secrets: Vec::new(),
+            broken: BrokenSecrets::default(),
             login_warnings: Vec::new(),
         }
     }
@@ -1419,6 +1422,8 @@ impl HostRunner {
         }
         let rest = self.text.finish();
         self.add_output(rest);
+        let held = self.broken.end();
+        self.keep(held);
         self.end_echo();
         // What it told of before stays, beside why it did not now. The
         // reason is the host's either way.
@@ -1838,6 +1843,7 @@ impl HostRunner {
         }
         let errors = host.work.error_patterns.clone();
         self.step_secrets = steps.secrets.clone();
+        self.broken = BrokenSecrets::of(&steps.secrets);
         let run = crate::steps::run_in_job(
             self.manager.clone(),
             id,
@@ -2683,9 +2689,15 @@ impl HostRunner {
         }
         // Complete lines: an echoed secret is whole in one of them.
         text = self.hide_step_secrets(self.without_logins(text));
+        text = self.broken.hide(text);
         if self.echo.is_some() {
             text = self.hide_echo(text);
         }
+        self.keep(text);
+    }
+
+    /// Keeps `text` as output of the host, and tells it.
+    fn keep(&mut self, text: String) {
         let Some(text) = self.output.add(text) else {
             return;
         };
@@ -2702,9 +2714,11 @@ impl HostRunner {
     /// from blanks (a device may wrap it, drop trailing blanks, show a tab
     /// as spaces). A line that starts like the echo is held back until the
     /// next one says whether it was (an echo wrapped over several lines).
-    /// Whatever else the device prints, the answer's text included, is the
-    /// device's and stays as it is; so is everything if the device does not
-    /// echo.
+    /// One that a message of the device breaks is kept as the line shown
+    /// too, and what follows of it is hidden; so is one that the device
+    /// shows in part only ([`Echo::typed_in`]). Whatever else the device
+    /// prints, the answer's text included, is the device's and stays as it
+    /// is; so is everything if the device does not echo.
     fn hide_echo(&mut self, text: String) -> String {
         let at = self.at.clone().unwrap_or_default();
         let mut out = String::with_capacity(text.len());
@@ -2734,13 +2748,7 @@ impl HostRunner {
             return;
         };
         if let Some(shown) = echo.cut_short(&at) {
-            let Some(text) = self.output.add(shown) else {
-                return;
-            };
-            let _ = self.events.send(JobEvent::Output {
-                host: self.id.clone(),
-                text,
-            });
+            self.keep(shown);
         }
     }
 
@@ -2762,6 +2770,112 @@ impl HostRunner {
 /// What a job shows in place of the enable secret, should a device echo it.
 pub const HIDDEN_SECRET: &str = "********";
 
+/// The fewest characters, without blanks, of an answer looked for in pieces.
+const MIN_BROKEN: usize = 8;
+
+/// The answers to secret-looking variables that steps send, found in output
+/// that the device broke into lines inside one (#162): its console is
+/// narrower than the line. The end of the output that may be the start of one
+/// is held until the next line says. Not looked for if it is shorter than
+/// [`MIN_BROKEN`]: ordinary lines can read as it, one after another.
+#[derive(Debug, Default)]
+struct BrokenSecrets {
+    /// Each answer without its blanks, and what finds it broken.
+    secrets: Vec<(String, Regex)>,
+    held: String,
+}
+
+impl BrokenSecrets {
+    fn of(secrets: &[String]) -> Self {
+        let broken = |secret: &String| {
+            let mut pattern = String::new();
+            for word in secret.split_whitespace() {
+                for (at, c) in word.chars().enumerate() {
+                    pattern.push_str(match (at, pattern.is_empty()) {
+                        (_, true) => "",
+                        (0, _) => r"(?:[ \t]*\n[ \t]*|[ \t]+)",
+                        _ => r"(?:[ \t]*\n[ \t]*)?",
+                    });
+                    pattern.push_str(&regex::escape(&c.to_string()));
+                }
+            }
+            // One that is too long to compile is still found whole.
+            let pattern = Regex::new(&pattern).ok()?;
+            Some((without_blanks(secret), pattern))
+        };
+        Self {
+            secrets: secrets
+                .iter()
+                .filter(|secret| without_blanks(secret).chars().count() >= MIN_BROKEN)
+                .filter_map(broken)
+                .collect(),
+            held: String::new(),
+        }
+    }
+
+    /// `text` (whole lines) after what was held, the answers hidden, but for
+    /// the end that is held now.
+    fn hide(&mut self, text: String) -> String {
+        if self.secrets.is_empty() {
+            return text;
+        }
+        let mut text = std::mem::take(&mut self.held) + &text;
+        for (_, broken) in &self.secrets {
+            text = broken.replace_all(&text, HIDDEN_SECRET).into_owned();
+        }
+        let hold = self.begun_in(&text).map(|(line, _)| line);
+        self.held = text.split_off(hold.unwrap_or(text.len()));
+        text
+    }
+
+    /// Nothing more comes: what is held, without the start of an answer if
+    /// most of one is there.
+    fn end(&mut self) -> String {
+        let mut held = std::mem::take(&mut self.held);
+        if let Some((_, start)) = self.begun_in(&held).filter(|(_, start)| start.1) {
+            held.truncate(start.0);
+            held.push_str(HIDDEN_SECRET);
+            held.push('\n');
+        }
+        held
+    }
+
+    /// Where an answer begins that `text` ends inside of: the start of its
+    /// line, and its own, with whether half of it is there.
+    fn begun_in(&self, text: &str) -> Option<(usize, (usize, bool))> {
+        let longest = self.secrets.iter().map(|(secret, _)| secret.len()).max()?;
+        // The end of the text without its blanks, and where each character of
+        // it was. An echo that is broken has no empty line in it.
+        let (mut end, mut places) = (String::new(), Vec::new());
+        let mut breaks = 0;
+        for (at, c) in text.char_indices().rev() {
+            if c == '\n' {
+                breaks += 1;
+            }
+            if end.len() >= longest || breaks > 1 {
+                break;
+            }
+            if !c.is_whitespace() {
+                breaks = 0;
+                end.push(c);
+                places.push(at);
+            }
+        }
+        let end: String = end.chars().rev().collect();
+        end.char_indices()
+            .zip(places.iter().rev())
+            .find_map(|((from, _), &start)| {
+                let begun = &end[from..];
+                let (secret, _) = self
+                    .secrets
+                    .iter()
+                    .find(|(secret, _)| secret.len() > begun.len() && secret.starts_with(begun))?;
+                let line = text[..start].rfind('\n').map_or(0, |at| at + 1);
+                Some((line, (start, begun.len() * 2 >= secret.len())))
+            })
+    }
+}
+
 /// The device's echo of one line sent with an answer to a secret-looking
 /// variable in it (#94), being looked for in the output that follows.
 #[derive(Debug)]
@@ -2770,8 +2884,13 @@ struct Echo {
     target: String,
     /// The line shown in its place, trimmed.
     shown: String,
+    /// The words of the line sent that the line shown hides.
+    hidden: Vec<String>,
     /// The lines that start like the echo so far, as the device sent them.
     held: Vec<String>,
+    /// What is still to come of an echo that something else broke, without
+    /// its blanks.
+    left: String,
 }
 
 /// What [`Echo::take_line`] says of a line.
@@ -2789,12 +2908,35 @@ fn without_blanks(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// Where in `text` its first `count` characters that are no blanks end.
+fn after_unblank(text: &str, count: usize) -> usize {
+    let mut unblank = text.char_indices().filter(|(_, c)| !c.is_whitespace());
+    match count.checked_sub(1) {
+        Some(last) => unblank
+            .nth(last)
+            .map_or(text.len(), |(at, c)| at + c.len_utf8()),
+        None => 0,
+    }
+}
+
+/// How many characters `a` and `b` begin with alike.
+fn alike(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count()
+}
+
 impl Echo {
     fn of(sent: &str, shown: &str) -> Self {
+        let kept: Vec<&str> = shown.split_whitespace().collect();
         Self {
             target: without_blanks(sent),
             shown: shown.trim().to_string(),
+            hidden: sent
+                .split_whitespace()
+                .filter(|word| !kept.contains(word))
+                .map(str::to_string)
+                .collect(),
             held: Vec::new(),
+            left: String::new(),
         }
     }
 
@@ -2802,11 +2944,21 @@ impl Echo {
     /// typed after the prompt `at`.
     fn take_line(&mut self, at: &str, line: &str) -> EchoStep {
         let at = without_blanks(at);
+        let this = without_blanks(line);
+        if !this.is_empty() && self.left.starts_with(&this) {
+            self.left.drain(..this.len());
+            let hidden = format!("{HIDDEN_SECRET}\n");
+            return match self.left.is_empty() {
+                true => EchoStep::Done(hidden),
+                false => EchoStep::Pass(hidden),
+            };
+        }
         let mut seen = String::new();
         for held in &self.held {
             seen.push_str(&without_blanks(held));
         }
-        seen.push_str(&without_blanks(line));
+        let before = seen.len();
+        seen.push_str(&this);
         let echoed = seen
             .strip_prefix(&at)
             .filter(|rest| !rest.is_empty() || !self.held.is_empty());
@@ -2821,12 +2973,48 @@ impl Echo {
                 self.held.push(line.to_string());
                 EchoStep::Held
             }
-            _ => {
-                let mut passed: String = self.held.drain(..).collect();
-                passed.push_str(line);
-                EchoStep::Pass(passed)
+            _ if !self.held.is_empty() => {
+                // Something else came in the middle of it; the device may
+                // go on with it, or show it again.
+                self.left = self.target[before - at.len()..].to_string();
+                let begun = self.rewritten(&at);
+                match self.take_line(&at, line) {
+                    EchoStep::Pass(passed) => EchoStep::Pass(begun + &passed),
+                    EchoStep::Held => EchoStep::Pass(begun),
+                    EchoStep::Done(shown) => EchoStep::Done(begun + &shown),
+                }
             }
+            _ => EchoStep::Pass(match self.typed_in(&at, line) {
+                Some(shown) => shown,
+                None => line.to_string(),
+            }),
         }
+    }
+
+    /// `line`, if it is the prompt `at` and then a part of the line sent
+    /// that may show an answer, without it: a message begins inside of it, or
+    /// the device scrolls a long line sideways and marks that with a `$`.
+    fn typed_in(&self, at: &str, line: &str) -> Option<String> {
+        if at.is_empty() || !without_blanks(line).starts_with(at) {
+            return None;
+        }
+        let (prompt, typed) = line.split_at(after_unblank(line, at.chars().count()));
+        let rest = without_blanks(typed);
+        let end = &line[line.trim_end().len()..];
+        let same = alike(&rest, &self.target);
+        if same > alike(&without_blanks(&self.shown), &self.target) {
+            let after = &typed[after_unblank(typed, same)..];
+            return Some(format!("{prompt} {}{after}", self.shown));
+        }
+        let scrolled = rest.trim_matches('$');
+        if scrolled.len() < rest.len() && !scrolled.is_empty() && self.target.contains(scrolled) {
+            return Some(format!("{prompt} {}{end}", self.shown));
+        }
+        let mut hidden = typed.to_string();
+        for word in &self.hidden {
+            hidden = hidden.replace(word.as_str(), HIDDEN_SECRET);
+        }
+        Some(format!("{prompt}{hidden}"))
     }
 
     /// What the held lines are kept as: the prompt as the device showed
@@ -3232,5 +3420,97 @@ mod tests {
             "hostname r1\n"
         );
         assert!(begun.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    /// What is kept of `lines`, the answer to `set snmp S3cr3tX ro` typed at
+    /// `r1#`.
+    fn echoed(lines: &[&str]) -> String {
+        let mut echo = Some(Echo::of("set snmp S3cr3tX ro", "set snmp ******** ro"));
+        let mut out = String::new();
+        for line in lines {
+            match echo.as_mut().map(|echo| echo.take_line("r1#", line)) {
+                None => out.push_str(line),
+                Some(EchoStep::Pass(text)) => out.push_str(&text),
+                Some(EchoStep::Held) => {}
+                Some(EchoStep::Done(text)) => {
+                    out.push_str(&text);
+                    echo = None;
+                }
+            }
+        }
+        out + &echo
+            .and_then(|echo| echo.cut_short("r1#"))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_echo_that_a_message_breaks_or_the_device_scrolls_is_hidden() {
+        let shown = "r1# set snmp ******** ro\n";
+        for (lines, expected) in [
+            (
+                &["r1# set snmp S3cr\n", "%LINK-3: up\n", "3tX ro\n", "ok\n"][..],
+                format!("{shown}%LINK-3: up\n********\nok\n"),
+            ),
+            (
+                &[
+                    "r1# set snmp S3cr\n",
+                    "%LINK-3: up\n",
+                    "r1# set snmp S3cr3tX ro\n",
+                ],
+                format!("{shown}%LINK-3: up\n{shown}"),
+            ),
+            (
+                &[
+                    "r1# set snmp S3cr\n",
+                    "r1# set snmp S3cr3tX ro\n",
+                    "S3cr3tX\n",
+                ],
+                format!("{shown}{shown}S3cr3tX\n"),
+            ),
+            (
+                &["r1# set snmp S3cr%LINK-3: up\n"],
+                "r1# set snmp ******** ro%LINK-3: up\n".to_string(),
+            ),
+            (&["r1# $mp S3cr3tX ro\n"], shown.to_string()),
+            (&["r1# $cr3tX ro\n"], shown.to_string()),
+            (
+                &["r1# <mp S3cr3tX ro\n"],
+                "r1# <mp ******** ro\n".to_string(),
+            ),
+            // The device's own.
+            (
+                &["community S3cr3tX\n", "r1#\n", "r1# other\n"],
+                "community S3cr3tX\nr1#\nr1# other\n".to_string(),
+            ),
+        ] {
+            assert_eq!(echoed(lines), expected, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_a_device_breaks_into_lines_is_hidden_while_steps_run() {
+        for (lines, expected) in [
+            (&["# psk S3cr\n", "3tXY ro\n"][..], "# psk ******** ro\n"),
+            (&["# psk S3cr\n3tXY\n"], "# psk ********\n"),
+            (&["# psk S\n", "3c\n", "r3tXY\n"], "# psk ********\n"),
+            (&["# psk my \n", "passwd\n"], "# psk ********\n"),
+            // Held, and then no answer.
+            (&["VLANS\n", "up\n"], "VLANS\nup\n"),
+            (&["VLANS\n"], "VLANS\n"),
+            // An answer so short that ordinary lines read as it.
+            (&["1\n", "2\n3\n", "4\n"], "1\n2\n3\n4\n"),
+            // The run ended inside of it.
+            (&["# psk S3cr\n"], "# psk ********\n"),
+            (&["10 S3cr 3tXY\n"], "10 S3cr 3tXY\n"),
+        ] {
+            let mut broken =
+                BrokenSecrets::of(&["S3cr3tXY".into(), "my passwd".into(), "1234".into()]);
+            let mut out = String::new();
+            for line in lines {
+                out += &broken.hide(line.to_string());
+            }
+            out += &broken.end();
+            assert_eq!(out, expected, "{lines:?}");
+        }
     }
 }
