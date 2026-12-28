@@ -1,7 +1,7 @@
 //! Programs the app starts do not inherit what an AppImage's runtime set
 //! for the app (#114): with its `PYTHONHOME` and `PYTHONPATH` the system's
 //! Python could not even start ("No module named 'encodings'"), so the
-//! AppImage found no Python.
+//! AppImage found no Python. A local shell gets none of it either.
 //!
 //! A test binary of its own: it changes this process's environment, as
 //! the AppImage's runtime does before the app starts.
@@ -9,15 +9,21 @@
 mod support;
 
 use std::path::PathBuf;
+use std::sync::Once;
 
 use enodix_core::python::{self, BUNDLE_VARIABLE};
 use support::python::FakePython;
 use tempfile::TempDir;
 
-#[test]
-fn a_python_started_from_an_appimage_gets_none_of_the_bundles_variables() {
-    let folder = TempDir::new().unwrap();
-    let bundle = folder.path().join(".mount_enodix");
+/// Sets what the runtime of an AppImage mounted at a folder sets, once: the
+/// tests here may share the process.
+fn started_from_an_appimage() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(set_the_bundles_variables);
+}
+
+fn set_the_bundles_variables() {
+    let bundle = std::env::temp_dir().join(".mount_enodix");
     let inside = |path: &str| bundle.join(path);
     let joined = |paths: &[PathBuf]| std::env::join_paths(paths).unwrap();
     std::env::set_var(BUNDLE_VARIABLE, &bundle);
@@ -25,9 +31,54 @@ fn a_python_started_from_an_appimage_gets_none_of_the_bundles_variables() {
     std::env::set_var("PYTHONPATH", joined(&[inside("usr/share/pyshared")]));
     std::env::set_var(
         "LD_LIBRARY_PATH",
-        joined(&[inside("usr/lib"), PathBuf::from("/opt/keep")]),
+        // The last is what an unset variable leaves: the current folder.
+        joined(&[
+            inside("usr/lib"),
+            PathBuf::from("/opt/keep"),
+            PathBuf::new(),
+        ]),
     );
     std::env::set_var("ENODIX_KEEP_ME", "kept");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_local_shell_started_from_an_appimage_gets_none_of_the_bundles_variables() {
+    use enodix_core::session::{
+        LocalTarget, SessionEvent, SessionManager, SessionTarget, TerminalSize,
+    };
+    started_from_an_appimage();
+    let manager = SessionManager::new(support::known_hosts());
+    let print = "echo \"[$LD_LIBRARY_PATH][${PYTHONHOME-unset}][$ENODIX_KEEP_ME]\"";
+    let (_id, mut events) = manager.open(
+        SessionTarget::Local(LocalTarget {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), print.into()],
+            folder: None,
+            environment: Vec::new(),
+        }),
+        TerminalSize { cols: 80, rows: 24 },
+    );
+    let mut shown = Vec::new();
+    while let Some(event) = tokio::time::timeout(support::WAIT, events.next())
+        .await
+        .expect("the shell ends")
+    {
+        if let SessionEvent::Output(bytes) = event {
+            events.acknowledge(bytes.len());
+            shown.extend(bytes);
+        }
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&shown),
+        "[/opt/keep][unset][kept]\r\n"
+    );
+}
+
+#[test]
+fn a_python_started_from_an_appimage_gets_none_of_the_bundles_variables() {
+    started_from_an_appimage();
+    let folder = TempDir::new().unwrap();
 
     // It answers as Python only with none of the bundle in its environment.
     let answer = serde_json::json!({

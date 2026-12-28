@@ -119,6 +119,21 @@ export function liveJob(run: string): LiveJob | undefined {
   );
 }
 
+/** The most characters of a host's output shown while its job runs. */
+const RUNNING_OUTPUT = 512 * 1024;
+
+/**
+ * The last part of a host's long output, from the start of a line. The whole
+ * output is there once the job is finished.
+ */
+function tail(output: string): string {
+  // Cut only now and then, not at every line.
+  if (output.length <= 2 * RUNNING_OUTPUT) return output;
+  const from = output.indexOf("\n", output.length - RUNNING_OUTPUT) + 1;
+  const last = output.slice(from || output.length - RUNNING_OUTPUT);
+  return `(The start is left out until the job is finished.)\n${last}`;
+}
+
 /** Takes a running job's `event` into `job` (exported for its tests). */
 export function apply(job: LiveJob, event: JobEvent) {
   if (event.kind === "state") {
@@ -128,7 +143,9 @@ export function apply(job: LiveJob, event: JobEvent) {
     if (event.what === null) delete job.waits[event.host];
     else job.waits[event.host] = event.what;
   } else if (event.kind === "output") {
-    job.outputs[event.host] = (job.outputs[event.host] ?? "") + event.text;
+    job.outputs[event.host] = tail(
+      (job.outputs[event.host] ?? "") + event.text,
+    );
   } else if (event.kind === "backup") {
     job.backups[event.host] = event.outcome;
     if (event.retention) {

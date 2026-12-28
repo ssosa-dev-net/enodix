@@ -876,7 +876,7 @@ impl russh_sftp::server::Handler for FolderServer {
         id: u32,
         filename: String,
         pflags: OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         let path = self.local(&filename)?;
         if path.is_dir() {
@@ -888,7 +888,14 @@ impl russh_sftp::server::Handler for FolderServer {
             return Err(StatusCode::PermissionDenied.into());
         }
         let writes = pflags.contains(OpenFlags::WRITE);
-        let options: fs::OpenOptions = pflags.into();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut options: fs::OpenOptions = pflags.into();
+        #[cfg(unix)]
+        if let Some(mode) = attrs.permissions {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode & 0o777);
+        }
+        #[cfg(not(unix))]
+        let _ = attrs;
         let file = options.open(path).map_err(|e| refusal(&e))?;
         if writes && self.quirks.is_quiet_about(&filename) {
             return Err(unanswered());

@@ -84,7 +84,9 @@ use crate::paste::{
     confirms_steps, control_characters, named_controls, shown_characters, PasteSafety,
 };
 use crate::session::{OutputWatch, SessionId, SessionManager};
-use crate::template::{same_variable, Filled, MissingVariables, Template, Variables};
+use crate::template::{
+    each_once, same_variable, variable_key, Filled, MissingVariables, Template, Variables,
+};
 use crate::workspace::Encoding;
 
 /// How long a wait goes on, when neither the step nor the snippet says.
@@ -412,7 +414,12 @@ impl Steps {
         if let Some(message) = timeout(self.timeout_secs) {
             add(StepField::SnippetTimeout, message);
         }
+        let kept = self.first_kept();
+        let mut waits = false;
         for (step_at, step) in self.steps.iter().enumerate() {
+            // Whether a step before this one waits for output.
+            let waited = waits;
+            waits |= step.wait != Wait::Nothing;
             if step.send.is_none() && step.wait == Wait::Nothing {
                 add(
                     StepField::Send { step: step_at },
@@ -434,10 +441,7 @@ impl Steps {
                         field.clone(),
                         "no step ran before it, so there is no output to test".into(),
                     );
-                } else if self.steps[..step_at]
-                    .iter()
-                    .all(|other| other.wait == Wait::Nothing)
-                {
+                } else if !waited {
                     add(
                         field.clone(),
                         "no step before it waits for output, so there is none to test".into(),
@@ -485,10 +489,9 @@ impl Steps {
                     );
                 }
                 for name in Template::parse(line).variables() {
-                    let keeper = self
-                        .steps
-                        .iter()
-                        .position(|other| other.keeps(&name))
+                    let keeper = kept
+                        .get(&variable_key(&name))
+                        .copied()
                         .filter(|&keeper| keeper >= step_at);
                     if let Some(keeper) = keeper {
                         add(
@@ -513,7 +516,7 @@ impl Steps {
                 );
             }
             for name in Template::parse(&answer.send).variables() {
-                if self.keeps(&name) {
+                if kept.contains_key(&variable_key(&name)) {
                     add(
                         StepField::AnswerSend { index },
                         format!(
@@ -536,6 +539,17 @@ impl Steps {
         self.steps.iter().any(|step| step.keeps(name))
     }
 
+    /// The first step that keeps each value, by [`variable_key`].
+    fn first_kept(&self) -> HashMap<String, usize> {
+        let mut kept = HashMap::new();
+        for (step_at, step) in self.steps.iter().enumerate() {
+            for capture in &step.capture {
+                kept.entry(variable_key(&capture.name)).or_insert(step_at);
+            }
+        }
+        kept
+    }
+
     /// Every template of these steps: the lines sent, then the answers.
     fn templates(&self) -> impl Iterator<Item = &str> {
         self.steps
@@ -548,19 +562,12 @@ impl Steps {
     /// once each (ignoring case), in order: those the user or the host
     /// fills, so not the values the steps keep themselves (#162).
     pub fn variables(&self) -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
-        for template in self.templates() {
-            for name in Template::parse(template).variables() {
-                if !self.keeps(&name)
-                    && !names
-                        .iter()
-                        .any(|seen| seen.to_lowercase() == name.to_lowercase())
-                {
-                    names.push(name);
-                }
-            }
-        }
-        names
+        let kept = self.first_kept();
+        let names = self
+            .templates()
+            .flat_map(|template| Template::parse(template).variables())
+            .filter(|name| !kept.contains_key(&variable_key(name)));
+        each_once(names)
     }
 
     /// Every word of the steps, for search.
@@ -667,10 +674,12 @@ impl Steps {
             });
         }
         let mut answers = Vec::new();
+        let secret = Regex::new(record::SECRET_QUESTION).expect("it is one");
         for answer in &self.answers {
             answers.push(PlannedAnswer {
                 when: pattern(&answer.when)?,
                 send: one_line(fill(&answer.send)?),
+                secret: secret.is_match(&answer.when) || secret.is_match(&answer.send),
             });
         }
         let stops = self
@@ -925,6 +934,9 @@ enum PlannedWait {
 struct PlannedAnswer {
     when: Pattern,
     send: String,
+    /// Its question is about a password or the like: it is only given to a
+    /// device that waits for it.
+    secret: bool,
 }
 
 impl Drop for StepsPlan {
@@ -2494,6 +2506,7 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 .plan
                 .answers
                 .iter()
+                .filter(|answer| !answer.secret)
                 .filter_map(|answer| answer.when.find(window).map(|found| (found, answer)))
                 .min_by_key(|((found, _), _)| *found);
             if let Some(((found, end), answer)) = question {
@@ -2506,6 +2519,13 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 (self.report)(RunEvent::Answered { index, question });
                 continue;
             }
+            // A secret goes only to the line now shown, once it stays quiet
+            // a moment: a line of output may have the same words.
+            let shown = window.rfind('\n').map_or(0, |end| end + 1);
+            let asked =
+                self.plan.answers.iter().position(|answer| {
+                    answer.secret && answer.when.find(&window[shown..]).is_some()
+                });
             // At the prompt, once output came since the line: done if it
             // stays quiet a moment.
             // The echo of the line sent can end like a prompt (`... 100%`):
@@ -2526,7 +2546,7 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 });
             let until = if at_prompt {
                 (Instant::now() + PROMPT_SETTLE).min(deadline)
-            } else if pager {
+            } else if pager || asked.is_some() {
                 (Instant::now() + PAGER_SETTLE).min(deadline)
             } else if past {
                 (Instant::now() + PAST_PROMPT_SETTLE).min(deadline)
@@ -2548,6 +2568,17 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                         if !self.next_page() {
                             return Waited::Ended(self.session_ended(index));
                         }
+                        continue;
+                    }
+                    if let Some(answer) = asked.filter(|_| Instant::now() < deadline) {
+                        let question = all[start + shown..].trim().to_string();
+                        self.screen.consume(all.len());
+                        self.screen.sent(None);
+                        let answer = &self.plan.answers[answer];
+                        if !self.write(&answer.send) {
+                            return Waited::Ended(self.session_ended(index));
+                        }
+                        (self.report)(RunEvent::Answered { index, question });
                         continue;
                     }
                     if past && Instant::now() < deadline {

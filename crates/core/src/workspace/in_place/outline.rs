@@ -4,6 +4,7 @@
 //! below it knows both, so [`Outline::of`] asks that one, and the places it
 //! gives are those of the values as the app reads them.
 
+use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::ops::{ControlFlow, Range};
 
@@ -220,7 +221,10 @@ fn bare_start(text: &str, span: &Range<usize>) -> (usize, usize, Vec<Range<usize
 /// What the parser says, with the document and stream events left out.
 pub(in crate::workspace) struct Event {
     pub(in crate::workspace) what: What,
-    span: Range<usize>,
+    /// The name an alias asks for (`*name`), or that anything else is given
+    /// (`&name`).
+    pub(in crate::workspace) anchor: Option<String>,
+    pub(in crate::workspace) span: Range<usize>,
 }
 
 pub(in crate::workspace) enum What {
@@ -364,12 +368,24 @@ pub(in crate::workspace) fn each_event(
                 YAML_SEQUENCE_END_EVENT | YAML_MAPPING_END_EVENT => Some(What::End),
                 _ => None,
             };
+            let anchor = match event.type_ {
+                YAML_SCALAR_EVENT => event.data.scalar.anchor,
+                YAML_ALIAS_EVENT => event.data.alias.anchor,
+                YAML_SEQUENCE_START_EVENT => event.data.sequence_start.anchor,
+                YAML_MAPPING_START_EVENT => event.data.mapping_start.anchor,
+                _ => std::ptr::null_mut(),
+            };
+            let anchor = (!anchor.is_null()).then(|| {
+                CStr::from_ptr(anchor.cast_const().cast())
+                    .to_string_lossy()
+                    .into_owned()
+            });
             let ended = event.type_ == YAML_STREAM_END_EVENT;
             // Counted in bytes, whatever libyaml's documentation says.
             let span = event.start_mark.index as usize..event.end_mark.index as usize;
             yaml_event_delete(event);
             if let Some(what) = what {
-                if take(Event { what, span }).is_break() {
+                if take(Event { what, anchor, span }).is_break() {
                     return Some(());
                 }
             }

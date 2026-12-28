@@ -5,12 +5,13 @@
 // and isolates, zero-width characters, the soft hyphen, the byte order
 // mark, tags), the line and paragraph separators, the letters and marks
 // that are drawn blank (Hangul fillers, the braille blank, the combining
-// grapheme joiner) and the variation selectors.
+// grapheme joiner) and the variation selectors. So are the control
+// characters, which a device acts on, but for the tab and the line feed.
 
 const INVISIBLE =
-  /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{1D173}-\u{1D17A}\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
+  /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u034F\u0600-\u0605\u061C\u06DD\u070F\u0890\u0891\u08E2\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
-/** `text` with every invisible or bidi character written out. */
+/** `text` with every invisible, bidi or control character written out. */
 export function visible(text: string): string {
   return text.replace(
     INVISIBLE,

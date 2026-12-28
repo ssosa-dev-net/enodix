@@ -176,8 +176,24 @@ pub fn check_pattern(pattern: &str) -> Result<(), String> {
     compile(pattern).map(|_| ())
 }
 
+/// The longest pattern of a rule, in characters: room for a list of hundreds
+/// of names.
+const MAX_PATTERN: usize = 10_000;
+
+/// How large a compiled pattern may be, in bytes, and what searching with it
+/// may keep.
+const PATTERN_SIZE_LIMIT: usize = 1024 * 1024;
+
 fn compile(pattern: &str) -> Result<Regex, String> {
+    let length = pattern.chars().count();
+    if length > MAX_PATTERN {
+        return Err(format!(
+            "the pattern is longer than {MAX_PATTERN} characters ({length} given)"
+        ));
+    }
     RegexBuilder::new(pattern)
+        .size_limit(PATTERN_SIZE_LIMIT)
+        .dfa_size_limit(PATTERN_SIZE_LIMIT)
         .build()
         .map_err(|error| format!("the pattern cannot be used: {error}"))
 }

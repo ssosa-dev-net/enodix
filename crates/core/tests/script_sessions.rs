@@ -21,8 +21,8 @@ use enodix_core::script_sessions::{
     MAX_SEND_BYTES, READ_LIMIT,
 };
 use enodix_core::session::{
-    SessionEvent, SessionEvents, SessionId, SessionManager, SessionRecord, SessionRecords,
-    SessionState, SessionTarget, TerminalSize,
+    AntiIdle, AntiIdleText, SessionEvent, SessionEvents, SessionId, SessionManager, SessionRecord,
+    SessionRecords, SessionState, SessionTarget, SshTarget, TerminalSize,
 };
 use enodix_core::workspace::{Environment, HostId};
 use support::{device_prompt, known_hosts, next_state, output_ending_with, TestSshServer, WAIT};
@@ -275,6 +275,99 @@ async fn a_send_during_a_file_transfer_waits_for_its_end() {
     assert!(!after.contains("from-the-script"), "{after:?}");
     shown.shows("from-the-script").await;
     sending.await.unwrap().unwrap();
+}
+
+/// A line that still waits behind a file transfer when the user takes the
+/// session back never goes.
+#[tokio::test]
+async fn a_line_that_waits_for_a_file_transfer_goes_with_the_grant() {
+    use enodix_core::session::{ModemProtocol, TransferAction, TransferRequest};
+    let mut lab = Lab::new();
+    let (id, shown) = lab.open("r1", None).await;
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    lab.manager.write(id, b"rx-slow\r".to_vec()).unwrap();
+    shown.shows("rx-slow\r\n").await;
+    let file = lab._temp.path().join("image.bin");
+    std::fs::write(&file, vec![0x55; 3000]).unwrap();
+    let request = TransferRequest {
+        protocol: ModemProtocol::Xmodem1k,
+        action: TransferAction::Send(vec![file]),
+        timeouts: Default::default(),
+        resume: false,
+        limits: Default::default(),
+    };
+    lab.manager.start_transfer(id, request).await.unwrap();
+    let scripts = lab.scripts.clone();
+    let sender = run.clone();
+    let sending =
+        tokio::spawn(async move { scripts.send(&sender, id, "from-the-script", true).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!sending.is_finished());
+    assert!(lab.servers[0].quirks().modem_seen().is_empty(), "too late");
+
+    assert!(lab.scripts.revoke(run.id(), Some(id)));
+    let _ = sending.await.unwrap();
+
+    let until = Instant::now() + WAIT;
+    while lab.servers[0].quirks().modem_seen().is_empty() {
+        assert!(Instant::now() < until, "the transfer never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    lab.manager.write(id, b"from-the-user\r".to_vec()).unwrap();
+    shown.shows("from-the-user").await;
+    assert!(
+        !shown.text().contains("from-the-script"),
+        "{:?}",
+        shown.text()
+    );
+}
+
+/// A console server's port keeps what was typed when the connection to it
+/// ends: the next connection's Enter ends that line.
+#[tokio::test]
+async fn a_line_left_on_a_console_is_still_there_after_a_reconnect() {
+    let mut lab = Lab::new();
+    let server = support::telnet::TestTelnetServer::start().await;
+    let (id, mut events) = lab
+        .manager
+        .open(SessionTarget::Telnet(server.target()), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    consume(events);
+    let record = SessionRecord {
+        host: Some(HostId::new("r1.yaml")),
+        workspace: Some(lab.root.clone()),
+        ..SessionRecord::new("r1", "r1")
+    };
+    lab.records.record(id, record);
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    lab.scripts.send(&run, id, "relo", false).await.unwrap();
+
+    lab.manager.close(id).unwrap();
+    let mut events = loop {
+        match lab.manager.reconnect(id, SIZE) {
+            Ok(events) => break events,
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    consume(events);
+    let (_grant, later) = lab.run();
+    lab.granted(&later, &["r1"]).await;
+    let scripts = lab.scripts.clone();
+    let task = tokio::spawn(async move { scripts.send(&later, id, "ad", true).await });
+    let question = asked(&mut lab, &task)
+        .await
+        .expect("it asks as the whole line would");
+    let ScriptAsk::Send { shown, .. } = &question.ask else {
+        panic!("{question:?}");
+    };
+    assert!(shown.contains("reload"), "{shown}");
+    lab.scripts.answer_question(question.id, false, &[]);
+    assert!(refusal(task.await.unwrap()).contains("said no"));
 }
 
 fn refusal<T: std::fmt::Debug>(result: Result<T, ScriptError>) -> String {
@@ -1231,4 +1324,54 @@ async fn a_line_left_without_its_enter_is_still_seen_by_the_next_grant() {
     lab.scripts.user_wrote(&[r1], b"\r");
     lab.scripts.send(&later, r1, "", true).await.unwrap();
     assert!(lab.questions.try_recv().is_err(), "nobody was asked");
+}
+
+/// An anti-idle text is not typed after what a script left on the line.
+#[tokio::test]
+async fn anti_idle_waits_while_a_script_s_text_stands_on_the_line() {
+    let mut lab = Lab::new();
+    let approvals = enodix_core::approvals::Approvals::in_memory();
+    approvals.approve_anti_idle_text("Z").unwrap();
+    let manager = SessionManager::new(known_hosts()).with_approvals(approvals);
+    let host = Arc::new(Host {
+        manager: manager.clone(),
+        records: lab.records.clone(),
+        rules: Mutex::new(PasteRules::default()),
+        hook: Mutex::new(None),
+    });
+    lab.scripts = ScriptSessions::new(manager.clone(), host.clone());
+    lab.scripts.follow(&lab.access);
+    let (asked, questions) = mpsc::unbounded_channel();
+    lab.scripts
+        .on_question(move |question| asked.send(question.clone()).is_ok());
+    (lab.manager, lab.host, lab.questions) = (manager, host, questions);
+
+    let server = TestSshServer::start_device("r1").await;
+    let every = Duration::from_millis(1500);
+    let target = SshTarget {
+        anti_idle: Some(AntiIdle {
+            every,
+            send: Some(AntiIdleText::new("Z")),
+        }),
+        ..server.target()
+    };
+    let (r1, mut events) = lab.manager.open(SessionTarget::Ssh(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let record = SessionRecord {
+        host: Some(HostId::new("r1.yaml")),
+        workspace: Some(lab.root.clone()),
+        ..SessionRecord::new("r1", "admin@r1")
+    };
+    lab.records.record(r1, record);
+    let shown = consume(events);
+    shown.shows("Z").await;
+
+    let (_grant, run) = lab.run();
+    lab.granted(&run, &["r1"]).await;
+    lab.scripts.send(&run, r1, "show", false).await.unwrap();
+    shown.shows("show").await;
+    tokio::time::sleep(every * 3).await;
+    let text = shown.text();
+    assert!(text.ends_with("show"), "{text:?}");
 }

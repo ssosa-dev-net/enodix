@@ -295,3 +295,28 @@ test.each(KINDS.filter(({ profiles }) => profiles))(
     expect(one<HTMLInputElement>("[data-replace-all]")!.checked).toBe(true);
   },
 );
+
+test("the preview of an inventory says that a host is reached by telnet", async () => {
+  const shell = fakeShell();
+  const kind = KINDS.find(({ marker }) => marker === "nornir")!;
+  answers(shell, kind);
+  const host = (protocol: string | null) => ({
+    settings: { protocol, port: null },
+    fields: [],
+    tags: [],
+    custom: [],
+  });
+  const created = (name: string, protocol: string | null) => ({
+    ...row(1, name, { kind: "create", id: `${name}.yaml` }),
+    host: host(protocol),
+  });
+  shell.answer("nornir_import_preview", () => ({
+    hosts: [created("r1", "telnet"), created("r2", null)],
+    skipped: [],
+    newFolders: [],
+  }));
+  open(kind);
+  await toPreview(kind);
+  const said = document.body.textContent!;
+  expect(said.match(/Protocol: telnet \(not encrypted\)/g)).toHaveLength(1);
+});

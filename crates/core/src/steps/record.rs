@@ -32,8 +32,10 @@
 //!   the device did not echo it: the line it was typed on, once complete,
 //!   does not show exactly what was typed after `before` (asterisks, or
 //!   nothing). A line typed ahead, before the device showed anything after
-//!   the line before it (so both share their start), is secret: its echo
-//!   cannot be told from the other's. When it cannot be told (the echo did
+//!   the line before it (so both share their start, or it begins on what is
+//!   left of that one's echo), is secret: its echo cannot be told from the
+//!   other's. Such a line counts as typed at the prompt of the one before,
+//!   so no wait or question holds an echo. When it cannot be told (the echo did
 //!   not come, the line was edited in ways the recording cannot follow and
 //!   the echo is empty, the text it was typed on was dropped), the line is
 //!   taken as secret. A secret is recorded as a placeholder, `{{password}}`
@@ -52,7 +54,7 @@
 //!   the rest from a word known to follow it (`role`, `privilege`); after
 //!   `name=value` where the name ends with one of those words, `key` or
 //!   `community`, the value up to the next space or closing quote (in a
-//!   RouterOS command, one that starts with `/`, only that form counts,
+//!   RouterOS command, one on a menu such as `/ip`, only that form counts,
 //!   and on a menu of secrets such as `/snmp community` or `/ppp secret`
 //!   its `name=` too). `password= value` and flags (`-p value`,
 //!   `--password value`) mask the next word. A type word that is the last
@@ -98,7 +100,7 @@ use crate::session::{
 
 /// Questions whose answer is taken as secret whatever the platform says:
 /// besides passwords, passphrases, secrets, PINs, tokens and codes.
-const SECRET_QUESTION: &str =
+pub(super) const SECRET_QUESTION: &str =
     r"(?i)(pass ?(word|phrase|code)|secret|\bpin\b|token|\botp\b|one-time|verification code)";
 /// A question about a password, for naming its placeholder.
 const PASSWORD_QUESTION: &str = r"(?i)pass ?(word|phrase|code)";
@@ -245,6 +247,10 @@ impl Patterns {
         {
             return Wait::Prompt;
         }
+        // A line that is no question and holds a secret is no prompt either.
+        if !is_question(line) && mask_text(line, Rules::of(line)).0.as_str() != line {
+            return Wait::Prompt;
+        }
         let pattern = format!(r"/(?m)^{}[ \t]*$/", regex::escape(line));
         if pattern.chars().count() > MAX_PATTERN_CHARS {
             // No prompt is that long: the prompt it is, then.
@@ -265,9 +271,18 @@ struct Typing {
     /// Where that line starts in the device's text (counted from the
     /// recording's start).
     start: usize,
-    /// Sent before the device showed anything after the line before it:
-    /// typed ahead, so its echo cannot be told apart.
+    /// Begun while the device still showed the line before it: typed ahead,
+    /// so its echo cannot be told apart.
     ahead: bool,
+}
+
+/// The last line that was sent or given up, as long as the device may still
+/// be echoing it.
+struct Last {
+    /// Where it was typed ([`Typing::before`], [`Typing::start`]).
+    before: String,
+    start: usize,
+    typed: Zeroizing<String>,
 }
 
 /// What a recording made: the steps, and what the user should know about
@@ -302,8 +317,8 @@ struct Recorder {
     secrets: Vec<(String, String)>,
     /// How many placeholders were made for values inside lines.
     inline: usize,
-    /// Where the last line sent started.
-    last_sent: Option<usize>,
+    /// The last line sent or given up.
+    last: Option<Last>,
     /// A line sent ended inside a secret value: the prompt it was typed at.
     /// Every line typed next at a `>` continuation prompt goes on with it,
     /// until a line is typed at another prompt (that one, say).
@@ -333,7 +348,7 @@ impl Recorder {
             answers: Vec::new(),
             secrets: Vec::new(),
             inline: 0,
-            last_sent: None,
+            last: None,
             open_secret: None,
             notes: Vec::new(),
         }
@@ -348,6 +363,7 @@ impl Recorder {
             line.typed.zeroize();
         }
         self.typing = None;
+        self.last = None;
         self.pending.clear();
         self.done.zeroize();
         self.text.clear_line();
@@ -580,16 +596,43 @@ impl Recorder {
         name
     }
 
+    /// The device's current line, and whether it still shows the line sent
+    /// or given up last: then it is given without that echo, as it was.
+    fn line_without_echo(&self) -> (String, bool) {
+        let now = self.text.current_line();
+        if let Some(last) = &self.last {
+            let shown = now.trim();
+            // A device may break a long echo into lines.
+            let rest_of_it =
+                !shown.is_empty() && last.typed.contains(shown) && !self.patterns.is_prompt(shown);
+            if last.start == self.line_start() || rest_of_it {
+                return (last.before.clone(), true);
+            }
+        }
+        (now, false)
+    }
+
     fn start_line(&mut self) -> &mut Typing {
-        let before = self.text.current_line();
-        let start = self.line_start();
-        self.typing.get_or_insert_with(|| Typing {
-            typed: Zeroizing::new(String::new()),
-            unsure: false,
-            before,
-            start,
-            ahead: false,
-        })
+        if self.typing.is_none() {
+            let (before, ahead) = self.line_without_echo();
+            self.typing = Some(Typing {
+                typed: Zeroizing::new(String::new()),
+                unsure: false,
+                before,
+                start: self.line_start(),
+                ahead,
+            });
+        }
+        self.typing.as_mut().expect("set above")
+    }
+
+    /// Keeps where `line`, sent or given up, was typed.
+    fn set_last(&mut self, line: &Typing) {
+        self.last = Some(Last {
+            before: line.before.clone(),
+            start: line.start,
+            typed: Zeroizing::new(line.typed.trim().to_string()),
+        });
     }
 
     fn input(&mut self, bytes: &[u8]) {
@@ -621,11 +664,8 @@ impl Recorder {
                 b'\n' if after_cr => {}
                 b'\r' | b'\n' => {
                     self.start_line();
-                    if let Some(mut line) = self.typing.take() {
-                        // Nothing came from the device since the last line
-                        // was sent: typed ahead.
-                        line.ahead = self.last_sent == Some(line.start);
-                        self.last_sent = Some(line.start);
+                    if let Some(line) = self.typing.take() {
+                        self.set_last(&line);
                         self.pending.push(line);
                     }
                 }
@@ -652,6 +692,7 @@ impl Recorder {
                 // Ctrl+C: the line is given up.
                 0x03 => {
                     if let Some(mut line) = self.typing.take() {
+                        self.set_last(&line);
                         line.typed.zeroize();
                     }
                 }
@@ -688,7 +729,7 @@ impl Recorder {
                 typing.typed.zeroize();
                 typing.before
             }
-            None => self.text.current_line(),
+            None => self.line_without_echo().0,
         };
         if let Some(last) = self.steps.last_mut() {
             last.wait = self.patterns.wait_for(&now);
@@ -713,7 +754,7 @@ fn is_question(line: &str) -> bool {
 /// How a line's secrets are found.
 #[derive(Debug, Clone, Copy)]
 struct Rules {
-    /// A RouterOS command (it starts with `/`): its values are all
+    /// A RouterOS command ([`is_routeros`]): its values are all
     /// `name=value`, so only that form counts, and the other rules (which
     /// would take a menu's words for values) are left out.
     routeros: bool,
@@ -724,7 +765,7 @@ struct Rules {
 
 impl Rules {
     fn of(text: &str) -> Self {
-        let routeros = text.trim_start().starts_with('/');
+        let routeros = is_routeros(text);
         let name_too = routeros
             && word_pattern().find_iter(text).any(|word| {
                 let lower = word.as_str().to_ascii_lowercase();
@@ -732,6 +773,50 @@ impl Rules {
             });
         Self { routeros, name_too }
     }
+}
+
+/// The menus RouterOS alone has.
+const ROUTEROS_MENUS: &[&str] = &[
+    "/caps-man",
+    "/certificate",
+    "/ip",
+    "/ipv6",
+    "/ppp",
+    "/queue",
+    "/radius",
+    "/snmp",
+    "/tool",
+    "/user",
+];
+/// The menus whose names other systems use for paths as well.
+const SHARED_MENUS: &[&str] = &["/interface", "/routing", "/system"];
+
+/// Whether `text` is a command of RouterOS, not a path of another system
+/// (SR Linux's `/system aaa ...`), whose secrets are no `name=value`. In
+/// doubt it is none, as then more is masked.
+fn is_routeros(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    let Some(first) = words.next().filter(|word| word.starts_with('/')) else {
+        return false;
+    };
+    let menu = first[1..].find('/').map_or(first, |end| &first[..=end]);
+    if ROUTEROS_MENUS.contains(&menu) {
+        return true;
+    }
+    let is_change = |word: &str| {
+        let action = word.rsplit('/').next();
+        action.is_some_and(|action| action == "add" || action == "set")
+    };
+    SHARED_MENUS.contains(&menu)
+        && (is_change(first) || words.any(is_change))
+        && words.any(|word| {
+            word.split_once('=').is_some_and(|(name, value)| {
+                !value.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b"-.0123456789".contains(&b))
+            })
+        })
 }
 
 /// How a word starts a secret value.

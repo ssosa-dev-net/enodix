@@ -508,7 +508,10 @@ impl FolderKeychain {
     fn copy_to(&self, own: &KeychainStore, names: &mut Names) -> Result<CopiedEntries, StoreError> {
         match &mut names.start_with {
             Some(StartWith::Shared { scopes, workspaces }) => {
-                scopes.extend(scopes_of(workspaces));
+                let places = LoginPlaces::in_data_folder(&self.folder);
+                let found = scopes_of(workspaces, &places)
+                    .map_err(|error| cannot_keep(&self.folder, &error))?;
+                scopes.extend(found);
                 own.copy_scopes_from(&self.shared, scopes)
             }
             Some(StartWith::Folder { id }) if valid(id) => own.copy_entries_from(&self.own(id)),
@@ -524,15 +527,19 @@ fn own(prefix: &str, id: &str) -> KeychainStore {
 
 /// The scopes of the workspaces in the folders `workspaces`: the identifier
 /// of each that is there now, and its path (what profiles were kept under
-/// before workspaces had identifiers).
-fn scopes_of(workspaces: &[String]) -> BTreeSet<String> {
+/// before workspaces had identifiers). Not the identifier of a folder that
+/// `places` knows under the one it had when it was used: whoever writes the
+/// workspace could name another one's by now.
+fn scopes_of(workspaces: &[String], places: &LoginPlaces) -> io::Result<BTreeSet<String>> {
     let mut scopes = BTreeSet::new();
     for path in workspaces {
-        scopes.extend(workspace_id_at(Path::new(path)));
+        if !places.knows_folder(Path::new(path))? {
+            scopes.extend(workspace_id_at(Path::new(path)));
+        }
         scopes.insert(written(Path::new(path)));
         scopes.insert(path.clone());
     }
-    scopes
+    Ok(scopes)
 }
 
 impl CredentialStore for FolderKeychain {
@@ -605,6 +612,30 @@ impl CredentialStore for FolderKeychain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A workspace used here before keeps the identifier it had then; one
+    /// that is only on the list is read.
+    #[test]
+    fn an_identifier_changed_since_brings_no_logins() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let write = |folder: &str, id: &str| {
+            let folder = temp.path().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("_workspace.yaml"), format!("id: {id}\n")).unwrap();
+            folder
+        };
+        let used = write("used", "mine");
+        let places = LoginPlaces::in_memory();
+        places
+            .note_folder(&crate::workspace::Workspace::open(&used).unwrap())
+            .unwrap();
+        write("used", "another");
+        let listed = write("listed", "listed-only");
+        let paths = [used, listed].map(|path| path.display().to_string());
+        let scopes = scopes_of(&paths, &places).unwrap();
+        assert!(scopes.contains("listed-only"));
+        assert!(!scopes.contains("another"));
+    }
 
     /// What the system identifies the computer and the user with: a renamed
     /// computer still has the same keychain.

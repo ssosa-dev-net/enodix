@@ -19,7 +19,8 @@ use super::checks::{self, CHECKS_FILE};
 use super::jobs::{self, JOBS_FILE};
 use super::settings::JUMP_HOST;
 use super::{
-    join, read_mapping, scalar_text, Folder, HostId, Problem, Workspace, FOLDER_SETTINGS_FILE,
+    join, read_mapping, scalar_text, there_unless_refused, Folder, HostId, Problem, Workspace,
+    FOLDER_SETTINGS_FILE,
 };
 use crate::names;
 
@@ -145,14 +146,14 @@ impl Workspace {
                 changed.is_some()
             });
         }
-        if self.root.join(JOBS_FILE).is_file() {
+        if there_unless_refused(&self.root.join(JOBS_FILE)) {
             self.rewrite_file(JOBS_FILE, &mut *moved, |document| {
                 jobs::retarget(document, jump, |path| {
                     folder.as_ref().and_then(|folder| folder.moved(path))
                 })
             });
         }
-        if self.root.join(CHECKS_FILE).is_file() {
+        if there_unless_refused(&self.root.join(CHECKS_FILE)) {
             self.rewrite_file(CHECKS_FILE, &mut *moved, |document| {
                 checks::retarget(document, jump, |path| {
                     folder.as_ref().and_then(|folder| folder.moved(path))

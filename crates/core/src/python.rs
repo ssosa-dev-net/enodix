@@ -1310,11 +1310,23 @@ pub const BUNDLE_VARIABLE: &str = "APPDIR";
 /// named 'encodings'"). A variable holding a list keeps its other entries.
 /// The desktop's openers get the same ([`crate::opener`]).
 pub(crate) fn leave_the_bundle(command: &mut Command) {
+    for (name, value) in outside_the_bundle() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+}
+
+/// What [`leave_the_bundle`] changes: each variable that points into the
+/// bundle, with what is left of it (`None`: nothing).
+pub(crate) fn outside_the_bundle() -> Vec<(OsString, Option<OsString>)> {
     let Some(bundle) = std::env::var_os(BUNDLE_VARIABLE).filter(|folder| !folder.is_empty()) else {
-        return;
+        return Vec::new();
     };
     let bundle = PathBuf::from(bundle);
     let inside = |path: &PathBuf| path.starts_with(&bundle);
+    let mut changes = Vec::new();
     for (name, value) in std::env::vars_os() {
         if name == BUNDLE_VARIABLE {
             continue;
@@ -1327,15 +1339,14 @@ pub(crate) fn leave_the_bundle(command: &mut Command) {
             .into_iter()
             .filter(|part| !part.as_os_str().is_empty() && !inside(part))
             .collect();
-        match std::env::join_paths(&kept) {
-            Ok(joined) if !kept.is_empty() => command.env(&name, joined),
-            _ => command.env_remove(&name),
-        };
+        let left = std::env::join_paths(&kept).ok();
+        changes.push((name, left.filter(|_| !kept.is_empty())));
     }
+    changes
 }
 
-/// An empty folder only this user can write, for a Python the app starts
-/// to run in (#90), removed again when dropped.
+/// An empty folder only this user can write, for a Python (#90) or a proxy
+/// command the app starts to run in, removed again when dropped.
 ///
 /// Python puts the folder it runs in first on its import path for `-c` and
 /// `-m`, so that folder must not be one where someone else can leave a
@@ -1344,12 +1355,13 @@ pub(crate) fn leave_the_bundle(command: &mut Command) {
 /// if the name is taken, so it is never a folder someone else made; on
 /// Unix it is made for its owner alone (0700). On Windows the temp folder
 /// is the user's own, and the new folder inherits its access.
+#[derive(Debug)]
 pub(crate) struct RunFolder(PathBuf);
 
 impl RunFolder {
     pub(crate) fn new() -> io::Result<Self> {
         let path =
-            std::env::temp_dir().join(format!("enodix-python-{}", uuid::Uuid::new_v4().simple()));
+            std::env::temp_dir().join(format!("enodix-run-{}", uuid::Uuid::new_v4().simple()));
         #[cfg(unix)]
         let builder = {
             use std::os::unix::fs::DirBuilderExt;

@@ -22,6 +22,7 @@ test("invisible and bidi characters are written out, other text is kept", () => 
   expect(visible("show run\u2028reload")).toBe("show run\\u{2028}reload");
   expect(visible("tag\u{E0041}")).toBe("tag\\u{E0041}");
   expect(visible("Größe  flash:")).toBe("Größe  flash:");
+  expect(visible("a\tb\nc")).toBe("a\tb\nc");
   // Blank-looking letters and marks, and variation selectors (re-review).
   for (const [c, written] of [
     ["\u034F", "\\u{034F}"],
@@ -31,6 +32,13 @@ test("invisible and bidi characters are written out, other text is kept", () => 
     ["\u2800", "\\u{2800}"],
     ["\uFE0F", "\\u{FE0F}"],
     ["\u{E0100}", "\\u{E0100}"],
+    // What a device's line editor or a terminal acts on.
+    ["\u0015", "\\u{0015}"],
+    ["\b", "\\u{0008}"],
+    ["\u001B", "\\u{001B}"],
+    ["\r", "\\u{000D}"],
+    ["\u007F", "\\u{007F}"],
+    ["\u009B", "\\u{009B}"],
   ]) {
     expect(visible(`show${c}run`)).toBe(`show${written}run`);
   }

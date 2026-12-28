@@ -5,12 +5,13 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
 
 use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
+use russh::keys::agent::AgentSessionBinding;
 use russh::keys::ssh_key::certificate::CertType;
 use russh::keys::{
     load_secret_key, Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
@@ -270,24 +271,47 @@ impl Banners {
 struct HopBanners {
     banners: Banners,
     jump_host: Option<String>,
+    /// How many more bytes of banners this hop may show; `None` once it
+    /// showed too many, and nothing more is shown.
+    left: std::sync::Mutex<Option<usize>>,
 }
 
+/// How much text one hop may show as its login banners. Nothing slows it
+/// down as it sends them, so there must be an end.
+const MAX_BANNERS: usize = 256 * 1024;
+
 impl HopBanners {
+    fn new(banners: Banners, jump_host: Option<String>) -> Self {
+        Self {
+            banners,
+            jump_host,
+            left: std::sync::Mutex::new(Some(MAX_BANNERS)),
+        }
+    }
+
     /// Shows `banner` as the device sent it, its bare line ends made
     /// `\r\n` for the terminal and its last line ended, after a dim line
     /// saying whose it is when it is a jump host's (or the device's after
     /// one). The host key of the hop was accepted before it could be sent
     /// (the key exchange comes first), but it is still device output: its
     /// control sequences reach the terminal as they are. It never becomes
-    /// a login question: those come only from the protocol.
+    /// a login question: those come only from the protocol. One that would
+    /// go past [`MAX_BANNERS`] is left out, and all after it.
     fn show(&self, banner: &str) {
         if banner.is_empty() {
             return;
         }
+        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(room) = *left else {
+            return;
+        };
         let mut shown = Vec::with_capacity(banner.len() + 64);
         let whose = match &self.jump_host {
             Some(name) => {
                 self.banners.jump_host_shown.store(true, Ordering::Relaxed);
+                // The name is a file's in the workspace, which must not
+                // drive the terminal.
+                let name = name.replace(char::is_control, " ");
                 Some(format!("the jump host {name}"))
             }
             None if self.banners.jump_host_shown.load(Ordering::Relaxed) => {
@@ -303,6 +327,12 @@ impl HopBanners {
         shown.extend_from_slice(&terminal_line_ends(banner.as_bytes()));
         if !shown.ends_with(b"\n") {
             shown.extend_from_slice(b"\r\n");
+        }
+        *left = room.checked_sub(shown.len());
+        if left.is_none() {
+            shown = b"\x1b[0m\x1b[2m--- the rest of the login banner is too long and is left out \
+                ---\x1b[0m\r\n"
+                .to_vec();
         }
         let _ = self.banners.events.send(SessionEvent::Output(shown));
     }
@@ -326,9 +356,34 @@ fn terminal_line_ends(text: &[u8]) -> Vec<u8> {
 /// Asks about the host keys of every hop of a session, one at a time.
 type SharedAsker = Arc<Mutex<HostKeyAsker>>;
 
-/// The agent a session forwards: the one its target names until an agent's
-/// key has logged in, then the agent that holds that key (#543).
-type ForwardedAgent = Arc<std::sync::Mutex<SshAgent>>;
+/// The agent a session forwards, shared by the connection's handler and
+/// whoever logs in over it.
+#[derive(Clone)]
+struct ForwardedAgent {
+    /// The one its target names until an agent's key has logged in, then the
+    /// agent that holds that key (#543).
+    which: Arc<std::sync::Mutex<SshAgent>>,
+    /// What tells the agent which server its requests come from; set before
+    /// the login, so before the server can reach for the agent.
+    binding: Arc<OnceLock<AgentSessionBinding>>,
+    /// The places of its connections to the agent.
+    places: Arc<Semaphore>,
+}
+
+impl ForwardedAgent {
+    fn new(which: SshAgent) -> Self {
+        Self {
+            which: Arc::new(std::sync::Mutex::new(which)),
+            binding: Arc::default(),
+            places: Arc::new(Semaphore::new(AGENT_CONNECTIONS_MAX)),
+        }
+    }
+}
+
+/// How many connections to the agent a session's device holds at once, and
+/// how many all sessions' together: the device decides how many it opens.
+const AGENT_CONNECTIONS_MAX: usize = 32;
+static ALL_AGENT_CONNECTIONS: Semaphore = Semaphore::const_new(128);
 
 /// Why the connection could not be set up.
 #[derive(Debug)]
@@ -364,22 +419,34 @@ impl client::Handler for Client {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let allowed = policy::in_force().agent_forwarding();
-        let which = self
-            .forward_agent
-            .as_ref()
-            .map(|agent| agent.lock().unwrap_or_else(PoisonError::into_inner).clone());
-        let (Some(which), Ok(allowed)) = (which, allowed) else {
-            reply
-                .reject(ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
+        let agent = self.forward_agent.as_ref();
+        let binding = agent.and_then(|agent| agent.binding.get());
+        let (Some(agent), Some(binding), Ok(allowed)) = (agent, binding, allowed) else {
+            refuse(reply).await;
             return Ok(());
         };
-        let Ok(local) = agent::connect_stream(&which, allowed).await else {
+        let places = (
+            agent.places.clone().try_acquire_owned(),
+            ALL_AGENT_CONNECTIONS.try_acquire(),
+        );
+        let (Ok(place), Ok(of_all)) = places else {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        };
+        let which = agent
+            .which
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Ok(local) = agent::connect_stream(&which, binding, allowed).await else {
             reply.reject(ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
         reply.accept().await;
-        tokio::spawn(agent::join(channel.into_stream(), local));
+        tokio::spawn(async move {
+            let _places = (place, of_all);
+            agent::join(channel.into_stream(), local).await;
+        });
         Ok(())
     }
 
@@ -3599,15 +3666,12 @@ async fn log_in_with(
     let heard = Heard::default();
     let opener: SharedOpener = Arc::new(std::sync::Mutex::new(Some(Opener {
         asker: asker.clone(),
-        banners: prompter.banners.clone().map(|banners| HopBanners {
-            banners,
-            jump_host: hop.jump_host.map(str::to_owned),
-        }),
+        banners: prompter
+            .banners
+            .clone()
+            .map(|banners| HopBanners::new(banners, hop.jump_host.map(str::to_owned))),
     })));
-    let forward_agent: Option<ForwardedAgent> = hop
-        .forward_agent
-        .clone()
-        .map(|which| Arc::new(std::sync::Mutex::new(which)));
+    let forward_agent = hop.forward_agent.clone().map(ForwardedAgent::new);
     let client = Client {
         host: hop.host.to_owned(),
         port: hop.port,
@@ -3732,6 +3796,9 @@ async fn log_in_with(
         Ok(connection) => connection,
         Err(error) => return Err(blame_proxy_command(error, watch, hop.proxy).await),
     };
+    if let (Some(forwarded), Some(binding)) = (&forward_agent, connection.agent_session_binding()) {
+        let _ = forwarded.binding.set(binding.clone());
+    }
     progress.set(Step::At(ConnectStage::Login));
     prompter.login_begins();
     let mut agreed = negotiated
@@ -3782,7 +3849,10 @@ async fn log_in_with(
         &forward_agent,
         identity.as_ref().and_then(|key| key.agent.clone()),
     ) {
-        *forwarded.lock().unwrap_or_else(PoisonError::into_inner) = agent;
+        *forwarded
+            .which
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = agent;
     }
     if identity.as_ref().is_some_and(|key| key.signed_with_sha1) {
         agreed.sha1_login = Some(Sha1Login::under(legacy_crypto));
@@ -3853,9 +3923,9 @@ fn ended_during_login(ended: &EndedWhy) -> OpenError {
     OpenError::EndedDuringLogin(match ended {
         Some(Lost::Broken(reason)) => format!("the connection broke during the login ({reason})"),
         Some(Lost::NotAnswering) => "the device stopped answering during the login".into(),
-        Some(Lost::Closed { message }) if !message.trim().is_empty() => format!(
-            "the device closed the connection during the login ({})",
-            message.trim()
+        Some(Lost::Closed { message }) => format!(
+            "the device closed the connection during the login{}",
+            super::connection::parenthesised(&message)
         ),
         _ => "the device closed the connection during the login".into(),
     })
@@ -3871,6 +3941,7 @@ fn negotiation_failure(
     first_bytes: &[u8],
     legacy_crypto: LegacyCrypto,
 ) -> OpenError {
+    let theirs = algorithms::readable_names(theirs.iter().map(String::as_str));
     let kind = match kind {
         russh::AlgorithmKind::Kex => AlgorithmKind::KeyExchange,
         russh::AlgorithmKind::Key => AlgorithmKind::HostKey,
@@ -4281,6 +4352,19 @@ impl Connected {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_devices_last_words_during_the_login_are_shown_as_plain_text() {
+        let ended: EndedWhy = Arc::new(std::sync::Mutex::new(Some(Farewell {
+            why: Lost::Closed {
+                message: "bye\x1b[2J\x07".into(),
+            },
+            refused: false,
+        })));
+        let said = ended_during_login(&ended).to_string();
+        assert!(said.contains("bye"), "{said:?}");
+        assert!(!said.contains(char::is_control), "{said:?}");
+    }
 
     #[test]
     fn only_the_end_of_a_connection_that_speaks_of_failed_logins_is_a_refusal() {

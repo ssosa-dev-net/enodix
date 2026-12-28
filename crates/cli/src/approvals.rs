@@ -567,6 +567,10 @@ struct Place {
     via: Option<String>,
     #[serde(rename = "tls")]
     tls: bool,
+    /// The jump hosts on the way of a telnet login in clear; null: not
+    /// compared, or not recorded.
+    #[serde(rename = "jump_hosts")]
+    jump_hosts: Option<Vec<String>>,
 }
 
 impl Place {
@@ -576,6 +580,10 @@ impl Place {
             port: place.port,
             via: place.via.as_deref().map(visible),
             tls: place.tls,
+            jump_hosts: place
+                .jumps
+                .as_ref()
+                .map(|jumps| jumps.iter().map(|jump| visible(jump)).collect()),
         }
     }
 }

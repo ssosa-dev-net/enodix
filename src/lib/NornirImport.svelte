@@ -90,7 +90,15 @@
   function summary(entry: NornirPreviewHost): string {
     const host = entry.host;
     if (!host) return "";
+    const { protocol } = host.settings;
     return [
+      ...(protocol !== null
+        ? [
+            protocol === "telnet"
+              ? "Protocol: telnet (not encrypted)"
+              : `Protocol: ${protocol}`,
+          ]
+        : []),
       ...(host.settings.port !== null ? [`Port: ${host.settings.port}`] : []),
       ...host.fields.map(
         (f) => `${FIELD_LABELS[f.field] ?? f.field}: ${f.value}`,

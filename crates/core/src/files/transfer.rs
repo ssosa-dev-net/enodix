@@ -66,9 +66,10 @@ use tokio::sync::watch;
 
 use super::browser::edit::{FileVersion, NO_LONGER_THERE};
 use super::failed_uploads::{Device, Verdict};
+use super::local_room::LocalRoom;
 use super::recorded::DeviceRecord;
 use super::scp::{checked, DeviceTime};
-use super::sftp::file_error;
+use super::sftp::{file_error, RemoteWriter};
 use super::verify::{verify_upload, Algorithm, Checked, UploadCheck, Verification};
 use super::{
     FileConnection, FileError, Files, Lost, NoSftp, Protocol, RemoteEntry, Scp, ScpError, Sftp,
@@ -161,6 +162,9 @@ pub struct Transfer {
     /// What a download does when something has its local name (#524):
     /// `None` replaces it, whatever it is.
     landing: Option<Landing>,
+    /// The SHA-256 the local file of an upload must have: over SFTP a copy
+    /// of other bytes is removed before it takes its place.
+    content: Option<String>,
     /// An upload of what the user saved in the editor, which the record of
     /// the log folder tells apart (#616).
     pub(super) edited: bool,
@@ -251,6 +255,7 @@ impl Transfer {
             expect: None,
             through: None,
             landing: None,
+            content: None,
             edited: false,
         }
     }
@@ -311,6 +316,13 @@ impl Transfer {
     /// and the target stays as it is.
     pub(crate) fn expecting(mut self, target: Expected) -> Self {
         self.expect = Some(target);
+        self
+    }
+
+    /// Puts an upload in place only if what was read has this SHA-256
+    /// ([`Transfer::content`]).
+    pub(crate) fn of_content(mut self, sha256: String) -> Self {
+        self.content = Some(sha256);
         self
     }
 
@@ -589,6 +601,10 @@ pub enum TransferError {
     /// The local file could not be read or written.
     #[error("{0}")]
     Local(String),
+    /// This computer's disk has no room for a download: why. Its part is
+    /// removed, never kept, as it is what fills the disk.
+    #[error("{0}")]
+    NoRoomHere(String),
     /// SFTP's refusal or failure, in the app's words.
     #[error("{0}")]
     Device(FileError),
@@ -618,6 +634,10 @@ pub enum TransferError {
     /// A download ended with another size than the device announced.
     #[error("the device announced {announced} bytes and {received} arrived")]
     SizeDiffers { announced: u64, received: u64 },
+    /// The local file of an upload was not the planned one any more when it
+    /// was read ([`Transfer::of_content`]).
+    #[error("the file changed while it was sent: what was read is not the file that was planned (SHA-256 {read} read, {planned} planned), and it was not put in place")]
+    OtherContent { read: String, planned: String },
     /// The device cannot rename files, so a file at the name could only be
     /// overwritten in place; the transfer was not allowed to
     /// ([`Transfer::in_place`]). Nothing was sent or changed.
@@ -3040,6 +3060,19 @@ async fn free_remote_temp(sftp: &Sftp, remote: &str) -> String {
     temp
 }
 
+/// Makes the temporary file `temp` beside a file with the mode `old_mode`:
+/// from its first byte no more open than that one.
+async fn create_beside(
+    sftp: &Sftp,
+    temp: &str,
+    old_mode: Option<u32>,
+) -> Result<RemoteWriter, FileError> {
+    match old_mode {
+        Some(mode) if mode & 0o044 != 0o044 => sftp.create_as(temp, mode | 0o600).await,
+        _ => sftp.create(temp).await,
+    }
+}
+
 /// Whether the device renames files: an empty file is made at `first` and
 /// renamed to `temp`, which is where the upload then goes. Asked before a
 /// byte of it is sent. `Ok(false)` when the device refused the rename; the
@@ -3049,12 +3082,16 @@ async fn device_renames(
     sftp: &Sftp,
     first: &str,
     temp: &str,
+    old_mode: Option<u32>,
 ) -> Result<(bool, Option<String>), Box<(TransferError, Partial)>> {
     let left = |partial: Partial| match partial {
         Partial::RemainsOnDevice { .. } => Some(first.to_owned()),
         _ => None,
     };
-    if let Err(error) = device_step(sftp, async { sftp.create(first).await?.finish().await }).await
+    if let Err(error) = device_step(sftp, async {
+        create_beside(sftp, first, old_mode).await?.finish().await
+    })
+    .await
     {
         return Err(Box::new((error, remove_remote(sftp, first).await)));
     }
@@ -3656,7 +3693,7 @@ async fn sftp_upload(
         let known = sftp.renames_known() && !linked;
         let renames = match known {
             true => Ok((true, None)),
-            false => device_renames(sftp, &first, &temp).await,
+            false => device_renames(sftp, &first, &temp, old_mode.flatten()).await,
         };
         match renames {
             Ok((true, _)) => {}
@@ -3730,7 +3767,8 @@ async fn sftp_upload(
             asked.store(true, Ordering::Release);
             let writer = match &resumed {
                 Some(_) => sftp.open_write_at(&temp, start).await,
-                None => sftp.create(&temp).await,
+                None if in_place => sftp.create(&temp).await,
+                None => create_beside(sftp, &temp, old_mode.flatten()).await,
             };
             writer.map_err(|error| device_error(sftp, error))
         })) => match created {
@@ -3880,6 +3918,18 @@ async fn sftp_upload(
         },
         found => {
             let hashes = hasher.finish();
+            match &options.content {
+                Some(planned) if *planned != hashes.sha256 && !in_place => {
+                    return Outcome::Failed {
+                        error: TransferError::OtherContent {
+                            read: hashes.sha256,
+                            planned: planned.clone(),
+                        },
+                        partial: remove_remote(sftp, &temp).await,
+                    };
+                }
+                _ => {}
+            }
             let time = if options.keep_time {
                 Box::pin(keep_time_up(sftp, &temp, progress.source_time())).await
             } else {
@@ -4083,6 +4133,17 @@ async fn sftp_download(
         }
     };
     progress.total(announced);
+    let coming = announced.unwrap_or(0).saturating_sub(start);
+    let mut room = match LocalRoom::of(local, coming) {
+        Ok(room) => room,
+        // Nothing was written: a part that was kept stays.
+        Err(reason) => {
+            return Outcome::Failed {
+                error: TransferError::NoRoomHere(reason),
+                partial: resumed.as_deref().map_or(Partial::Nothing, kept),
+            }
+        }
+    };
     // Written beside the target and renamed over it at the end (#168).
     let part = match &resumed {
         Some(part) => part.clone(),
@@ -4093,7 +4154,7 @@ async fn sftp_download(
     };
     let file = match &resumed {
         Some(_) => tokio::fs::OpenOptions::new().append(true).open(&part).await,
-        None => create_new(&part).await,
+        None => create_part(&part, local).map(tokio::fs::File::from_std),
     };
     let mut file = match file {
         Ok(file) => file,
@@ -4126,7 +4187,8 @@ async fn sftp_download(
             }
             file.write_all(&buffer[..n])
                 .await
-                .map_err(|error| local_error("write", local, error))?;
+                .map_err(|error| not_written(local, error))?;
+            room.wrote(n as u64).map_err(TransferError::NoRoomHere)?;
             received += n as u64;
             got.fetch_add(n as u64, Ordering::AcqRel);
             progress.moved(received);
@@ -4141,7 +4203,7 @@ async fn sftp_download(
         }
         file.flush()
             .await
-            .map_err(|error| local_error("write", local, error))?;
+            .map_err(|error| not_written(local, error))?;
         Ok(received)
     };
     let checking = cancel.clone();
@@ -4201,8 +4263,11 @@ async fn sftp_download(
             partial: leave().await,
         },
         Some(Err(error)) => Outcome::Failed {
+            partial: match error {
+                TransferError::NoRoomHere(_) => remove_local(&part).await,
+                _ => leave().await,
+            },
             error,
-            partial: leave().await,
         },
         Some(Ok(_)) if changed.is_some() => Outcome::Failed {
             error: changed.expect("checked"),
@@ -4274,13 +4339,30 @@ async fn verify_resumed(
         .map_err(Unchecked::Differs)
 }
 
-/// A new file at `path`, for writing: an error if something is there.
-async fn create_new(path: &Path) -> io::Result<tokio::fs::File> {
-    tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await
+/// Why a download could not be written to `local`.
+fn not_written(local: &Path, error: io::Error) -> TransferError {
+    let full = matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    );
+    match local_error("write", local, error) {
+        TransferError::Local(reason) if full => TransferError::NoRoomHere(reason),
+        other => other,
+    }
+}
+
+/// The new file `part` a download to `local` is written to: an error if
+/// something is there. It is from its first byte no more open to other users
+/// than a file it is to replace.
+fn create_part(part: &Path, _local: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Ok(old) = std::fs::metadata(_local) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(old.permissions().mode() & 0o777 | 0o600);
+    }
+    options.open(part)
 }
 
 /// Where a download to `local` is written until it is whole: a
@@ -4669,13 +4751,17 @@ async fn scp_download(
             };
         }
     };
+    let announced = std::sync::OnceLock::new();
     let mut destination = Writing {
         path: &part,
+        local,
+        announced: &announced,
         file: None,
         done: 0,
         progress,
     };
     let fetching = connection.scp_fetch_announcing(remote, &mut destination, keep_time, |size| {
+        let _ = announced.set(size);
         progress.total(Some(size));
     });
     let fetched = tokio::select! {
@@ -4703,7 +4789,7 @@ async fn scp_download(
             let made = if created {
                 Ok(())
             } else {
-                create_new(&part).await.map(drop)
+                create_part(&part, local).map(drop)
             };
             match made {
                 Ok(()) => match finish_download(&part, local, options, bytes, bytes).await {
@@ -4807,19 +4893,22 @@ impl AsyncWrite for Comparing<'_> {
 /// written.
 struct Writing<'a, 'b> {
     path: &'a Path,
-    file: Option<tokio::fs::File>,
+    /// The file it is to become.
+    local: &'a Path,
+    /// The size the device announced.
+    announced: &'a std::sync::OnceLock<u64>,
+    file: Option<(tokio::fs::File, LocalRoom)>,
     done: u64,
     progress: &'a Progress<'b>,
 }
 
 impl Writing<'_, '_> {
-    fn file(&mut self) -> io::Result<&mut tokio::fs::File> {
+    fn file(&mut self) -> io::Result<&mut (tokio::fs::File, LocalRoom)> {
         if self.file.is_none() {
-            let created = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(self.path)?;
-            self.file = Some(tokio::fs::File::from_std(created));
+            let coming = self.announced.get().copied().unwrap_or(0);
+            let room = LocalRoom::of(self.local, coming).map_err(io::Error::other)?;
+            let created = create_part(self.path, self.local)?;
+            self.file = Some((tokio::fs::File::from_std(created), room));
         }
         Ok(self.file.as_mut().expect("just created"))
     }
@@ -4832,12 +4921,15 @@ impl AsyncWrite for Writing<'_, '_> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        let file = match this.file() {
+        let (file, room) = match this.file() {
             Ok(file) => file,
             Err(error) => return Poll::Ready(Err(error)),
         };
         let polled = Pin::new(file).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = polled {
+            if let Err(reason) = room.wrote(n as u64) {
+                return Poll::Ready(Err(io::Error::other(reason)));
+            }
             if n > 0 {
                 this.done += n as u64;
                 this.progress.moved(this.done);
@@ -4848,14 +4940,14 @@ impl AsyncWrite for Writing<'_, '_> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.file.as_mut() {
-            Some(file) => Pin::new(file).poll_flush(cx),
+            Some((file, _)) => Pin::new(file).poll_flush(cx),
             None => Poll::Ready(Ok(())),
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.file.as_mut() {
-            Some(file) => Pin::new(file).poll_shutdown(cx),
+            Some((file, _)) => Pin::new(file).poll_shutdown(cx),
             None => Poll::Ready(Ok(())),
         }
     }

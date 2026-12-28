@@ -50,7 +50,19 @@ library; behind jump hosts and not tunnelled; or an ``enodix-cli`` older than
 0.7.0, which reports no keys) gets no login at all
 (``enodix.login_withheld`` says why, and a warning names the host): connect to
 it once in the app and trust and remember its key. Telnet and serial hosts
-have no host key and keep their login on the host as before.
+have no host key and keep their login on the host.
+
+A host whose login a library would send another way than the app does gets
+none either, and a warning says so: a telnet host behind a jump host (its own
+address goes around it), one reached by telnet over TLS (the libraries speak
+it in clear), a raw TCP host, and an SSH host whose ``platform`` makes Netmiko
+connect without SSH (``cisco_ios_telnet``).
+
+A host loaded without a login (``credentials=False``, or no credential
+profile) still gets the options that check its key, with no username or
+password in them: Nornir takes the script's own from the host, its groups or
+the defaults. Nornir takes a host's extras in place of those of the groups and
+the defaults, so add a script's own to the host's.
 
 To give a login to a plugin that does not check, or to a host with no
 trusted key, on purpose, name it in ``allow_unchecked_host_keys``: ``True``
@@ -368,6 +380,10 @@ def _logins(exported: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
             error.reason,
         ) from error
     refused = {host: answer["refused"] for host, answer in answers.items() if answer["login"] is None}
+    exports = {host["id"]: host for host in exported["hosts"]}
+    for host, answer in answers.items():
+        if answer["login"] is not None and host in exports and _went_elsewhere(exports[host], answer["login"]):
+            refused[host] = "its workspace files were changed while the inventory was loaded: load it again"
     missing = [host for host in ids if host not in answers]
     for host in missing:
         refused[host] = "enodix-cli gave no answer for it"
@@ -380,6 +396,45 @@ def _logins(exported: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
             refused,
         )
     return {host: answers[host]["login"] for host in ids}
+
+
+def _went_elsewhere(exported: Mapping[str, Any], login: Mapping[str, Any]) -> bool:
+    """Whether ``login`` was checked for another place than ``exported`` has
+    the host at: the two are read one after the other. An ``enodix-cli`` that
+    does not say where it checked it is taken at its word."""
+    place = login.get("place")
+    if not place:
+        return False
+    settings = exported["settings"]
+    here = {
+        "address": exported["address"],
+        "proxy": exported.get("proxy"),
+        **{key: settings.get(key) for key in ("protocol", "port", "telnet_tls", "jump_host")},
+    }
+    return any(place.get(key) != value for key, value in here.items())
+
+
+def _other_way(exported: Mapping[str, Any], tunnelled: bool) -> Optional[str]:
+    """Why a library would send the host's login another way than the app
+    does, though it is not cut off (:func:`_cut_off`); ``None`` when it would
+    not. Such a host gets no login unless a plugin is named for it."""
+    settings = exported["settings"]
+    protocol = settings.get("protocol")
+    if protocol == "ssh":
+        platform = (settings.get("platform") or "").lower()
+        if "_telnet" in platform or "_serial" in platform:
+            return (
+                f"its platform {settings['platform']} makes Netmiko connect without SSH, though its "
+                "protocol is ssh: name the SSH platform, or set the protocol the device is reached over"
+            )
+        return None
+    if _behind_any(exported) and not tunnelled:
+        return f"{no_chain_reason(exported)}: its login would go to its own address, around it"
+    if protocol == "raw":
+        return "it is reached over raw TCP, over which the app sends no login either"
+    if settings.get("telnet_tls"):
+        return "it is reached by telnet over TLS, and the libraries would send its login in clear"
+    return None
 
 
 def build_inventory(
@@ -442,6 +497,7 @@ def build_inventory(
     agent_refused: List[str] = []
     allowed: List[str] = []
     napalm_withheld: List[str] = []
+    other_way: List[str] = []
     for named in sorted(set(allow) - {"*"} - {host["id"] for host in exported["hosts"]}):
         LOG.warning(
             "allow_unchecked_host_keys names %s, which is not a host of this inventory "
@@ -487,7 +543,9 @@ def build_inventory(
             # Withheld for its agent key (#262) once its host key is checked
             # (or it has none to check), else for its host key.
             ssh = exported_host["settings"].get("protocol") == "ssh"
-            if data["login"] == "agent" and (data["host_key_checked"] or not ssh):
+            if _other_way(exported_host, data["tunnel"] is not None):
+                other_way.append(f"{host.name} ({data['login_withheld']})")
+            elif data["login"] == "agent" and (data["host_key_checked"] or not ssh):
                 agent_refused.append(f"{host.name} ({data['login_withheld']})")
             else:
                 unchecked.append(host.name)
@@ -509,6 +567,13 @@ def build_inventory(
             "allow_unchecked_host_keys to send the login unchecked: %s",
             len(unchecked),
             ", ".join(unchecked),
+        )
+    if other_way:
+        LOG.warning(
+            "%d host(s) were given NO login, as a library would send it another way than the app "
+            "does: %s",
+            len(other_way),
+            "; ".join(other_way),
         )
     if agent_refused:
         LOG.warning(
@@ -640,6 +705,12 @@ def _host(
         checked = tunnel
     elif not _behind_any(exported) and ssh:
         checked = direct_host_keys(exported)
+    other_way = _other_way(exported, listening)
+    if other_way:
+        # Nor does a plugin named by ``True`` or a list get it: it is said
+        # for hosts whose key is not checked, not for one gone around.
+        checked = None
+        allowed = allowed - {"@checkable"}
     data["enodix"]["host_key_checked"] = checked is not None
     # "Only this key" with a key the agent does not hold: no login (#262).
     agent_refusal: Optional[str] = None
@@ -662,9 +733,16 @@ def _host(
     only_key_withheld: List[str] = []
     host_username: Optional[str] = None
     host_password: Optional[str] = None
-    if login is None or cut_off or agent_refusal is not None:
+    key_options = host_key_options(dict(checked)) if checked is not None else {}
+    napalm_checks = settings.get("platform") in NAPALM_CHECKED_DRIVERS
+    if login is None:
+        # The script brings its own login: the key is checked all the same.
+        for plugin in LOGIN_LIBRARIES if checked is not None and ssh else ():
+            if plugin != "napalm" or napalm_checks:
+                options[plugin] = _plugin_options(plugin, None, None, key_options[plugin])
+    elif cut_off or agent_refusal is not None:
         pass
-    elif not ssh:
+    elif not ssh and other_way is None:
         # Telnet and serial have no host key to check: the login stays on
         # the host, as it always was.
         host_username, host_password = username, password
@@ -673,8 +751,6 @@ def _host(
         # An SSH login goes into the connection options of the plugins that
         # check the host key against the app's (or that the user named), and
         # nowhere else: not on the host, where every plugin would read it.
-        key_options = host_key_options(dict(checked)) if checked is not None else {}
-        napalm_checks = settings.get("platform") in NAPALM_CHECKED_DRIVERS
         if "@checkable" in allowed:
             allowed = (allowed - {"@checkable"}) | {"netmiko", "scrapli"}
             if napalm_checks:
@@ -733,6 +809,8 @@ def _host(
         _way_error(exported)
         or f"it is reached through a proxy and not tunnelled: {tunnel.get('error') or 'no tunnel'}"
         if login is not None and cut_off
+        else other_way
+        if login is not None and other_way and not granted
         else _withheld_reason("host_keys" in exported)
         if login is not None and ssh and checked is None and not granted
         else agent_refusal

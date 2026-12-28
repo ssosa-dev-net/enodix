@@ -252,7 +252,10 @@ In order of preference:
      would read it as a variable. Move or rename that key file. With no key file, the client offers its
      default keys (`~/.ssh/id_*`) and your SSH agent's, as it would
      anyway;
-   - enodix's host keys, as above.
+   - enodix's host keys, as above;
+   - no escape character: a line that begins with `~` goes to the device
+     as it is, and is no command to the client (close the tab to end the
+     session).
 
    A DSA (`ssh-dss`) key of yours was usable only when your config turned
    on `PubkeyAcceptedAlgorithms +ssh-dss` for the host; that no longer

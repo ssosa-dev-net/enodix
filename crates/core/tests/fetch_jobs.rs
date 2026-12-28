@@ -444,7 +444,8 @@ fn a_host_name_becomes_one_safe_folder_name() {
         ("..", "host"),
         (".", "host"),
         ("", "host"),
-        ("../etc", ".._etc"),
+        ("../etc", "_.._etc"),
+        (".ssh", "_.ssh"),
         ("a/b", "a_b"),
         ("a\\b", "a_b"),
         ("C:\\x", "C__x"),
@@ -467,6 +468,24 @@ fn a_host_name_becomes_one_safe_folder_name() {
     ] {
         assert_eq!(job::fetch_folder_name(given), safe, "{given:?}");
     }
+}
+
+#[tokio::test]
+async fn nothing_is_written_once_the_folder_leads_elsewhere_than_when_planned() {
+    let temp = TempDir::new().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("tech.tgz"), b"through").unwrap();
+    let into = temp.path().join("bundles");
+    let workspace = workspace(&temp, &[("r1.yaml", host(&server, ""))]);
+    let store = store(&workspace);
+    let step = fetch("/tech.tgz", &into, true);
+    let planned = plan(&workspace, &store, &folder(""), &step);
+    link_folder(&into, elsewhere.path());
+    let ran = run(&support::manager(), planned).await;
+    let reason = failure(&ran.report, "r1.yaml");
+    assert!(reason.contains("leads to another place"), "{reason}");
+    assert!(names(elsewhere.path()).is_empty(), "written elsewhere");
 }
 
 #[tokio::test]

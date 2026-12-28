@@ -149,6 +149,9 @@ test("a workspace's CA file is asked about with its path, hash and authorities, 
   expect(decision("trustAndRemember")?.textContent?.trim()).toBe(
     "Approve and remember",
   );
+  expect(target.querySelector("[data-ca-file-scope]")?.textContent).toMatch(
+    /for every host that\s+names it/,
+  );
   // Approving a CA file is never one Enter away.
   expect(document.activeElement).toBe(decision("cancel"));
   decision("trustAndRemember")!.click();

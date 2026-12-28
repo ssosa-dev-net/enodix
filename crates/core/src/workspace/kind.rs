@@ -15,6 +15,7 @@ use super::{
     FILTERS_FILE, FOLDER_SETTINGS_FILE, HIGHLIGHTS_FILE, JOBS_FILE, PLATFORMS_FILE, ROLES_FILE,
     SNIPPETS_FILE, WORKSPACE_FILE,
 };
+use crate::plain_file;
 
 /// What a folder holds, as far as opening it as a workspace goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -92,8 +93,11 @@ pub fn folder_kind(root: impl AsRef<Path>) -> Result<FolderKind, OpenError> {
                 folders.push_back((entry.path(), false));
                 continue;
             }
-            if file_type.is_symlink() && entry.path().is_dir() {
-                // Not followed when loading either.
+            if file_type.is_symlink()
+                && !plain_file::metadata(&entry.path()).is_ok_and(|there| !there.is_dir())
+            {
+                // A link to a folder, or to nothing that is opened: not
+                // followed when loading either.
                 other = true;
                 continue;
             }
@@ -118,6 +122,6 @@ pub fn folder_kind(root: impl AsRef<Path>) -> Result<FolderKind, OpenError> {
 /// Whether the file is a host file: YAML whose top level maps `address`.
 fn is_host_file(path: &Path, name: &str) -> bool {
     yaml_stem(name).is_some()
-        && fs::metadata(path).is_ok_and(|metadata| metadata.len() <= LARGEST_HOST_FILE)
+        && plain_file::metadata(path).is_ok_and(|metadata| metadata.len() <= LARGEST_HOST_FILE)
         && read_mapping(path).is_ok_and(|document| document.contains_key(ADDRESS))
 }

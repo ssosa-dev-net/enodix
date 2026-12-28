@@ -53,6 +53,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use notify::{EventKind, RecursiveMode, Watcher};
 
+use super::MOST_FOLDER_LEVELS;
+use crate::plain_file;
+
 mod share;
 
 /// How changes are batched, and how often the folder itself is checked.
@@ -246,7 +249,7 @@ fn system_watch(
         .flatten()
         .collect();
     let sender = sender.clone();
-    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+    let on_event = move |result: notify::Result<notify::Event>| {
         let seen = match result {
             Ok(event) => match relevant_files(&event, &prefixes) {
                 Some(files) => Seen {
@@ -260,8 +263,11 @@ fn system_watch(
         };
         // The thread is gone only once the watcher is.
         let _ = sender.send(Message::Files(seen));
-    })
-    .map_err(|e| e.to_string())?;
+    };
+    // Only the folders that the workspace is read from.
+    let config = notify::Config::default().with_follow_symlinks(false);
+    let mut watcher =
+        notify::RecommendedWatcher::new(on_event, config).map_err(|e| e.to_string())?;
     watcher
         .watch(root, RecursiveMode::Recursive)
         .map_err(|e| e.to_string())?;
@@ -565,7 +571,7 @@ impl Listing {
             let path = folder.join(entry.file_name());
             let linked = entry.file_type()?.is_symlink();
             let metadata = if linked {
-                std::fs::metadata(&path)
+                plain_file::metadata(&path)
             } else {
                 entry.metadata()
             };
@@ -581,7 +587,8 @@ impl Listing {
             } else {
                 format!("{inside}/{name}")
             };
-            if stamp == Stamp::Folder && !linked {
+            if stamp == Stamp::Folder && !linked && shown.matches('/').count() < MOST_FOLDER_LEVELS
+            {
                 match std::fs::read_dir(&path) {
                     Ok(entries) => self.add(&path, &shown, entries)?,
                     Err(error) if left_out(&error) => {}
@@ -665,6 +672,11 @@ fn folder_identity(path: &Path) -> io::Result<FolderIdentity> {
     }
 }
 
+/// Whether `path` is a folder, or a link to one.
+fn is_folder(path: &Path) -> bool {
+    plain_file::metadata(path).is_ok_and(|there| there.is_dir())
+}
+
 /// The workspace files an event is about, or `None` if it does not concern
 /// the workspace (reads, hidden entries).
 fn relevant_files(event: &notify::Event, prefixes: &[PathBuf]) -> Option<Vec<String>> {
@@ -685,7 +697,7 @@ fn relevant_files(event: &notify::Event, prefixes: &[PathBuf]) -> Option<Vec<Str
     let files: Vec<String> = event
         .paths
         .iter()
-        .filter(|path| !(folder_touched && path.is_dir()))
+        .filter(|path| !(folder_touched && is_folder(path)))
         .filter_map(|path| relative(path, prefixes))
         .collect();
     (!files.is_empty()).then_some(files)

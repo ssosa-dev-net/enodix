@@ -7,12 +7,13 @@ use std::collections::HashMap;
 use enodix_core::checks::{report_csv, CheckPlan, CheckReport, CheckRule, HostResult, Outcome};
 use enodix_core::configs::{BackedUpHost, ConfigStore};
 use enodix_core::data_folders;
+use enodix_core::import::netbox::visible;
 use enodix_core::job::JobTarget;
 use enodix_core::workspace::{HostId, CHECKS_FILE};
 use serde_json::{json, Value};
 
 use crate::credentials::{data_folder, local_folder};
-use crate::{option_value, print, scoped_hosts, take_options, Failure, NAME};
+use crate::{option_value, print, scoped_hosts, take_options, warn, Failure};
 
 /// The version of the JSON's layout.
 const FORMAT: u32 = 1;
@@ -26,7 +27,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), Failure> {
     let (args, names, form) = options(args)?;
     let (workspace, ids) = scoped_hosts(&args)?;
     for problem in workspace.problems() {
-        eprintln!("{NAME}: warning: {problem}");
+        warn(problem);
     }
     let rules = picked(workspace.check_rules(), &names)?;
     if rules.iter().all(|rule| !rule.enabled) {
@@ -175,9 +176,9 @@ fn text(report: &CheckReport) -> String {
         } else {
             counts.join(", ")
         };
-        text += &format!("{}: {counts}\n", rule.rule);
+        text += &format!("{}: {counts}\n", visible(&rule.rule));
         if let Some(problem) = &rule.problem {
-            text += &format!("  problem: {problem}\n");
+            text += &format!("  problem: {}\n", visible(problem));
         }
         for result in &rule.results {
             let Some(line) = said(&backups, result) else {
@@ -191,12 +192,12 @@ fn text(report: &CheckReport) -> String {
 
 /// A host that did not pass, and why.
 fn said(backups: &Backups<'_>, result: &HostResult) -> Option<String> {
-    let host = &result.host;
-    let reason = result.reason.as_deref().unwrap_or_default();
+    let host = visible(result.host.as_str());
+    let reason = visible(result.reason.as_deref().unwrap_or_default());
     let mut text = match result.outcome {
         Outcome::Passed => return None,
         Outcome::Failed => {
-            let kept = backups.get(host);
+            let kept = backups.get(&result.host);
             let kept = kept.map_or("", |kept| kept.last_backup.as_str());
             let new = if result.new { ", new since then" } else { "" };
             format!("  failed       {host} (backup of {kept}{new})\n")
@@ -209,7 +210,7 @@ fn said(backups: &Backups<'_>, result: &HostResult) -> Option<String> {
         text += &format!(
             "                 {}{}\n",
             line.unwrap_or_default(),
-            finding.message
+            visible(&finding.message)
         );
     }
     if result.more > 0 {

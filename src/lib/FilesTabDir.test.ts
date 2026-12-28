@@ -173,3 +173,28 @@ test("a reconnect takes an old list off", async () => {
   await opened(true);
   expect(at("[data-files-dir-folder]")).toBeNull();
 });
+
+test("a folder with very many entries is drawn a part at a time", async () => {
+  const entries = Array.from({ length: 5200 }, (_, n) => ({
+    name: `f${n}`,
+    kind: "file" as const,
+    size: 1,
+    modified: 100,
+    permissions: "rw-r--r--",
+  }));
+  events.onmessage({
+    kind: "connected",
+    kept: false,
+    notice: null,
+    listing: { folder: "/flash", parent: "/", entries },
+  } as unknown as BrowserEvent);
+  await shows();
+  const rows = () => target.querySelectorAll("[data-files-entry]").length;
+  expect(rows()).toBe(5000);
+  expect(at("[data-files-cut]")!.textContent).toContain(
+    "first 5000 of 5200 entries",
+  );
+  await click("[data-files-show-more]");
+  expect(rows()).toBe(5200);
+  expect(at("[data-files-cut]")).toBeNull();
+}, 60_000);

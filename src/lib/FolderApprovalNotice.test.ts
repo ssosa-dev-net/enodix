@@ -69,7 +69,12 @@ test("a folder not approved for its identifier asks, and the yes approves it", a
     )!
     .click();
   await settle();
-  expect(shell.called("workspace_folder_approve")).toHaveLength(1);
+  // For the identifier on the card, whatever the workspace has by now.
+  expect(shell.called("workspace_folder_approve")).toEqual([
+    expect.objectContaining({
+      args: expect.objectContaining({ id: "3f2b8c4e" }),
+    }),
+  ]);
   expect(onapproved).toHaveBeenCalledOnce();
   expect(card()).toBeNull();
 });

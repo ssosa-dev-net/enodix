@@ -31,7 +31,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +43,7 @@ use crate::guard::CommandGuard;
 use crate::highlight::{HighlightRule, Highlighter, ListedRule};
 use crate::import::netbox::{shared_ids, synced_as};
 use crate::names;
+use crate::plain_file;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use crate::policy::{self, OpenWorkspace};
 use crate::session::{
@@ -1739,6 +1740,11 @@ impl Workspace {
         })
     }
 
+    /// `job` as [`Self::save_job`] writes it; `None` for one it refuses.
+    pub(crate) fn job_as_saved(job: &SavedJob) -> Option<SavedJob> {
+        jobs::clean(job).ok()
+    }
+
     /// Deletes the saved job `shown`, unless it is not as shown in the file
     /// any more ([`EditError::ChangedSinceShown`]); the file goes when no
     /// saved job is left.
@@ -2220,7 +2226,7 @@ impl Workspace {
     ) -> Result<(), EditError> {
         self.available()?;
         let full = self.root.join(&file);
-        let original = if full.exists() {
+        let original = if there_unless_refused(&full) || full.exists() {
             read_mapping(&full).map_err(|message| {
                 EditError::Invalid(format!("{file} cannot be updated: {message}"))
             })?
@@ -2613,7 +2619,7 @@ impl Workspace {
             file: host.id.to_string(),
             how,
         };
-        if !path.is_file() {
+        if !there_unless_refused(&path) {
             return Err(changed("was removed or moved"));
         }
         let read = match read_text(&path) {
@@ -2805,7 +2811,7 @@ impl Workspace {
                 None => same(&existing_name, name),
                 Some(file_name) => {
                     same(&existing_name, file_name)
-                        || (existing.path().is_file()
+                        || (plain_file::is_file(&existing.path())
                             && yaml_stem(&existing_name).is_some_and(|stem| same(stem, name)))
                 }
             };
@@ -3270,6 +3276,7 @@ fn linked_file(root: &Path, file: &str) -> Result<Option<PathBuf>, EditError> {
     if !fs::symlink_metadata(&path).is_ok_and(|there| there.is_symlink()) {
         return Ok(None);
     }
+    plain_file::refuse_shares(&path).map_err(io_error(file))?;
     let target = fs::canonicalize(&path).map_err(io_error(file))?;
     if !target.starts_with(fs::canonicalize(root).map_err(io_error(file))?) {
         return Err(EditError::Invalid(format!(
@@ -3283,9 +3290,7 @@ fn linked_file(root: &Path, file: &str) -> Result<Option<PathBuf>, EditError> {
 /// Writes `text` to `temporary`, which is to replace `path`: with the
 /// permissions of the file that is there, set before anything is in it.
 fn write_temporary(temporary: &Path, path: &Path, text: &str) -> io::Result<()> {
-    // One left by a save that was cut short may be read-only.
-    let _ = fs::remove_file(temporary);
-    let mut out = fs::File::create(temporary)?;
+    let mut out = crate::private::temporary(temporary)?;
     #[cfg(unix)]
     if let Ok(there) = fs::metadata(path) {
         // Some file systems have none to set.
@@ -3307,7 +3312,7 @@ fn load_file<T>(
     load: impl FnOnce(&Mapping) -> (T, Vec<String>),
 ) -> T {
     let path = root.join(file);
-    if !path.is_file() {
+    if !there_unless_refused(&path) {
         return missing();
     }
     let (loaded, errors) = match read_mapping(&path) {
@@ -3321,6 +3326,13 @@ fn load_file<T>(
     loaded
 }
 
+/// Whether the workspace-wide file at `path` is to be read: a plain file, or a
+/// link whose refusal the reading reports ([`read_text`]).
+fn there_unless_refused(path: &Path) -> bool {
+    plain_file::refuse_shares(path).is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
+        || path.is_file()
+}
+
 fn compile_highlights(rules: &[ListedRule]) -> Highlighter {
     let usable: Vec<HighlightRule> = rules
         .iter()
@@ -3329,6 +3341,9 @@ fn compile_highlights(rules: &[ListedRule]) -> Highlighter {
         .collect();
     Highlighter::new(&usable)
 }
+
+/// How many folders deep a workspace is read. Each level takes from the stack.
+pub(crate) const MOST_FOLDER_LEVELS: usize = 64;
 
 fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Problem>) -> Folder {
     let mut folder = Folder {
@@ -3370,13 +3385,22 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
         }
         let entry_path = join(&path, &entry_name);
         let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-        let is_dir = fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir());
+        // One that is refused is reported by the reading below.
+        let is_dir = plain_file::metadata(&entry.path()).is_ok_and(|there| there.is_dir());
 
         if is_dir && is_link {
             // A link can point back up the tree; folders are real directories.
             problems.push(problem(
                 &entry_path,
                 "links to folders are not followed".into(),
+            ));
+        } else if is_dir && entry_path.matches('/').count() >= MOST_FOLDER_LEVELS {
+            problems.push(problem(
+                &entry_path,
+                format!(
+                    "it is more than {MOST_FOLDER_LEVELS} folders deep, so what is in it is not \
+                     read"
+                ),
             ));
         } else if is_dir {
             let child = load_folder(&entry.path(), entry_name, entry_path, problems);
@@ -3544,21 +3568,17 @@ fn read_file_text(path: &Path) -> Result<String, String> {
 }
 
 /// The text of a workspace file. One above [`MAX_FILE_BYTES`] fails with
-/// [`io::ErrorKind::FileTooLarge`], and no more than that is read of it.
+/// [`io::ErrorKind::FileTooLarge`], and no more than that is read of it. Only
+/// a plain file is opened, and none that a link leads to on a network share.
 fn read_text(path: &Path) -> io::Result<String> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            format!(
-                "it is larger than {} MB, more than any workspace file needs, so it is not read",
-                MAX_FILE_BYTES / (1024 * 1024)
-            ),
-        ));
-    }
+    plain_file::refuse_shares(path)?;
+    let bytes = plain_file::read(path, MAX_FILE_BYTES).map_err(|error| match error.kind() {
+        io::ErrorKind::FileTooLarge => io::Error::new(
+            error.kind(),
+            format!("{error}, more than any workspace file needs, so it is not read"),
+        ),
+        _ => error,
+    })?;
     String::from_utf8(bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3584,6 +3604,7 @@ fn parse_mapping(text: &str) -> Result<Mapping, String> {
             depth::MAX_NESTING
         ));
     }
+    depth::refuse_expanding(text)?;
     match written::parse(text) {
         Ok(Value::Mapping(mapping)) => Ok(mapping),
         Ok(Value::Null) => Ok(Mapping::new()),

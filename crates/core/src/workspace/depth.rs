@@ -11,6 +11,7 @@
 //! took some of it for a quoted text or a marker line and missed what was
 //! nested in it (#601).
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use super::in_place::outline::{each_event, What};
@@ -37,6 +38,59 @@ pub(crate) fn nested_deeper_than(text: &str, limit: usize) -> bool {
         }
     });
     deeper
+}
+
+/// How much the aliases (`*name`) of a file may add to it, in bytes. One that
+/// repeats twenty settings for ten thousand hosts adds a third of it.
+const MOST_EXPANDED: usize = 64 * 1024 * 1024;
+
+/// About what a value takes beside its text once it is read.
+const VALUE: usize = 64;
+
+/// Refuses `text` if its aliases stand for more than [`MOST_EXPANDED`]: each
+/// becomes a copy of what it names as the file is read.
+pub(crate) fn refuse_expanding(text: &str) -> Result<(), String> {
+    if !text.contains('*') {
+        return Ok(());
+    }
+    // What each name stands for, and each open collection holds so far.
+    let mut named: HashMap<String, usize> = HashMap::new();
+    let mut open: Vec<(Option<String>, usize)> = Vec::new();
+    let mut added = 0usize;
+    each_event(text, |event| {
+        let (name, size) = match event.what {
+            What::Sequence { .. } | What::Mapping { .. } => {
+                open.push((event.anchor, VALUE));
+                return ControlFlow::Continue(());
+            }
+            What::End => open.pop().unwrap_or_default(),
+            What::Scalar(_) => (event.anchor, VALUE + event.span.len()),
+            What::Alias => {
+                let name = event.anchor.unwrap_or_default();
+                let size = named.get(&name).copied().unwrap_or_default();
+                added = added.saturating_add(size);
+                (None, size)
+            }
+        };
+        if let Some((_, holds)) = open.last_mut() {
+            *holds = holds.saturating_add(size);
+        }
+        if let Some(name) = name {
+            named.insert(name, size);
+        }
+        if added > MOST_EXPANDED {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    if added > MOST_EXPANDED {
+        return Err(format!(
+            "its aliases (`*name`) stand for more than {} MB, so it is not read",
+            MOST_EXPANDED / (1024 * 1024)
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -70,6 +124,32 @@ mod tests {
             assert!(nested_deeper_than(&text, open + 8), "{before:?}");
             assert!(!nested_deeper_than(&text, open + 9), "{before:?}");
         }
+    }
+
+    #[test]
+    fn aliases_may_stand_for_what_an_inventory_needs_and_no_more() {
+        let settings: String = (0..20).map(|n| format!("  key{n}: value{n}\n")).collect();
+        let hosts: String = (0..10_000).map(|n| format!("r{n}: *all\n")).collect();
+        refuse_expanding(&format!("all: &all\n{settings}{hosts}")).unwrap();
+        let many = |what: &str, times: usize| vec![what; times].join(",");
+        for text in [
+            // One long list many times, one long text, and lists of lists.
+            format!("a: &a [{}]\nb: [{}]", many("x", 10_000), many("*a", 10_000)),
+            format!("a: &a {}\nb: [{}]", "x".repeat(1_000_000), many("*a", 100)),
+            format!(
+                "a: &a [{}]\nb: &b [{}]\nc: &c {{k: [{}]}}\nd: [{}]",
+                many("x", 100),
+                many("*a", 100),
+                many("*b", 100),
+                many("*c", 100)
+            ),
+        ] {
+            let refused = refuse_expanding(&text).unwrap_err();
+            assert!(refused.contains("aliases"), "{refused}");
+        }
+        // A `*` that is no alias, and a name nothing has.
+        refuse_expanding("a: '*'\nb: \"* *\"\n").unwrap();
+        refuse_expanding("a: *nothing\n").unwrap();
     }
 
     #[test]

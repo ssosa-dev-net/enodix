@@ -3,7 +3,7 @@
 //! the user picks the file in the system's save dialog; the writing is here.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 /// Why the scrollback could not be saved.
@@ -43,9 +43,27 @@ pub fn save_text(path: &Path, text: &str) -> Result<(), SaveError> {
         path: shown.clone(),
         source,
     };
-    fs::write(&temporary, body).map_err(io_error)?;
-    fs::rename(&temporary, path).map_err(|source| {
-        let _ = fs::remove_file(&temporary);
-        io_error(source)
+    if is_device(path) {
+        return fs::write(path, body).map_err(io_error);
+    }
+    let mut out = crate::private::temporary(&temporary).map_err(io_error)?;
+    out.write_all(body.as_bytes())
+        .and_then(|()| {
+            // Windows renames no file that is open.
+            drop(out);
+            fs::rename(&temporary, path)
+        })
+        .map_err(|source| {
+            let _ = fs::remove_file(&temporary);
+            io_error(source)
+        })
+}
+
+/// Whether `path` is a pipe or a device (`/dev/stdout`), which is written into
+/// and not replaced by a file. A link to one is replaced.
+fn is_device(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|there| {
+        let kind = there.file_type();
+        !(kind.is_file() || kind.is_dir() || kind.is_symlink())
     })
 }

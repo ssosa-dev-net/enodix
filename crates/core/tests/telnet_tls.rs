@@ -461,6 +461,30 @@ async fn a_ca_file_that_cannot_be_read_is_reported() {
     assert_eq!(server.handshakes(), 0);
 }
 
+/// What a workspace names is read only as a file of a sensible size, and never
+/// where a link leads to a network share.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_ca_file_that_is_no_plain_file_of_this_computer_is_refused() {
+    let device = self_signed(&DEVICE_NAMES);
+    let server = TestTelnetServer::start_tls(device.acceptor()).await;
+    let temp = TempDir::new().unwrap();
+    let (manager, _) = manager();
+    let shared = temp.path().join("shared");
+    std::os::unix::fs::symlink("//server.invalid/share", &shared).unwrap();
+    let big = temp.path().join("big.pem");
+    fs::write(&big, vec![b'a'; 5 * 1024 * 1024]).unwrap();
+    for (file, why) in [
+        (shared.join("certs/ca.pem"), "network share"),
+        ("/dev/zero".into(), "not a plain file"),
+        (big, "larger than 4 MB"),
+    ] {
+        let error = refused(&manager, tls_target(&server, Some(&file))).await;
+        assert!(error.to_string().contains(why), "{why}: {error}");
+    }
+    assert_eq!(server.handshakes(), 0);
+}
+
 #[tokio::test]
 async fn a_device_that_speaks_only_tls_1_1_is_refused() {
     let device = RawDevice::sending(vec![(Duration::ZERO, tls_1_1_server_hello())]).await;

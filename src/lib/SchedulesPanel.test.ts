@@ -264,6 +264,51 @@ test("a schedule is set only after its plan is shown, with that plan's digest", 
   ).not.toBeNull();
 });
 
+test("the review shows every line each host is sent, and what a file job moves", async () => {
+  await show(listed());
+  const review = async (over: Partial<JobPlan>) => {
+    click("[data-schedule-new]");
+    flushSync();
+    shell.answer("schedule_plan", () => shownPlan(over));
+    click("[data-schedule-review]");
+    await settle();
+    flushSync();
+    const sent = [
+      ...document.querySelectorAll("[data-schedule-plan-sent]"),
+    ].map((each) => each.textContent!.replace(/\s+/g, " ").trim());
+    click("[data-schedule-cancel]");
+    flushSync();
+    return sent;
+  };
+  const host = (name: string, over: object) =>
+    ({ id: `${name}.yaml`, name, address: "192.0.2.1", ...over }) as never;
+  const lines = [
+    { kind: "line", text: "show clock" },
+    { kind: "line", text: "relo\u202Ead" },
+  ];
+  const guarded = [{ number: 2 }];
+  expect(
+    await review({
+      hosts: [
+        host("r1", { lines, guarded }),
+        host("r2", { lines, guarded }),
+        host("r3", { lines: [lines[0]] }),
+      ],
+    }),
+  ).toEqual(["r1, r2 show clock relo\\u{202E}ad guarded", "r3 show clock"]);
+  expect(
+    await review({
+      file: { name: "ios.bin", size: 2048 },
+      hosts: [host("r1", { destination: "flash:/ios.bin" })],
+    }),
+  ).toEqual(["Every host Gets the file ios.bin (2.0 KiB) as flash:/ios.bin"]);
+  expect(
+    await review({
+      hosts: [host("r1", { fetchFrom: "flash:/log", fetchInto: "C:/in" })],
+    }),
+  ).toEqual(["Every host flash:/log is fetched into C:/in"]);
+});
+
 test("saying yes to production hosts shows the plan again before it can be set", async () => {
   await show(listed());
   click("[data-schedule-new]");

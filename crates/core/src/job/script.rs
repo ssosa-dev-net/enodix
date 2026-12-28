@@ -370,6 +370,9 @@ impl Runner {
             // Nor does the app run a secret manager's client from a folder
             // that workspace controls (#177).
             grant.keep_clients_out_of(&script.folders);
+            if !script.approved {
+                grant.folder_not_approved();
+            }
             // Its tunnels go over the app's connections (#125), and end with
             // the grant.
             if let Some(tunnels) = tunnels {

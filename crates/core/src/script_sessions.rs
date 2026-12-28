@@ -78,7 +78,7 @@ use crate::layout::InputOrigin;
 use crate::logging::PlainText;
 use crate::names;
 use crate::paste::{plan_guarded_paste, PasteGate, PasteRules, SessionNow};
-use crate::session::{OutputEnd, OutputWatch, SessionId, SessionManager, SessionRecord};
+use crate::session::{OutputEnd, OutputWatch, SessionId, SessionManager, SessionRecord, Transport};
 use crate::steps::Pattern;
 use crate::workspace::Environment;
 
@@ -1001,6 +1001,7 @@ impl ScriptSessions {
         let mut state = self.state();
         for target in targets {
             state.open_lines.remove(target);
+            self.inner.manager.script_line_sessions().remove(*target);
         }
     }
 
@@ -1671,13 +1672,31 @@ impl ScriptSessions {
                 _ = stop.changed() => {}
                 () = manager.input_handed_on(session) => {}
             }
+            // Taken back meanwhile, it may not have gone: what stood before
+            // it then still does.
+            if data.ends_with('\r') && !*stop.borrow() {
+                let mut state = self.state();
+                state.open_lines.remove(&session);
+                manager.script_line_sessions().remove(session);
+            }
         }
         Ok(Sent { lines: sent })
     }
 
+    /// Whether the device may keep what stands on `session`'s line when the
+    /// connection ends, as behind a serial port or a console server.
+    fn line_outlives_connection(&self, session: SessionId) -> bool {
+        matches!(
+            self.inner.manager.transport(session),
+            Ok(Transport::Serial | Transport::Telnet | Transport::Raw)
+        )
+    }
+
     /// What scripts typed on `session`'s line, on the connection `run`
-    /// holds it on, since its last line break.
+    /// holds it on (or one before, if the line outlives it), since its last
+    /// line break.
     fn open_line(&self, run: &ScriptRun, session: SessionId) -> String {
+        let outlives = self.line_outlives_connection(session);
         let state = self.state();
         let Some(connection) = state
             .runs
@@ -1690,7 +1709,7 @@ impl ScriptSessions {
         state
             .open_lines
             .get(&session)
-            .filter(|(typed_on, _)| *typed_on == connection)
+            .filter(|(typed_on, _)| outlives || *typed_on == connection)
             .map(|(_, line)| line.clone())
             .unwrap_or_default()
     }
@@ -1718,6 +1737,7 @@ impl ScriptSessions {
         now: SessionNow,
     ) -> Result<(), Unwritten> {
         let manager = &self.inner.manager;
+        let outlives = self.line_outlives_connection(session);
         let mut ended = Vec::new();
         let written = {
             let mut state = self.state();
@@ -1757,18 +1777,26 @@ impl ScriptSessions {
                     {
                         Err(refused) => Err(Unwritten::Cut(refused.to_string())),
                         Ok(()) => {
-                            let fanout = manager.write_to_sessions(&[session], data.as_bytes());
+                            let fanout = manager.write_unless(
+                                &[session],
+                                data.as_bytes(),
+                                Some(held.stop.subscribe()),
+                            );
                             if fanout.written.contains(&session) {
-                                if data.ends_with('\r') {
-                                    open_lines.remove(&session);
-                                } else {
+                                // One with its Enter ends the line once it
+                                // is handed on ([`Self::send`]).
+                                if !data.ends_with('\r') {
                                     let open = open_lines
                                         .entry(session)
                                         .or_insert_with(|| (held.connection, String::new()));
-                                    if open.0 != held.connection {
-                                        *open = (held.connection, String::new());
+                                    if open.0 != held.connection && !outlives {
+                                        open.1.clear();
                                     }
+                                    open.0 = held.connection;
                                     open.1.push_str(line);
+                                    if !open.1.is_empty() {
+                                        manager.script_line_sessions().insert(session);
+                                    }
                                 }
                                 Ok(())
                             } else if fanout.full.contains(&session) {

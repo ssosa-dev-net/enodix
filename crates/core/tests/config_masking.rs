@@ -1643,6 +1643,32 @@ fn committed_text(repo: &Path) -> String {
     git(repo, &["show", &format!("HEAD:{file}")])
 }
 
+/// Several keys and certificates may share a line, and one may begin where
+/// another ended: each is masked, and so is what stands beside them.
+#[test]
+fn every_key_and_certificate_of_a_line_is_masked() {
+    let cert = "-----BEGIN CERTIFICATE-----";
+    let cert_end = "-----END CERTIFICATE-----";
+    let key = "-----BEGIN RSA PRIVATE KEY-----";
+    let key_end = "-----END RSA PRIVATE KEY-----";
+    masks(
+        &format!("set local web \"{cert}\\nMIIa\\n{cert_end}\\n{key}\\nMIIb\\n{key_end}\\n\""),
+        &format!("set local web \"{cert}{MASK}{cert_end}\\n{key}{MASK}{key_end}\\n\""),
+    );
+    masks(
+        &format!("{{\"tls\":\"{cert}\\nMIIa\\n{cert_end}\\n\",\"password\":\"Hidden\"}}"),
+        &format!("{{\"tls\":\"{cert}{MASK}{cert_end}\\n\",\"password\":{MASK}}}"),
+    );
+    masks(
+        &format!("{cert}\nMIIa\n{cert_end}{key}\nPr0be\n{key_end}\nend"),
+        &format!("{cert}\n{MASK}\n{cert_end}{key}\n{MASK}\n{key_end}\nend"),
+    );
+    masks(
+        &format!("{cert}\nMIIa\n{cert_end}{key}\\nPr0be"),
+        &format!("{cert}\n{MASK}\n{cert_end}{key}{MASK}\n{MASK}"),
+    );
+}
+
 #[test]
 fn the_git_store_commits_masked_text_by_default_and_the_real_one_when_off() {
     if !git_installed() {

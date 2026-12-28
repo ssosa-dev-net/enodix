@@ -18,7 +18,7 @@ pub struct UnreadLimits {
     pub stalled: Duration,
     /// Past this it ends, however it is read.
     pub most: usize,
-    /// Past this over all connections, one past `limit` ends.
+    /// Past this over all connections, one past an eighth of `limit` ends.
     pub total: usize,
 }
 
@@ -81,11 +81,12 @@ impl Unread {
     }
 
     /// Slowly read is not unread: only what nobody reads ends at the first
-    /// limit.
+    /// limit. Many below it are too much together.
     pub(crate) fn is_too_much(&self) -> bool {
         let waiting = self.bytes.load(Ordering::SeqCst);
         if waiting <= self.limits.limit {
-            return false;
+            return waiting > self.limits.limit / 8
+                && self.total.load(Ordering::SeqCst) > self.limits.total;
         }
         waiting > self.limits.most
             || self.total.load(Ordering::SeqCst) > self.limits.total
@@ -94,10 +95,13 @@ impl Unread {
 
     /// The limit that what waits has passed, once it is too much.
     pub(crate) fn passed(&self) -> usize {
-        if self.bytes.load(Ordering::SeqCst) > self.limits.most {
+        let waiting = self.bytes.load(Ordering::SeqCst);
+        if waiting > self.limits.most {
             self.limits.most
-        } else {
+        } else if waiting > self.limits.limit {
             self.limits.limit
+        } else {
+            self.limits.limit / 8
         }
     }
 
@@ -122,5 +126,38 @@ impl Drop for Unread {
     fn drop(&mut self) {
         self.total
             .fetch_sub(*self.bytes.get_mut(), Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Many connections, none past its own limit, still end once they hold
+    /// too much together; one that holds little is left alone.
+    #[test]
+    fn many_connections_below_their_limit_are_too_much_together() {
+        let limits = UnreadLimits {
+            limit: 800,
+            total: 2000,
+            ..UnreadLimits::default()
+        };
+        let total = Arc::default();
+        let held: Vec<_> = (0..5)
+            .map(|_| {
+                let unread = Unread::new(limits, Arc::clone(&total));
+                unread.add(400);
+                unread
+            })
+            .collect();
+        assert!(!held[0].is_too_much());
+        let small = Unread::new(limits, Arc::clone(&total));
+        small.add(100);
+        assert!(!small.is_too_much());
+        assert!(held[0].is_too_much());
+        assert_eq!(held[0].passed(), 100);
+        drop(held);
+        small.add(400);
+        assert!(!small.is_too_much());
     }
 }

@@ -23,7 +23,11 @@
      * work), and the profile's username to start from.
      */
     fallback?: { reason: string; username: string };
-    onconnect: (credentials: { username: string; password: string }) => void;
+    /** `shown`: where the form said the login goes. */
+    onconnect: (
+      credentials: { username: string; password: string },
+      shown: { address: string; port: number | null },
+    ) => void;
     /** The missing profile has been set up: connect with it. */
     onprofile: () => void;
     oncancel: () => void;
@@ -66,7 +70,13 @@
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
-    onconnect({ username, password });
+    onconnect(
+      { username, password },
+      {
+        address: host.address,
+        port: effective.current ? (effective.current.port?.value ?? 22) : null,
+      },
+    );
   }
 </script>
 

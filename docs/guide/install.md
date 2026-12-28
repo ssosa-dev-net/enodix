@@ -149,12 +149,14 @@ on](credentials.md#turn-the-vault-on) there.
   own known hosts, approvals and vault, started from its own shortcut.
 
 ```powershell
-$env:ENODIX_DATA_DIR = "D:\enodix-data"
+$env:ENODIX_DATA_DIR = "$env:USERPROFILE\enodix-data"
 & "D:\enodix\enodix.exe"
 ```
 
 Whoever can write that folder can give the app approvals and trusted host
-keys, as for your own data folder: keep it somewhere only you can write.
+keys, as for your own data folder: keep it somewhere only you can write. On
+Windows the app does not check that: on a second drive, a new folder is
+usually open to every user of the computer until you change its permissions.
 `enodix-cli`, and the shells and scripts the app starts, use the same
 folder.
 

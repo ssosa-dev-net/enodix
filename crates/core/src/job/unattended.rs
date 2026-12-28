@@ -385,6 +385,8 @@ impl JobPlan {
                 sha256,
                 // In the step.
                 path: _,
+                // Its content is pinned.
+                real: _,
             } = file;
             field(name);
             field(&size.to_string());

@@ -705,14 +705,14 @@ async fn a_destination_filled_with_shell_characters_reaches_an_scp_device_as_one
     let local = TempDir::new().unwrap();
     let file = local_file(&local, "image.bin", b"data");
     let (server, remote) = scp_only().await;
-    fs::create_dir(remote.path().join("; id #")).unwrap();
+    fs::create_dir(remote.path().join("$(id) #")).unwrap();
     // A shared workspace sets the field the destination is filled from
     // (#91).
     let workspace = workspace(
         &temp,
         &[(
             "r1.yaml",
-            host(&server, "bare", "custom:\n  region: '; id #'\n"),
+            host(&server, "bare", "custom:\n  region: '$(id) #'\n"),
         )],
     );
     let store = store(&workspace);
@@ -729,10 +729,10 @@ async fn a_destination_filled_with_shell_characters_reaches_an_scp_device_as_one
     assert_eq!(state(&ran.report, "r1.yaml"), HostState::Done);
     assert_eq!(
         server.exec_commands(),
-        [b"scp -t '/; id #/image.bin'".to_vec()]
+        [b"scp -t '/$(id) #/image.bin'".to_vec()]
     );
     assert_eq!(
-        fs::read(remote.path().join("; id #").join("image.bin")).unwrap(),
+        fs::read(remote.path().join("$(id) #").join("image.bin")).unwrap(),
         b"data"
     );
 }
@@ -781,7 +781,7 @@ async fn a_destination_scp_cannot_take_fails_its_host_and_sends_nothing() {
     .await;
     assert_eq!(
         failure(&by_field.report, "field.yaml"),
-        "SCP cannot take this path: character 2 is a line break (U+000A), and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and . _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~, since a shell on the device could read anything else as part of a command. SFTP would take this name, but the device does not offer SFTP: it refused the SFTP subsystem"
+        "SCP cannot take this path: character 2 is a line break (U+000A), and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and . _ : / - # $ ( ) * + , = ? @ [ ] ` { } ~, since a shell on the device could read anything else as part of a command. SFTP would take this name, but the device does not offer SFTP: it refused the SFTP subsystem"
     );
     let by_option = run(
         &manager,

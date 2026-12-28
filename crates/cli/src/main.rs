@@ -12,6 +12,7 @@ use std::process::ExitCode;
 
 use enodix_core::app_state::same_folder;
 use enodix_core::credentials::AGENT_TOKEN_VARIABLE;
+use enodix_core::import::netbox::visible;
 use enodix_core::inventory::{export_within, hosts_within, ExportError, InventoryExport, Limit};
 use enodix_core::job::script::{ScriptTargets, TARGETS_VARIABLE};
 use enodix_core::known_hosts::KnownHosts;
@@ -355,15 +356,16 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Usage(message)) => {
+            let message = visible_lines(&message);
             eprintln!("{NAME}: {message}\nRun `{NAME} --help` for how to use it.");
             ExitCode::from(2)
         }
         Err(Failure::Error(message)) => {
-            eprintln!("{NAME}: error: {message}");
+            eprintln!("{NAME}: error: {}", visible_lines(&message));
             ExitCode::from(1)
         }
         Err(Failure::Incomplete { status, message }) => {
-            eprintln!("{NAME}: error: {message}");
+            eprintln!("{NAME}: error: {}", visible_lines(&message));
             ExitCode::from(status)
         }
     }
@@ -446,7 +448,7 @@ fn inventory(args: &[String]) -> Result<(), Failure> {
         );
     }
     for problem in &exported.problems {
-        eprintln!("{NAME}: warning: {problem}");
+        warn(problem);
     }
     print_pretty(&with_host_keys(exported), "inventory")
 }
@@ -475,7 +477,7 @@ fn with_host_keys(exported: InventoryExport) -> serde_json::Value {
                 };
                 trusted.unwrap_or_else(|error| {
                     if !warned {
-                        eprintln!("{NAME}: warning: {error}: no host keys are given");
+                        warn(format!("{error}: no host keys are given"));
                         warned = true;
                     }
                     Vec::new()
@@ -676,6 +678,25 @@ pub(crate) fn confirmed(args: &[String]) -> Result<bool, Failure> {
         [option, ..] if option.starts_with('-') => Err(unknown_option(option)),
         [extra, ..] => Err(Failure::Usage(format!("unexpected argument {extra:?}"))),
     }
+}
+
+/// Says `problem` as a warning on standard error, in one line. It may quote a
+/// workspace, a server or a device.
+pub(crate) fn warn(problem: impl std::fmt::Display) {
+    eprintln!("{NAME}: warning: {}", visible(&problem.to_string()));
+}
+
+/// `text` of several lines for a terminal: its line breaks stay, any other
+/// control or invisible character is written out as [`visible`] does it.
+pub(crate) fn visible_lines(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => shown.push(c),
+            c => shown.push_str(&visible(c.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    shown
 }
 
 /// Writes `value`, called `what`, to stdout as indented JSON.

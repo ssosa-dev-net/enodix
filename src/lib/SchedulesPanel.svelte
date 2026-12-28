@@ -9,7 +9,9 @@
   // run went; setting one shows its plan first, and the schedule runs only
   // that plan.
 
-  import type { StoredRun } from "./jobs";
+  import { lineLabel, type PlannedHost, type StoredRun } from "./jobs";
+  import { sizeText } from "./files";
+  import { visible } from "./visible";
   import { inventory, workspaceHere } from "./inventory.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
   import { onlyTheVault } from "./policy.svelte";
@@ -267,6 +269,23 @@
         )
       : 0,
   );
+
+  /** What the planned hosts are sent, or what is fetched from them, each
+   * once with the hosts it is for. */
+  const sent = $derived.by(() => {
+    const groups: Record<string, { host: PlannedHost; names: string[] }> = {};
+    for (const host of plan?.plan.hosts ?? []) {
+      const key = JSON.stringify([
+        host.lines,
+        host.guarded?.map((hit) => hit.number),
+        host.destination,
+        host.fetchFrom,
+        host.fetchInto,
+      ]);
+      (groups[key] ??= { host, names: [] }).names.push(host.name);
+    }
+    return Object.values(groups);
+  });
 </script>
 
 <FoldingSection
@@ -476,11 +495,50 @@
           <ul>
             {#each plan.plan.hosts as host (host.id)}
               <li data-schedule-plan-host={host.id}>
-                {host.name}
-                <span class="meta">{host.address}</span>
+                {visible(host.name)}
+                <span class="meta">{visible(host.address)}</span>
               </li>
             {/each}
           </ul>
+          {#each sent as { host, names } (host.id)}
+            <details data-schedule-plan-sent={host.id} open={sent.length <= 20}>
+              <summary
+                >{names.length === plan.plan.hosts.length
+                  ? "Every host"
+                  : visible(names.join(", "))}</summary
+              >
+              {#if host.destination && plan.plan.file}
+                <p>
+                  Gets the file <code>{visible(plan.plan.file.name)}</code>
+                  ({sizeText(plan.plan.file.size)}) as
+                  <code>{visible(host.destination)}</code>
+                </p>
+              {/if}
+              {#if host.fetchFrom}
+                <p>
+                  <code>{visible(host.fetchFrom)}</code> is fetched into
+                  <code>{visible(host.fetchInto ?? "")}</code>
+                </p>
+              {/if}
+              {#if host.lines?.length}
+                <ol>
+                  {#each host.lines as line, index (index)}
+                    <li>
+                      <code>{visible(line.text)}</code>
+                      {#if lineLabel(line.kind, plan.plan.step.kind)}
+                        <span class="meta"
+                          >{lineLabel(line.kind, plan.plan.step.kind)}</span
+                        >
+                      {/if}
+                      {#if host.guarded?.some((hit) => hit.number === index + 1)}
+                        <span class="warning">guarded</span>
+                      {/if}
+                    </li>
+                  {/each}
+                </ol>
+              {/if}
+            </details>
+          {/each}
           {#if planProduction.length > 0}
             <p class="meta" data-schedule-plan-production>
               Production hosts left out: {planProduction.join(", ")}.
@@ -830,6 +888,21 @@
   .plan li {
     padding: 0;
     gap: var(--space-1);
+  }
+
+  .plan details {
+    margin: 0 0 var(--space-0-5);
+  }
+
+  .plan ol {
+    margin: 0;
+    padding: 0 0 0 var(--space-3);
+    max-height: 16rem;
+    overflow: auto;
+  }
+
+  .plan ol li {
+    display: list-item;
   }
 
   .plan code {

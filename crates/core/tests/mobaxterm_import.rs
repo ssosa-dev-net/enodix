@@ -558,3 +558,23 @@ fn the_gateway_messages_read_as_whole_sentences() {
         assert!(!text.contains("  "), "{text}");
     }
 }
+
+#[test]
+fn a_session_too_many_folders_deep_fails_by_itself() {
+    let (_temp, _root, workspace) = workspace();
+    let deep = |levels: usize, name: &str| {
+        let folders = vec!["a"; levels].join("\\");
+        format!(
+            "SubRep={folders}\n{}",
+            ssh_line(name, "10.0.0.1", "u", None)
+        )
+    };
+    let text = format!("[Bookmarks]\n{}{}", deep(100_000, "lost"), deep(64, "kept"));
+    let import = SessionImport {
+        sessions: MobaXterm::parse(&text).unwrap().sessions,
+        ..SessionImport::default()
+    };
+    let preview = import.preview(&workspace).unwrap();
+    assert_eq!(outcome(&preview, "kept"), "create");
+    assert_eq!(outcome(&preview, "lost"), "fail");
+}

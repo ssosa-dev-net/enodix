@@ -105,7 +105,10 @@ Save the configuration:
   of its own instead, or `none`; a step with only `wait:` sends nothing
   and waits for output that comes after the last line sent.
 - **answer** maps a question to the line that answers it. Whenever one shows
-  while a step waits, its line is sent, and the step goes on waiting.
+  while a step waits, its line is sent, and the step goes on waiting. The
+  answer to a question about a password, a token or another secret is sent
+  only while the device waits at that question, not when the words show in
+  other output.
 - **stop** lists patterns that end the run as soon as one shows, before
   anything more is sent. The run says at which step it stopped, after which
   line, and the line of output that matched.

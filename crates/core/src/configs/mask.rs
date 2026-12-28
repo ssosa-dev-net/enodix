@@ -1591,6 +1591,78 @@ impl Output<'_> {
         (text, flagged)
     }
 
+    /// What stands beside a block on its line, masked.
+    fn beside_block(&mut self, text: &str) -> String {
+        let (mut text, mut flagged) = mask_line(text);
+        if let Some(extra) = &self.rules.extra {
+            text = mask_extra(&text, extra);
+        }
+        if let Some(checked) = check_line(&text) {
+            text = checked;
+            flagged = true;
+        }
+        let line = self.lines.len() + 1;
+        if flagged && self.flagged.last() != Some(&line) {
+            self.flagged.push(line);
+        }
+        text
+    }
+
+    /// The keys and certificates that begin on `line`, whose next line is
+    /// `lines[index]`: what is between their marks is masked, and what is
+    /// beside them as any text. One may begin where another ended. The index
+    /// of the line to go on with.
+    fn push_blocks(&mut self, line: &str, cr: &str, lines: &[&str], mut index: usize) -> usize {
+        // What of the line is masked already, and what is not yet.
+        let (mut done, mut rest, mut cr) = (String::new(), line, cr);
+        while let Some(begin) = pem_begin().find(rest) {
+            done += &self.beside_block(&rest[..begin.start()]);
+            done += begin.as_str();
+            let after = &rest[begin.end()..];
+            if let Some(end) = pem_end().find(after) {
+                if !after[..end.start()].trim().is_empty() {
+                    done += MASK;
+                }
+                done += end.as_str();
+                rest = &after[end.end()..];
+                continue;
+            }
+            let mut inside = !after.trim().is_empty();
+            if inside {
+                done += MASK;
+            }
+            self.push(std::mem::take(&mut done), cr);
+            let mut mark_indent: Option<(&str, &str)> = None;
+            let mut ended = None;
+            while index < lines.len() {
+                let (next, next_cr) = split_cr(lines[index]);
+                index += 1;
+                if let Some(end) = pem_end().find(next) {
+                    inside |= !next[..end.start()].trim().is_empty();
+                    ended = Some((next, end, next_cr));
+                    break;
+                }
+                inside |= !next.trim().is_empty();
+                mark_indent.get_or_insert((indent(next), next_cr));
+            }
+            if inside {
+                let (spaces, mark_cr) = mark_indent.unwrap_or(("", cr));
+                self.at += 1;
+                self.push(format!("{spaces}{MASK}"), mark_cr);
+            }
+            let Some((next, end, next_cr)) = ended else {
+                return index;
+            };
+            self.at = index - 1;
+            done = format!("{}{}", indent(next), end.as_str());
+            rest = &next[end.end()..];
+            cr = next_cr;
+        }
+        done += &self.beside_block(rest);
+        self.push(done, cr);
+        index
+    }
+
     /// The lines of a RouterOS export that are one, broken with `\`: masked
     /// as one, since a break may stand inside a secret, and one line from
     /// then on. When nothing in them is masked so, each is masked by itself
@@ -1682,60 +1754,8 @@ fn masked_lines<'r>(text: &str, rules: &'r MaskRules) -> Output<'r> {
         let (line, cr) = split_cr(lines[index]);
         out.at = index;
         index += 1;
-        if let Some(begin) = pem_begin().find(line) {
-            let (before, unknown) = mask_line(&line[..begin.start()]);
-            if unknown {
-                out.flagged.push(out.lines.len() + 1);
-            }
-            let after = &line[begin.end()..];
-            if let Some(end) = pem_end().find(after) {
-                // Begin and end on one line.
-                let inside = if after[..end.start()].trim().is_empty() {
-                    ""
-                } else {
-                    MASK
-                };
-                out.push(
-                    format!(
-                        "{before}{}{inside}{}",
-                        begin.as_str(),
-                        &after[end.start()..]
-                    ),
-                    cr,
-                );
-                continue;
-            }
-            let mut inside = !after.trim().is_empty();
-            let head = if inside { MASK } else { "" };
-            out.push(format!("{before}{}{head}", begin.as_str()), cr);
-            let mut mark_indent: Option<(String, &str)> = None;
-            let mut end_line = None;
-            while index < lines.len() {
-                let (next, next_cr) = split_cr(lines[index]);
-                index += 1;
-                if let Some(end) = pem_end().find(next) {
-                    if !next[..end.start()].trim().is_empty() {
-                        inside = true;
-                    }
-                    end_line = Some((format!("{}{}", indent(next), &next[end.start()..]), next_cr));
-                    break;
-                }
-                if !next.trim().is_empty() {
-                    inside = true;
-                }
-                if mark_indent.is_none() {
-                    mark_indent = Some((indent(next).to_string(), next_cr));
-                }
-            }
-            if inside {
-                let (spaces, mark_cr) = mark_indent.unwrap_or((String::new(), cr));
-                out.at += 1;
-                out.push(format!("{spaces}{MASK}"), mark_cr);
-            }
-            if let Some((end, end_cr)) = end_line {
-                out.at = index - 1;
-                out.push(end, end_cr);
-            }
+        if pem_begin().is_match(line) {
+            index = out.push_blocks(line, cr, &lines, index);
             continue;
         }
         if is_hex_line(line, true) {

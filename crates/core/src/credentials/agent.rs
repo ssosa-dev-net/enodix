@@ -48,7 +48,7 @@ use crate::script_sessions::{
 };
 use crate::session::{app_folder, SessionId};
 use crate::tunnel::{OpenTunnels, TunnelEvent};
-use crate::workspace::HostId;
+use crate::workspace::{HostId, Workspace};
 
 /// The longest request line the agent reads: names and scopes are short;
 /// a script's send holds up to [`MAX_SEND_BYTES`] of text, each byte at
@@ -1843,6 +1843,10 @@ pub struct HostCredentials {
     /// `"only_this_key"` when the profile names a key).
     pub auth: ProfileAuth,
     pub enable_secret: Option<String>,
+    /// Where the login was checked to go, for a script that read the
+    /// workspace before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place: Option<crate::inventory::LoginRoute>,
 }
 
 impl HostCredentials {
@@ -1862,7 +1866,14 @@ impl HostCredentials {
             username: std::mem::take(&mut profile.username),
             auth,
             enable_secret: profile.enable_secret.take(),
+            place: None,
         }
+    }
+
+    /// These, checked for where `workspace` has the host.
+    pub fn checked_in(mut self, workspace: &Workspace) -> Self {
+        self.place = crate::inventory::LoginRoute::of(workspace, &self.host);
+        self
     }
 }
 

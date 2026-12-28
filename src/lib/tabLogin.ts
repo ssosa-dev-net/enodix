@@ -12,6 +12,7 @@ import {
   type AddressChanges,
 } from "./credentials";
 import type { LoginPrompt } from "./session";
+import { visible } from "./visible";
 import type { WorkspaceRoot } from "./madeFor";
 
 /** A login typed in the tab. */
@@ -36,7 +37,7 @@ export async function loginToType(
       return { why: withheldText(login) };
     case "moved":
       return {
-        why: `${login.changes.map(addressChangeText).join("; ")}: its stored password is not sent to a new address from here. Type the login, or connect to it from the Hosts view to confirm the address.`,
+        why: `${visible(login.changes.map(addressChangeText).join("; "))}: its stored password is not sent to a new address from here. Type the login, or connect to it from the Hosts view to confirm the address.`,
       };
     case "unreadable":
       // Nothing to log in to: the tab says why instead (#620).

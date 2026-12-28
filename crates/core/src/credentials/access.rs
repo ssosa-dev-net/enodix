@@ -347,6 +347,10 @@ pub(crate) struct Ancestor {
 /// The program on the other end of one connection to the agent.
 pub(crate) struct Asker {
     pub(crate) process: Option<u32>,
+    /// When that process started, as the system counts it: another process
+    /// that gets its id later is not the asker.
+    #[cfg(unix)]
+    pub(crate) started: Option<u64>,
     pub(crate) program: Option<String>,
     /// The process, opened when it connected (so that its id cannot come
     /// to name another one meanwhile).
@@ -372,7 +376,9 @@ impl Asker {
                 peer::in_job(process, &job)
             }
             #[cfg(unix)]
-            Members::Group(group) => self.process.is_some_and(|pid| peer::in_group(pid, *group)),
+            Members::Group(group) => self.process.is_some_and(|pid| {
+                peer::in_group(pid, *group) && peer::started(pid) == self.started
+            }),
         }
     }
 
@@ -422,6 +428,9 @@ struct Grant {
     started_ms: u64,
     /// The profiles it may have, folded ([`names::folded`]).
     profiles: BTreeSet<String>,
+    /// Whether its workspace's folder may use what is stored under its
+    /// identifier ([`JobGrant::folder_not_approved`]).
+    folder_approved: bool,
     held: Held,
     /// What its script's requests ask the secret managers through: held
     /// until the grant ends (#177). `None` until the folders no client is
@@ -447,6 +456,9 @@ impl Grant {
             return Some("the job's token is for another workspace".into());
         }
         match kind {
+            AgentRequestKind::Secret | AgentRequestKind::Profile if !self.folder_approved => Some(
+                "the job's folder is not approved to use the logins and secrets stored on this computer for its workspace".into(),
+            ),
             AgentRequestKind::Secret | AgentRequestKind::Tunnel | AgentRequestKind::Session => None,
             AgentRequestKind::Profile if self.profiles.contains(&names::folded(name.trim())) => {
                 None
@@ -906,6 +918,7 @@ impl AgentAccess {
                     .into_iter()
                     .map(|name| names::folded(name.trim()))
                     .collect(),
+                folder_approved: true,
                 held: Held::NotStarted,
                 lookups: None,
                 tunnels: None,
@@ -1704,6 +1717,15 @@ impl JobGrant {
         }
     }
 
+    /// The job's folder is not approved for its workspace's identifier
+    /// ([`super::LoginPlaces::folder_access`]): its script is given nothing
+    /// stored under it.
+    pub(crate) fn folder_not_approved(&self) {
+        if let Some(grant) = self.access.lock().grants.get_mut(&self.token) {
+            grant.folder_approved = false;
+        }
+    }
+
     /// The job's script may ask for `tunnels` (#125).
     pub(crate) fn offer_tunnels(&self, tunnels: JobTunnels) {
         if let Some(grant) = self.access.lock().grants.get_mut(&self.token) {
@@ -2033,17 +2055,26 @@ pub(crate) mod peer {
 
     #[cfg(unix)]
     pub(crate) fn of_process(process: Option<u32>) -> Asker {
-        let program = process.and_then(|pid| info(pid).and_then(|found| found.program));
+        let found = process.and_then(info);
+        let started = found.as_ref().map(|found| found.started);
+        let program = found.and_then(|found| found.program);
         let (caller, ancestors) = match process {
             Some(pid) => ancestry(pid, program.as_deref(), info),
             None => (None, Vec::new()),
         };
         Asker {
             process,
+            started,
             program,
             caller,
             ancestors: ancestors.into_iter().map(|pid| Ancestor { pid }).collect(),
         }
+    }
+
+    /// When the process `pid` started, if the system says.
+    #[cfg(unix)]
+    pub(crate) fn started(pid: u32) -> Option<u64> {
+        info(pid).map(|found| found.started)
     }
 
     #[cfg(target_os = "linux")]
@@ -2143,12 +2174,27 @@ mod tests {
     fn somebody() -> Asker {
         Asker {
             process: None,
+            #[cfg(unix)]
+            started: None,
             program: None,
             #[cfg(windows)]
             handle: None,
             caller: None,
             ancestors: Vec::new(),
         }
+    }
+
+    /// A connection outlives the process that made it: another process with
+    /// its id is not the asker.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_process_id_is_another_asker() {
+        // SAFETY: a plain system call.
+        let members = Members::Group(unsafe { libc::getpgrp() });
+        let mut asker = peer::of_process(Some(std::process::id()));
+        assert!(asker.is_one_of(&members));
+        asker.started = asker.started.map(|started| started - 1);
+        assert!(!asker.is_one_of(&members));
     }
 
     /// A job that runs does not wait for another one to start.

@@ -184,7 +184,15 @@ pub const MAX_RECEIVE_FILES: usize = 10_000;
 /// would refuse every such file on a disk with less free.
 const UNSIZED_ROOM: u64 = 64 * 1024 * 1024;
 
-/// How often, in bytes written, an XMODEM or YMODEM receive looks again
+/// How often the progress of a transfer is told, at most, once it was told
+/// [`STATUS_FREELY`] times: the device decides how small its pieces are, and
+/// nothing slows it down until the window has shown the last.
+const STATUS_EVERY: Duration = Duration::from_millis(100);
+
+/// How many times a transfer's status is told as it changes.
+const STATUS_FREELY: u32 = 64;
+
+/// How often, in bytes written, a receive looks again
 /// whether the disk still has the room to keep free.
 const ROOM_CHECK: u64 = 1024 * 1024;
 
@@ -566,6 +574,10 @@ pub(super) struct Transfer {
     output: Vec<u8>,
     /// Whether `status` changed since it was last taken.
     changed: bool,
+    /// When it was, with its state and its question then.
+    told: Option<(Instant, TransferState, Option<QuestionId>)>,
+    /// How many times it was.
+    times_told: u32,
     /// When to call [`Transfer::tick`].
     deadline: Instant,
     /// Consecutive CAN bytes seen between blocks.
@@ -685,6 +697,8 @@ impl Transfer {
             },
             output: Vec::new(),
             changed: true,
+            told: None,
+            times_told: 0,
             deadline: Instant::now(),
             cancels: 0,
             leftover: Vec::new(),
@@ -857,9 +871,27 @@ impl Transfer {
         std::mem::take(&mut self.output)
     }
 
-    /// The status, if it changed since it was last taken.
-    pub(super) fn take_status(&mut self) -> Option<TransferStatus> {
-        std::mem::take(&mut self.changed).then(|| self.status.clone())
+    /// The status, if it changed since it was last taken: a new state or
+    /// question at once, mere progress in time every [`STATUS_EVERY`].
+    pub(super) fn take_status(&mut self, now: Instant) -> Option<TransferStatus> {
+        if !self.changed || self.status_due().is_some_and(|due| now < due) {
+            return None;
+        }
+        self.changed = false;
+        self.times_told = self.times_told.saturating_add(1);
+        let question = self.status.question.as_ref().map(TransferQuestion::id);
+        self.told = Some((now, self.status.state.clone(), question));
+        Some(self.status.clone())
+    }
+
+    /// When progress not told yet may be.
+    pub(super) fn status_due(&self) -> Option<Instant> {
+        let (at, state, question) = self.told.as_ref()?;
+        let only_progress = self.changed
+            && self.times_told >= STATUS_FREELY
+            && *state == self.status.state
+            && *question == self.status.question.as_ref().map(TransferQuestion::id);
+        only_progress.then(|| *at + STATUS_EVERY)
     }
 
     /// What the device sent after the transfer ended, for the terminal.
@@ -2085,10 +2117,41 @@ mod tests {
             assert!(blocks <= ROOM_CHECK / 1024, "it was not looked at again");
             transfer.received(&packet(blocks as u8, &[7; 1024], true), now);
         }
-        let TransferState::Failed { reason } = transfer.take_status().unwrap().state else {
+        let TransferState::Failed { reason } = transfer.take_status(now).unwrap().state else {
             panic!("it should have failed");
         };
         assert!(reason.contains("not enough free space"), "{reason}");
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    /// A device that sends in tiny pieces makes the window hear of its
+    /// progress no more often than one that sends in large ones, and the
+    /// last of it is told once it is due.
+    #[test]
+    fn progress_is_told_now_and_then_and_the_end_at_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut transfer = Transfer::new(TransferRequest {
+            protocol: ModemProtocol::Xmodem,
+            action: TransferAction::Receive(folder.path().join("image.bin")),
+            timeouts: TransferTimeouts::default(),
+            resume: false,
+            limits: ReceiveLimits::default(),
+        })
+        .unwrap();
+        let start = Instant::now();
+        transfer.start(start);
+        let mut told = 0;
+        for number in 1..=200u8 {
+            let now = start + Duration::from_millis(u64::from(number));
+            transfer.received(&packet(number, &[7; 128], false), now);
+            told += usize::from(transfer.take_status(now).is_some());
+        }
+        let freely = STATUS_FREELY as usize;
+        assert!((freely..freely + 4).contains(&told), "told {told} times");
+        let due = transfer.status_due().expect("some was not told");
+        assert_eq!(transfer.take_status(due).unwrap().blocks, 200);
+        assert_eq!(transfer.status_due(), None);
+        transfer.cancel();
+        assert!(transfer.take_status(due).unwrap().state.ended());
     }
 }

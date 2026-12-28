@@ -352,7 +352,7 @@ any of them:
 - A path made only of letters, digits and `. _ : / -` goes as it is:
   `flash:image.bin`, `bootflash:/images/x.bin`, `/var/tmp/x`.
 - A path that also holds any of these goes in single quotes: a space and
-  `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``. Inside single quotes each of them
+  `` # $ ( ) * + , = ? @ [ ] ` { } ~ ``. Inside single quotes each of them
   is plain text to `sh`, `bash`, `zsh`, `fish`, `csh` and PowerShell, and
   `cmd.exe`, which does not read single quotes, has no command in any of
   them. IOS-XE reads the quotes too (tried on a CSR 1000v:
@@ -364,7 +364,8 @@ any of them:
   the character: a line break or any other control character, `'`
   (PowerShell does not read the `'\''` that `sh` needs, so a quote inside
   the name would let the rest run), `\` (fish reads it inside single
-  quotes), `!` (csh reads it inside single quotes), `" & | < > ^ %`
+  quotes), `!` (csh reads it inside single quotes), `;` (it ends a command
+  on some devices, which may not read quotes), `" & | < > ^ %`
   (`cmd.exe` reads them), any character outside ASCII (an accented
   letter, an invisible character, a typographic or full-width quote that
   Windows may turn into an ASCII one), a path starting with `-` (`scp`
@@ -458,8 +459,8 @@ direction, name, progress and speed.
   too, the transfer says where both files are. If the old file cannot be
   deleted afterwards, the transfer says it is kept under its other name.
 - The replacing file keeps the old file's permissions (a script stays
-  executable, a private file stays private), but not its owner: a login
-  that is not root cannot give a file away.
+  executable, a private file stays private, its hidden copy too), but not
+  its owner: a login that is not root cannot give a file away.
 - A symbolic link at the name stays, and the file it leads to is replaced
   the same way; the hidden copy is then in that file's folder. A link whose
   file is gone gets it back where the link leads, if that folder is there. If
@@ -723,13 +724,15 @@ Where a file lands:
 - A host name that is not a plain folder name is made one: a `/`, `\`,
   `:` or another character Windows refuses becomes `_`, a name left empty
   or made of dots becomes `host`, a trailing dot or space goes, and a name
-  Windows keeps for devices (`CON`, `NUL.txt`, `COM1`) gets a `_` in front.
+  Windows keeps for devices (`CON`, `NUL.txt`, `COM1`) or one that starts with
+  a dot gets a `_` in front.
   Two hosts whose folder names are the same ignoring case (`edge` in one
   folder and `EDGE` in another) get `edge` and `edge (2)`, in the order
   of the list, so that one never writes into the other's folder.
 - Nothing is written through a link: a host folder that is a symbolic link
   or a junction fails that host with the reason. The folder you choose is
-  yours to point wherever you like.
+  yours to point wherever you like, except through a link in the workspace
+  folder that leads out of it, which the job refuses.
 - A file already there is never replaced without asking. Without
   **Replace**, the new file gets a numbered name (`tech (2).tgz`,
   `tech (3).tgz`) and the host's output says so, also when a file with that
@@ -965,7 +968,8 @@ What a device cannot do:
   forwarding is refused and logged.
 - Log in with a key, or guess: a wrong login waits a second, a
   connection gets 3 passwords to try, and an address that fails 10 times is
-  refused until the server stops.
+  refused until the server stops. A connection held for 6 seconds
+  or more without trying a password counts as a failure.
 - Leave the folder: `/` is the folder, and `..`, a drive, a network path,
   a stream, a link or junction or a device name is refused, as with TFTP.
   A listing shows plain files and folders only, 5000 at most.
@@ -1063,7 +1067,8 @@ What a device cannot do:
   and send a new file if you allowed it: every other command is refused.
   A transfer cannot be resumed.
 - Guess the login: a wrong one waits a second, a connection gets 3 tries,
-  and an address that fails 10 times is refused until the server stops.
+  and an address that fails 10 times is refused until the server stops. A connection
+  held for 6 seconds or more without trying a password counts as a failure.
 - Make the server connect elsewhere, or take another's file: a data
   connection goes only to the device's own address, and only a port above
   1023, and a passive port takes only a connection from that address. The
@@ -1135,10 +1140,10 @@ Which device platforms and versions this was tried on is in the
   ([Listing files on Cisco IOS](#listing-files-on-cisco-ios)). The dates in
   that list are by the device's own clock.
 - **Over SCP some names cannot be used** (see "A device with SCP only"): a
-  name with `'`, `\`, `!`, `" & | < > ^ %`, a control character, any
+  name with `'`, `\`, `!`, `;`, `" & | < > ^ %`, a control character, any
   character outside ASCII (`café.bin`, `设备.txt`) or a leading `-` is
   refused before connecting, on every device. A name with a space or one
-  of `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ `` goes quoted, which a device that
+  of `` # $ ( ) * + , = ? @ [ ] ` { } ~ `` goes quoted, which a device that
   does not read quotes refuses (IOS-XE reads them; NX-OS, and cEOS and
   Junos over SCP, were not tried). Rename the file, or use SFTP, which
   takes any name.
@@ -1220,8 +1225,8 @@ Which device platforms and versions this was tried on is in the
   rest only counted): over SCP only the files
   directly in a folder go, and a folder cannot be downloaded; links are
   skipped, not followed; the free space check of an upload looks at the
-  folder's total once, then each file as it starts; there is no check of the
-  free space on this computer for a download; the folders are made before
+  folder's total once, then each file as it starts, and so does a download at
+  the free space on this computer; the folders are made before
   the files, and a folder the device refuses to make fails the files under
   it only. A synchronisation is a snapshot too: it compares first and acts
   on that.

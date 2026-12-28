@@ -846,10 +846,10 @@ async fn opened_with_logs_on(share: &str) -> Duration {
     took
 }
 
-/// The command starts in a folder of its own (the home folder; on Windows
-/// the temporary one if home is in the workspace), never the app's current
-/// folder, which may be the workspace: what it loads by a relative name is
-/// never the workspace's.
+/// The command starts in an empty folder of its own, gone once it ended,
+/// never the app's current folder, which may be the workspace, nor the home
+/// folder, which may hold it: what it loads by a relative name is never the
+/// workspace's.
 #[tokio::test]
 async fn the_command_starts_outside_the_apps_folder() {
     let server = TestSshServer::start().await;
@@ -867,7 +867,7 @@ async fn the_command_starts_outside_the_apps_folder() {
         .profile_target(&HostId::new("r1.yaml"))
         .unwrap();
     let manager = manager(&approvals);
-    let (_id, mut events) = open(&manager, target).await;
+    let (id, mut events) = open(&manager, target).await;
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
 
     let started_in = fs::canonicalize(fs::read_to_string(&cwd_file).unwrap().trim()).unwrap();
@@ -876,14 +876,13 @@ async fn the_command_starts_outside_the_apps_folder() {
         fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
     );
     assert!(!started_in.starts_with(fs::canonicalize(workspace.root()).unwrap()));
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .and_then(|home| fs::canonicalize(home).ok());
-    let temporary = fs::canonicalize(std::env::temp_dir()).ok();
-    assert!(
-        Some(&started_in) == home.as_ref() || Some(&started_in) == temporary.as_ref(),
-        "started in {}",
-        started_in.display()
-    );
+    assert_eq!(fs::read_dir(&started_in).unwrap().count(), 0);
+    manager.close(id).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while started_in.exists() {
+        assert!(std::time::Instant::now() < deadline, "its folder is left");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A file outside the workspace that an argument names (a script) is part

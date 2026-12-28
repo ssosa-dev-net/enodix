@@ -270,6 +270,34 @@ async fn a_batch_file_takes_no_command_from_the_folder_it_starts_in() {
     assert!(!workspace.join("got.txt").exists());
 }
 
+/// The same for what is typed into the Command Prompt itself.
+#[tokio::test]
+async fn the_command_prompt_takes_no_command_from_the_folder_it_starts_in() {
+    std::env::remove_var("NoDefaultCurrentDirectoryInExePath");
+    let temp = TempDir::new().unwrap();
+    let workspace = folder(&temp);
+    std::fs::write(
+        workspace.join("tool-211.cmd"),
+        "@echo planted>\"%~dp0got.txt\"\r\n",
+    )
+    .unwrap();
+    let SessionTarget::Local(target) = cmd(&["/d", "/c", "tool-211"]) else {
+        panic!("a local shell");
+    };
+    let manager = SessionManager::new(known_hosts());
+    let (id, events) = manager.open(
+        SessionTarget::Local(LocalTarget {
+            folder: Some(workspace.clone()),
+            ..target
+        }),
+        SIZE,
+    );
+
+    let (_, output) = until_closed(&manager, id, events, None).await;
+
+    assert!(!workspace.join("got.txt").exists(), "{output}");
+}
+
 #[tokio::test]
 async fn a_program_in_the_folder_it_starts_in_is_not_found_by_its_name() {
     let temp = TempDir::new().unwrap();

@@ -320,7 +320,7 @@ pub(crate) fn csv_row<T: AsRef<str>>(text: &mut String, cells: &[T]) {
 /// A cell, quoted when it holds a separator, a quote or a line break, or
 /// would lose its edges to trimming.
 pub(crate) fn quote(cell: &str) -> String {
-    let plain = !cell.contains([',', ';', '"', '\n', '\r']) && cell == cell.trim();
+    let plain = !cell.contains([',', ';', '\t', '"', '\n', '\r']) && cell == cell.trim();
     if plain {
         cell.to_owned()
     } else {

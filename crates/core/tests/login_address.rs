@@ -1577,3 +1577,72 @@ fn a_host_first_seen_then_edited_outside_waits_before_its_first_login() {
         HostLogin::Profile { .. }
     ));
 }
+
+#[test]
+fn a_script_waits_for_a_moved_telnet_host_s_enable_secret_and_the_listing_has_it() {
+    let telnet = |port: u16| host(port, "protocol: telnet\ncredential_profile: lab\n");
+    let mut lab = Lab::new(&[("r1.yaml", telnet(2301))]);
+    let agent = ProfileAuth::Agent {
+        key: None,
+        only_this_key: false,
+    };
+    lab.put("lab", agent, Some("enable secret"));
+    let r1 = host_id("r1.yaml");
+    lab.profiles().host_profile(&r1).unwrap();
+    lab.rewrite("r1.yaml", &telnet(2302));
+    // The app enters no enable mode there: its own session sends no secret.
+    lab.profiles().host_session(&r1, HostWay::Telnet).unwrap();
+    assert!(matches!(
+        lab.profiles().host_profile(&r1),
+        Err(ProfileError::AddressChanged(_))
+    ));
+    let waiting = lab.profiles().logins_waiting().unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(lab.profiles().accept_logins(&waiting).unwrap().is_empty());
+    lab.profiles().host_profile(&r1).unwrap();
+}
+
+#[test]
+fn the_automatic_reconnect_stops_when_the_jump_hosts_changed() {
+    let jump = |address: &str| format!("address: {address}\n");
+    let mut lab = Lab::new(&[
+        ("r1.yaml", host(23, "jump_host: j1.yaml\n")),
+        ("j1.yaml", jump("10.0.0.1")),
+        ("j2.yaml", jump("10.0.0.2")),
+    ]);
+    let origin = lab
+        .profiles()
+        .host_session(&host_id("r1.yaml"), HostWay::Raw)
+        .unwrap()
+        .origin;
+    assert!(Reconnection::work_out_automatically(&origin, Some(&lab.profiles())).is_ok());
+    for (extra, now) in [
+        ("jump_host: j2.yaml\n", "through j2 (10.0.0.2)"),
+        ("", "directly"),
+    ] {
+        lab.rewrite("r1.yaml", &host(23, extra));
+        match Reconnection::work_out_automatically(&origin, Some(&lab.profiles())) {
+            Err(ReconnectRefused::AddressChanged { changes, .. }) => assert_eq!(
+                changes,
+                format!("r1 was reached through j1 (10.0.0.1) and is now reached {now}")
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_login_typed_for_an_address_is_not_sent_once_the_host_is_at_another() {
+    let mut lab = Lab::new(&[("r1.yaml", host(2201, ""))]);
+    let r1 = host_id("r1.yaml");
+    let asked = |lab: &Lab, port| lab.profiles().still_at(&r1, "127.0.0.1", port);
+    assert!(asked(&lab, Some(2201)).is_ok());
+    assert!(asked(&lab, None).is_ok());
+    assert!(asked(&lab, Some(22)).is_err());
+    lab.rewrite("r1.yaml", "address: 203.0.113.9\nport: 2201\n");
+    let error = asked(&lab, None).unwrap_err().to_string();
+    assert!(
+        error.contains("127.0.0.1") && error.contains("203.0.113.9"),
+        "{error}"
+    );
+}

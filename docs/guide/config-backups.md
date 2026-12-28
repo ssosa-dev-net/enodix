@@ -211,8 +211,12 @@ always, but nothing is written into the folder, and each run says why.
 - Your yes is for that folder in that repository, on this computer. Another
   folder, or a folder that another repository holds by then, asks again. A
   workspace can neither choose the folder nor say yes for you. A submodule
-  asks as well, so that nobody who shares the outer repository can put one in
+  asks as well, and so does a link kept in the repository that leads into
+  another one, so that nobody who shares the outer repository can put one in
   the place of a folder you allowed.
+- A folder that holds `HEAD`, `objects` and `refs`, as git's own folder does, is
+  refused, and so is a folder inside one: such files can come with a pull, and
+  git would take its settings and hooks from them. Only a `.git` counts.
 - A scheduled backup and `enodix-cli` cannot ask. They refuse until you allowed
   the folder in the app.
 - To take it back, use **Approvals on this computer** in Settings. What is

@@ -108,6 +108,10 @@ class Misbehaving(BridgeTest):
         error = self.collect([host], answering(KeyError("serial_number")))[host]["error"]
         self.assertEqual(error, "NAPALM (ios) failed: KeyError: 'serial_number'")
 
+    def test_what_a_device_says_is_kept_short(self) -> None:
+        self.assertEqual(enrich.facts_of({"model": "x" * 100_000}), {"model": "x" * 500})
+        self.assertLess(len(enrich._reason(ValueError("x" * 100_000))), 600)
+
     def test_a_close_that_fails_keeps_the_facts(self) -> None:
         hosts = self.hosts(1)
 

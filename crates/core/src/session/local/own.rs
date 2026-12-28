@@ -302,7 +302,7 @@ fn runnable_in(program: &str, args: &[String], folders: &[PathBuf]) -> Result<Ru
                     // The tab starts in the workspace's folder, where
                     // `cmd.exe` would look first for each command the batch
                     // file names.
-                    ("NoDefaultCurrentDirectoryInExePath".into(), "1".into()),
+                    (NOT_FROM_THE_CURRENT_FOLDER.into(), "1".into()),
                 ],
             })
         }
@@ -313,6 +313,10 @@ fn runnable_in(program: &str, args: &[String], folders: &[PathBuf]) -> Result<Ru
         }),
     }
 }
+
+/// The variable that keeps `cmd.exe` from looking in the current folder for
+/// a command given by its name alone.
+pub(super) const NOT_FROM_THE_CURRENT_FOLDER: &str = "NoDefaultCurrentDirectoryInExePath";
 
 /// Windows' own `cmd.exe`.
 fn command_prompt() -> PathBuf {
@@ -407,6 +411,14 @@ fn is_batch(program: &str) -> bool {
     // It drops the dots and spaces a file name ends with.
     let name = program.trim_end_matches(['.', ' ']).to_ascii_lowercase();
     name.ends_with(".bat") || name.ends_with(".cmd")
+}
+
+/// Why `program` cannot be given `args`, if it is a batch file that Windows
+/// would run through `cmd.exe` ([`batch_refusal`]).
+pub(super) fn batch_problem(program: &str, args: &[String]) -> Option<String> {
+    (cfg!(windows) && is_batch(program))
+        .then(|| batch_refusal(program, args))
+        .flatten()
 }
 
 /// Why the batch file `program` cannot be given `args` as they are, `None`

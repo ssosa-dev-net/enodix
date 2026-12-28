@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::check::SETTLED_AFTER;
+use super::held::Held;
 use super::integrity::{
     self, hex, lock, open_no_link, record_files, whole_lines, Access, Entry, Line, RecordLine,
     Written, LOCK_FILE, RECORD_FOLDER,
@@ -739,7 +740,8 @@ fn copy_new(job: &Job, found: &mut Found, tries: &mut BTreeMap<Place, Tried>) ->
             _ => error,
         })?;
         // Of a copying that was cut short; nobody else is at it now.
-        let _ = fs::remove_file(copy.join(PARTIAL_FILE));
+        let (own, partial) = held(job.base, &[&name, RECORD_FOLDER, PARTIAL_FILE], false)?;
+        let _ = own.remove(partial);
         // From which of our days, and from where in it.
         let from = match record_files(&copy)?.pop() {
             None => {
@@ -1135,8 +1137,8 @@ impl Copying<'_> {
     fn day(&mut self, file: &str, offset: u64) -> io::Result<bool> {
         let record = self.job.root.join(RECORD_FOLDER);
         let (mut ours, _) = whole_lines(&record, file, offset)?;
-        let copy = self.copy_of(&[RECORD_FOLDER, file], false)?;
-        let mut copy = open_no_link(&copy, Access::Create)?;
+        let (own, name) = self.held_copy(&[RECORD_FOLDER, file], false)?;
+        let mut copy = own.file(name, Access::Create)?;
         // Without the line a crash cut short.
         copy.set_len(offset)?;
         copy.seek(SeekFrom::Start(offset))?;
@@ -1359,7 +1361,8 @@ impl Copying<'_> {
             if !fs::symlink_metadata(&path)?.is_file() {
                 return Err(io::Error::other("it is a link or a folder, not a file"));
             }
-            self.hash(open_no_link(&path, Access::Read)?)
+            let (folder, name) = held(self.job.root, &parts, false)?;
+            self.hash(folder.file(name, Access::Read)?)
         });
         match hash {
             Ok(hash) => Source::There(hash),
@@ -1416,18 +1419,18 @@ impl Copying<'_> {
             return Ok(Copied::Done);
         };
         let wanted = self.copy_of(&to, true)?;
-        let Some(target) = self.free_place(&wanted, now, twins)? else {
+        if self.has_more(&beside(&wanted)?, now, twins)? {
             return Ok(Copied::Done);
-        };
+        }
         let not_now = |error: io::Error| Ok(Copied::NotNow(from.to_owned(), not_now(&error)));
-        let opened =
-            below(self.job.root, &source, false).and_then(|path| open_no_link(&path, Access::Read));
+        let opened = held(self.job.root, &source, false)
+            .and_then(|(folder, name)| folder.file(name, Access::Read));
         let mut source = match opened {
             Ok(source) => source,
             Err(error) => return not_now(error),
         };
-        let partial = self.copy_of(&[RECORD_FOLDER, PARTIAL_FILE], false)?;
-        let mut copy = open_no_link(&partial, Access::Create)?;
+        let (own, partial) = self.held_copy(&[RECORD_FOLDER, PARTIAL_FILE], false)?;
+        let mut copy = own.file(partial, Access::Create)?;
         copy.set_len(0)?;
         let mut hash = Sha256::new();
         let read = self.each(&mut source, |bytes| {
@@ -1438,7 +1441,7 @@ impl Copying<'_> {
             Ok(written) => written?,
             Err(error) => {
                 drop(copy);
-                let _ = fs::remove_file(&partial);
+                let _ = own.remove(partial);
                 return not_now(error);
             }
         }
@@ -1449,11 +1452,13 @@ impl Copying<'_> {
         drop(copy);
         if hex(hash.finalize()) != now {
             // It can be another log by now.
-            let _ = fs::remove_file(&partial);
+            let _ = own.remove(partial);
             let why = "it changed while it was copied";
             return Ok(Copied::NotNow(from.to_owned(), why.into()));
         }
-        fs::rename(&partial, &target)?;
+        // Looked for only now: a long log leaves time for changes there.
+        let (folder, name) = self.held_copy(&to, true)?;
+        own.rename(partial, &folder, &free_name(&folder, name))?;
         (self.job.step)();
         if now != sha256 {
             let why = "changed after it was written; copied as it is now";
@@ -1538,10 +1543,18 @@ impl Copying<'_> {
             // Only the case changed, and the system ignores it.
             return Ok(());
         }
+        let parts = from.strip_prefix(self.job.base).ok().map(|below| {
+            let parts = below.iter().map(|part| part.to_str());
+            parts.collect::<Option<Vec<_>>>().unwrap_or_default()
+        });
+        let parts = parts.filter(|parts| !parts.is_empty());
+        let parts = parts.ok_or(io::ErrorKind::InvalidInput)?;
+        let (own, name) = held(self.job.base, &parts, false)?;
+        let (folder, new) = self.held_copy(&to, true)?;
         // One that is there may hold the same: they are two logs all the
         // same.
-        let to = places(&wanted).find(|place| !is_there(place));
-        fs::rename(from, to.expect("there is always another number"))?;
+        own.rename(name, &folder, &free_name(&folder, new))?;
+        drop((own, folder));
         // The folders that are empty now.
         let top = self.job.base.join(&self.name);
         if let Some(folder) = from.parent() {
@@ -1553,19 +1566,20 @@ impl Copying<'_> {
     /// The path of `parts` in the copy, no folder from the one the user
     /// chose down being a link.
     fn copy_of(&self, parts: &[&str], create: bool) -> io::Result<PathBuf> {
-        let parts: Vec<&str> = std::iter::once(&*self.name)
-            .chain(parts.iter().copied())
-            .collect();
-        below(self.job.base, &parts, create)
+        below(self.job.base, &self.in_copy(parts), create)
     }
 
-    /// The first free one of [`places`], or `None` if more than `twins` of
-    /// them have contents of the hash `sha256`.
-    fn free_place(&self, wanted: &Path, sha256: &str, twins: usize) -> io::Result<Option<PathBuf>> {
-        if self.has_more(&beside(wanted)?, sha256, twins)? {
-            return Ok(None);
-        }
-        Ok(places(wanted).find(|place| !is_there(place)))
+    /// [`held`] of `parts` in the copy.
+    fn held_copy<'p>(&self, parts: &[&'p str], create: bool) -> io::Result<(Held, &'p str)> {
+        let name = parts.last().copied().unwrap_or_default();
+        let (folder, _) = held(self.job.base, &self.in_copy(parts), create)?;
+        Ok((folder, name))
+    }
+
+    /// `parts` in the copy, below the folder the user chose.
+    fn in_copy<'p>(&'p self, parts: &[&'p str]) -> Vec<&'p str> {
+        let name = std::iter::once(&*self.name);
+        name.chain(parts.iter().copied()).collect()
     }
 
     /// Whether more than `twins` of `places`, which are there, have contents
@@ -1673,8 +1687,8 @@ impl Copying<'_> {
     /// Reads which logs before the end of the copy's record are still to
     /// copy.
     fn read_put_off(&mut self) -> io::Result<()> {
-        let file = self.copy_of(&[RECORD_FOLDER, PUT_OFF_FILE], false)?;
-        let file = match open_no_link(&file, Access::Read) {
+        let (folder, name) = self.held_copy(&[RECORD_FOLDER, PUT_OFF_FILE], false)?;
+        let file = match folder.file(name, Access::Read) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
@@ -1728,9 +1742,9 @@ impl Copying<'_> {
         if !self.put_off_changed {
             return Ok(());
         }
-        let file = self.copy_of(&[RECORD_FOLDER, PUT_OFF_FILE], false)?;
+        let (folder, name) = self.held_copy(&[RECORD_FOLDER, PUT_OFF_FILE], false)?;
         if self.put_off.is_empty() {
-            match fs::remove_file(&file) {
+            match folder.remove(name) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => {}
             }
@@ -1746,13 +1760,13 @@ impl Copying<'_> {
                 lines.push(b'\n');
             }
             // Never half of it.
-            let new = self.copy_of(&[RECORD_FOLDER, &format!("{PUT_OFF_FILE}.new")], false)?;
-            let mut open = open_no_link(&new, Access::Create)?;
+            let new = format!("{PUT_OFF_FILE}.new");
+            let mut open = folder.file(&new, Access::Create)?;
             open.set_len(0)?;
             open.write_all(&lines)?;
             open.sync_data()?;
             drop(open);
-            fs::rename(&new, &file)?;
+            folder.rename(&new, &folder, name)?;
         }
         self.put_off_changed = false;
         Ok(())
@@ -1768,12 +1782,19 @@ fn not_now(error: &io::Error) -> String {
     }
 }
 
-/// Where a log that belongs at `wanted` in the copy can be: there, or beside
-/// it as `wanted (2)` and so on.
-fn places(wanted: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-    (1..).map(|n| numbered(wanted, n))
+/// The first free name for a log that belongs in `folder` as `name`: that, or
+/// `name (2)` and so on.
+fn free_name(folder: &Held, name: &str) -> String {
+    let names = (1..).map(|n| match n {
+        1 => name.to_owned(),
+        n => format!("{name} ({n})"),
+    });
+    let mut free = names.filter(|name| !folder.has(name));
+    free.next().expect("there is always another number")
 }
 
+/// Where the `n`th of the logs that belong at `wanted` in the copy is
+/// ([`free_name`]).
 fn numbered(wanted: &Path, n: usize) -> PathBuf {
     if n == 1 {
         return wanted.to_path_buf();
@@ -1783,7 +1804,8 @@ fn numbered(wanted: &Path, n: usize) -> PathBuf {
     place.into()
 }
 
-/// Those of [`places`] that are there: one between them can have moved away.
+/// The logs that are there as `wanted`, or beside it under a number: one
+/// between them can have moved away.
 fn beside(wanted: &Path) -> io::Result<Vec<PathBuf>> {
     let (Some(folder), Some(name)) = (wanted.parent(), wanted.file_name()) else {
         return Ok(Vec::new());
@@ -1820,26 +1842,17 @@ fn parts_of(name: &str) -> Option<Vec<&str>> {
     (plain && parts.len() > 1 && matches!(parts[0], WORKSPACES | QUICK_CONNECT)).then_some(parts)
 }
 
+/// The folder that `parts`, a file below `root`, is in, no folder on the way
+/// being a link, and the file's name.
+fn held<'p>(root: &Path, parts: &[&'p str], create: bool) -> io::Result<(Held, &'p str)> {
+    let (last, folders) = parts.split_last().expect("a name has parts");
+    Ok((Held::open(root, folders, create)?, last))
+}
+
 /// The path of `parts` below `root`, no folder on the way being a link.
 fn below(root: &Path, parts: &[&str], create: bool) -> io::Result<PathBuf> {
+    held(root, parts, create)?;
     let mut path = root.to_path_buf();
-    let (last, folders) = parts.split_last().expect("a name has parts");
-    for part in folders {
-        path.push(part);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => {
-                return Err(io::Error::other(format!(
-                    "{} is a link or a file, not a folder",
-                    path.display()
-                )))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
-                crate::private::make_folders(&path)?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    path.push(last);
+    path.extend(parts);
     Ok(path)
 }

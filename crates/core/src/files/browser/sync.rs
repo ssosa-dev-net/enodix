@@ -652,8 +652,8 @@ impl FileBrowsers {
             let too_deep = at.depth + 1 >= MAX_DEPTH;
             let mut subfolders = Vec::new();
             for (name, (l, r)) in names {
-                found.walk.look()?;
                 let shown = rel_join(&at.rel, &name);
+                found.walk.look(&shown)?;
                 // A kept part (#359) is a transfer's, not the folder's: it
                 // is never copied either way, nor deleted.
                 if crate::files::transfer::is_part_name(&name) {

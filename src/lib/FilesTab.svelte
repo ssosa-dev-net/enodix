@@ -310,6 +310,10 @@
    * not listed one by one. */
   let folderResult = $state<FolderRun | null>(null);
   const FOLDER_SHOWN = 10;
+  /** The rows drawn at first, and by each Show more: a device may list a
+   * hundred thousand entries. */
+  const ROWS_SHOWN = 5000;
+  let rowsShown = $state(ROWS_SHOWN);
   /** Synchronise… is open (#165, part 2). */
   let syncing = $state(false);
   /** Where the keyboard starts once connected: the path of the folder shown,
@@ -675,6 +679,7 @@
         next.entries.some((entry) => entry.name === name),
       );
     if (next.folder !== listing?.folder) space = undefined;
+    if (next.folder !== listing?.folder) rowsShown = ROWS_SHOWN;
     listing = next;
     path = next.folder;
     void refreshSpace(next.folder);
@@ -2119,7 +2124,7 @@
               </tr>
             </thead>
             <tbody>
-              {#each listing.entries as entry (entry.name)}
+              {#each listing.entries.slice(0, rowsShown) as entry (entry.name)}
                 <tr
                   data-files-entry={entry.name}
                   data-kind={entry.kind}
@@ -2255,6 +2260,15 @@
             </tbody>
           </table>
         </div>
+        {#if listing.entries.length > rowsShown}
+          <p class="note" data-files-cut>
+            Only the first {rowsShown} of {listing.entries.length} entries are shown.
+            <button
+              data-files-show-more
+              onclick={() => (rowsShown += ROWS_SHOWN)}>Show more</button
+            >
+          </p>
+        {/if}
         {#if phase.kind === "connected" && files.length > 0 && selected.length === 0}
           <p class="note hint">
             {dragsOut

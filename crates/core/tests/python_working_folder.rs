@@ -75,7 +75,7 @@ fn assert_private(cwd: &Path, mode: Option<String>, shared: &Path) {
         fs::read_dir(shared).unwrap().flatten().all(|entry| !entry
             .file_name()
             .to_string_lossy()
-            .starts_with("enodix-python-")),
+            .starts_with("enodix-run-")),
         "a run folder was left in {}",
         shared.display()
     );

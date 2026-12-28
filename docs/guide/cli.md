@@ -344,8 +344,8 @@ decided up front:
 ### Look first: `--plan` and `--expect-digest`
 
 `--plan` is a dry run: it prints each host that would run with every line
-it would be sent (guarded ones marked), the hosts left out and why, and
-the plan's **digest**, and connects to nothing (it reads the logins, to
+it would be sent (guarded ones marked), or the file it would get or give
+and where to, the hosts left out and why, and the plan's **digest**, and connects to nothing (it reads the logins, to
 know who can run). The digest names exactly what would be done: the step,
 how many hosts run at once (a saved job's `parallel`), the hosts with
 their addresses, and how each is reached and logged in to (SSH, telnet or
@@ -661,7 +661,8 @@ prints it as JSON:
       "profile": "lab", "proxy_login": null, "jump_host": false,
       "was": null, "was_way": null, "was_profile": null,
       "was_sighted": false, "profile_changed": false,
-      "now": { "address": "203.0.113.9", "port": 22, "via": null, "tls": false },
+      "now": { "address": "203.0.113.9", "port": 22, "via": null, "tls": false,
+               "jump_hosts": null },
       "text": "evil at 203.0.113.9 is new on this computer: ..."
     }
   ],
@@ -671,7 +672,7 @@ prints it as JSON:
 
 Every string the workspace or a device decides (`workspace.root` and
 `id`, `host`, `name`, `profile`, `proxy_login`, `was_profile`, the
-places' `address` and `via`, `text`) is escaped in the JSON the same way:
+places' `address`, `via` and `jump_hosts`, `text`) is escaped in the JSON the same way:
 `"site/ev\\u{202e}il.yaml"` is a host file name holding a right-to-left
 mark, and the path `C:\Work\inventory` is `C:\\Work\\inventory` once
 escaped (`"C:\\\\Work\\\\inventory"` in the JSON text). `way` is `ssh`,
@@ -679,7 +680,9 @@ escaped (`"C:\\\\Work\\\\inventory"` in the JSON text). `way` is `ssh`,
 has `"way": "proxy"`, `"host": null`, its secret in `proxy_login` and the
 proxy in `now.address`. `was` is where the login went before (or, with
 `was_sighted`, what the host was when this computer first saw it); `null`
-means never.
+means never. `jump_hosts` lists those on the way of a telnet login in clear
+(empty: none), and is `null` for any other login, whose jump hosts are not
+compared.
 
 `logins accept` confirms the listing and nothing else:
 

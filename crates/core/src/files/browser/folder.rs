@@ -49,6 +49,10 @@ pub const FOLDER_MAX_FOLDERS: usize = 20_000;
 /// The most entries (files, folders, links, anything) a walk looks at.
 pub(super) const MAX_ENTRIES: usize = 100_000;
 
+/// The most memory a walk's paths take: 100,000 entries with paths of over
+/// 800 bytes each. A device chooses the names it lists.
+const MAX_PATH_BYTES: usize = 256 * 1024 * 1024;
+
 /// How many skipped entries and failures are kept to show; the rest are
 /// only counted, so a payload stays a size the tab can take.
 pub const SHOWN_MAX: usize = 200;
@@ -212,12 +216,20 @@ pub(super) struct Walk {
     pub(super) skipped: Vec<Skipped>,
     pub(super) skipped_count: usize,
     entries: usize,
+    path_bytes: usize,
     bytes: u64,
 }
 
 impl Walk {
-    /// Counts an entry looked at.
-    pub(super) fn look(&mut self) -> Result<(), BrowseError> {
+    /// Counts an entry looked at, whose path in the folder is `rel`.
+    pub(super) fn look(&mut self, rel: &str) -> Result<(), BrowseError> {
+        // Kept three times: as shown, here and on the device.
+        self.path_bytes = self.path_bytes.saturating_add(rel.len() * 3);
+        if self.path_bytes > MAX_PATH_BYTES {
+            return Err(bad_name(
+                "the names in the folder are too long to be kept in memory all at once: send it in parts",
+            ));
+        }
         self.entries += 1;
         if self.entries > MAX_ENTRIES {
             return Err(bad_name(&format!(
@@ -308,9 +320,9 @@ fn walk_local(root: &Path, name: &str, remote: &str, flat: bool) -> Result<Walk,
         // Folders are taken in order: the pending stack is last in first out.
         let mut subfolders = Vec::new();
         for entry in entries {
-            walk.look()?;
             let entry_name = entry.file_name();
             let Some(entry_name) = entry_name.to_str() else {
+                walk.look(&rel)?;
                 // The name shown is unique even where two names read the
                 // same once made into text.
                 walk.skip(
@@ -320,6 +332,7 @@ fn walk_local(root: &Path, name: &str, remote: &str, flat: bool) -> Result<Walk,
                 continue;
             };
             let shown = rel_join(&rel, entry_name);
+            walk.look(&shown)?;
             let path = entry.path();
             let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 walk.skip(shown, "cannot be read");
@@ -494,8 +507,8 @@ impl FileBrowsers {
             // macOS: the first is kept, the others are left out.
             let mut seen_names = HashSet::new();
             for entry in entries {
-                walk.look()?;
                 let shown = rel_join(&rel, &entry.name);
+                walk.look(&shown)?;
                 // The name is the device's word: it must be one plain local
                 // name, or nothing is written for it.
                 let path = match local_path(&local, &entry.name) {
@@ -959,5 +972,25 @@ pub(super) async fn make_remote(browser: &super::Browser, path: &str) -> Result<
             _ => Err(format!("{path} is there and is not a folder")),
         },
         Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_paths_of_a_folder_take_a_bounded_amount_of_memory() {
+        // As many entries as may be, with paths as long as disks allow them.
+        let mut walk = Walk::default();
+        let long = "p".repeat(800);
+        for _ in 0..MAX_ENTRIES {
+            walk.look(&long).unwrap();
+        }
+        // A device lists names that no disk could hold.
+        let mut walk = Walk::default();
+        let far_too_long = "p".repeat(120_000);
+        let refused = (0..MAX_ENTRIES).find_map(|_| walk.look(&far_too_long).err());
+        assert!(refused.unwrap().to_string().contains("too long"));
     }
 }

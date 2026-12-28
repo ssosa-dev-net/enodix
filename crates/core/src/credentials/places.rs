@@ -8,7 +8,8 @@
 //!
 //! - **Where each host's stored login last went, and with what**, per
 //!   workspace and host ([`LoginPlaces::last`]): the address, port, proxy,
-//!   TLS, the way (SSH, telnet, serial) and the profile (#343). A login
+//!   TLS, the way (SSH, telnet, serial), the profile (#343) and, for telnet
+//!   in clear, the jump hosts on the way. A login
 //!   with a stored password that differs in any of them waits for the
 //!   user's yes ([`super::Profiles::accept_address`]); see
 //!   [`AddressChange`].
@@ -94,6 +95,13 @@ pub struct LoginPlace {
     /// clear is another place (#343), whatever its port.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tls: bool,
+    /// The jump hosts it is reached through, in order (`10.0.0.9`, or
+    /// `10.0.0.9 port 2222`), for telnet in clear only: nothing proves the
+    /// device at the end of another way. Empty: reached directly. `None`:
+    /// over SSH, TLS or a serial port, or kept by a version that did not
+    /// record them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jumps: Option<Vec<String>>,
 }
 
 impl LoginPlace {
@@ -103,6 +111,7 @@ impl LoginPlace {
             port,
             via: None,
             tls: false,
+            jumps: None,
         }
     }
 
@@ -118,8 +127,29 @@ impl LoginPlace {
         self
     }
 
+    /// The same place, reached through the jump hosts `jumps`.
+    pub(crate) fn behind(mut self, jumps: Option<Vec<String>>) -> Self {
+        self.jumps = jumps;
+        self
+    }
+
+    /// Whether both record the jump hosts on the way, and they differ.
+    fn other_jumps(&self, other: &Self) -> bool {
+        match (&self.jumps, &other.jumps) {
+            (Some(these), Some(those)) => {
+                these.len() != those.len()
+                    || these
+                        .iter()
+                        .zip(those)
+                        .any(|(a, b)| !a.eq_ignore_ascii_case(b))
+            }
+            _ => false,
+        }
+    }
+
     /// The same place: addresses ignoring case (host names), same port,
-    /// through the same proxy (or none), over TLS both or neither.
+    /// through the same proxy (or none) and jump hosts (where both record
+    /// them), over TLS both or neither.
     pub fn same(&self, other: &Self) -> bool {
         let folded = |via: &Option<String>| via.as_deref().map(|via| via.trim().to_lowercase());
         self.port == other.port
@@ -129,6 +159,7 @@ impl LoginPlace {
                 .trim()
                 .eq_ignore_ascii_case(other.address.trim())
             && folded(&self.via) == folded(&other.via)
+            && !self.other_jumps(other)
     }
 }
 
@@ -177,6 +208,10 @@ pub struct AddressChange {
     /// nothing has gone to it yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub was_sighted: bool,
+    /// The host is where it was, but moved there while its login sent no
+    /// secret (a key, the SSH agent), so nobody was asked; now it would.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_secret: bool,
 }
 
 impl AddressChange {
@@ -221,12 +256,27 @@ impl fmt::Display for AddressChange {
             ..was.clone()
         });
         let tls = was.tls != self.now.tls;
+        // So are the jump hosts.
+        let jumps = was.other_jumps(&self.now);
         let place = |place: &LoginPlace, way: LoginWay| {
             let at = place_text(place, way, ports, ways, tls);
-            match (&place.via, proxies) {
-                (Some(via), true) => format!("{at} through the proxy {via}"),
-                (None, true) => format!("{at} directly"),
-                (_, false) => at,
+            let mut through = Vec::new();
+            match place.jumps.as_deref() {
+                Some([one]) if jumps => through.push(format!("the jump host {one}")),
+                Some(all @ [_, ..]) if jumps => {
+                    through.push(format!("the jump hosts {}", all.join(", ")));
+                }
+                _ => {}
+            }
+            if let (Some(via), true) = (&place.via, proxies) {
+                through.push(format!("the proxy {via}"));
+            }
+            if !through.is_empty() {
+                format!("{at} through {}", through.join(" and "))
+            } else if proxies || jumps {
+                format!("{at} directly")
+            } else {
+                at
             }
         };
         let moved = ways || !was.same(&self.now);
@@ -245,6 +295,15 @@ impl fmt::Display for AddressChange {
             )?;
         }
         if !self.profile_changed {
+            if self.first_secret && !moved {
+                write!(
+                    f,
+                    "{kind}{} at {} was not confirmed when it moved there, as its login sent no secret then, and would now be sent one of the profile {}",
+                    self.name,
+                    place(&self.now, self.way),
+                    self.profile
+                )?;
+            }
             return Ok(());
         }
         let who = if moved {
@@ -356,6 +415,13 @@ pub fn logins_digest(workspace: &Workspace, changes: &[AddressChange]) -> String
         field(&place.port.to_string());
         field(place.via.as_deref().unwrap_or(none));
         field(if place.tls { "tls" } else { "clear" });
+        if let Some(jumps) = &place.jumps {
+            field("\0jump hosts");
+            field(&jumps.len().to_string());
+            for jump in jumps {
+                field(jump);
+            }
+        }
     };
     let way = |way: LoginWay| match way {
         LoginWay::Ssh => "ssh",
@@ -390,6 +456,9 @@ pub fn logins_digest(workspace: &Workspace, changes: &[AddressChange]) -> String
         } else {
             "logged in"
         });
+        if change.first_secret {
+            field("first secret");
+        }
         field(if change.jump_host {
             "jump host"
         } else {
@@ -453,6 +522,14 @@ struct KeptHost {
     /// saw it (#343), compared like a place a login went to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sighted: bool,
+    /// The jump hosts on the way ([`LoginPlace::jumps`]); none in files of
+    /// before, until [`LoginPlaces::note_hosts`] fills them in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jumps: Option<Vec<String>>,
+    /// It moved here while its login sent no secret, so nobody was asked:
+    /// the first login that does waits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unasked: bool,
 }
 
 impl KeptHost {
@@ -468,6 +545,8 @@ impl KeptHost {
             tls: sighting.place.tls,
             profile: sighting.profile,
             sighted: true,
+            jumps: sighting.place.jumps,
+            unasked: false,
         }
     }
 
@@ -490,7 +569,15 @@ impl KeptHost {
             tls: place.tls,
             profile: profile.map(str::to_owned),
             sighted: false,
+            jumps: place.jumps.clone(),
+            unasked: false,
         }
+    }
+
+    /// Kept by a version that did not record the jump hosts of a telnet
+    /// login in clear.
+    fn lacks_jumps(&self) -> bool {
+        self.way == LoginWay::Telnet && !self.tls && self.jumps.is_none()
     }
 
     fn place(&self) -> LoginPlace {
@@ -499,6 +586,7 @@ impl KeptHost {
             port: self.port,
             via: self.via.clone(),
             tls: self.tls,
+            jumps: self.jumps.clone(),
         }
     }
 }
@@ -511,6 +599,8 @@ pub(crate) struct KeptLogin {
     pub(crate) profile: Option<String>,
     /// It is what the host was when first seen here: nothing went there.
     pub(crate) sighted: bool,
+    /// It moved there while its login sent no secret: nobody was asked.
+    pub(crate) unasked: bool,
 }
 
 /// How a place is kept: a proxy login under its secret's name, as an SSH
@@ -644,6 +734,17 @@ impl LoginPlaces {
             .collect())
     }
 
+    /// Whether an identifier was approved at `folder`: it was used with this
+    /// data folder, and [`Self::workspaces`] has the identifier it had.
+    pub(super) fn knows_folder(&self, folder: &Path) -> io::Result<bool> {
+        let folder = resolved_path(folder);
+        Ok(self
+            .kept_or_error()?
+            .folders
+            .iter()
+            .any(|kept| kept.folder == folder))
+    }
+
     fn update(&self, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
         match &mut *self.lock() {
             Store::Memory(kept) => {
@@ -706,7 +807,8 @@ impl LoginPlaces {
     /// that was not recorded. After that, a host added outside the app has
     /// nothing kept and waits. What was kept for a host no longer in the
     /// workspace and never logged in to is forgotten, so a host removed and
-    /// added again outside the app asks. The app runs it each time it opens
+    /// added again outside the app asks. A telnet place kept before its jump
+    /// hosts were recorded gets those of now, once. The app runs it each time it opens
     /// (or reloads) a workspace whose folder is approved;
     /// [`super::Profiles::with_places`] too.
     pub fn note_hosts(&self, workspace: &Workspace) -> io::Result<()> {
@@ -719,7 +821,16 @@ impl LoginPlaces {
         };
         let now = self.kept_or_error()?;
         let noted = now.noted.contains(&scope);
-        if noted && !now.hosts.iter().any(gone) {
+        let filled: HashMap<&str, Vec<String>> = now
+            .hosts
+            .iter()
+            .filter(|kept| kept.workspace == scope && kept.lacks_jumps())
+            .filter_map(|kept| {
+                let host = workspace.resolve_host(&HostId::new(kept.host.clone()))?;
+                Some((kept.host.as_str(), super::jumps_to(workspace, &host)?))
+            })
+            .collect();
+        if noted && filled.is_empty() && !now.hosts.iter().any(gone) {
             return Ok(());
         }
         let sightings = if noted {
@@ -729,6 +840,11 @@ impl LoginPlaces {
         };
         self.update(|kept| {
             kept.hosts.retain(|kept| !gone(kept));
+            for host in &mut kept.hosts {
+                if host.workspace == scope && host.lacks_jumps() {
+                    host.jumps = filled.get(host.host.as_str()).cloned();
+                }
+            }
             // Another copy may have noted it meanwhile.
             if kept.noted.contains(&scope) {
                 return;
@@ -1051,6 +1167,7 @@ impl KeptOfScope<'_> {
             way: kept.way,
             profile: kept.profile.clone(),
             sighted: kept.sighted,
+            unasked: kept.unasked,
         })
     }
 
@@ -1072,8 +1189,10 @@ impl KeptOfScope<'_> {
         way: LoginWay,
         place: &LoginPlace,
         profile: Option<&str>,
+        unasked: bool,
     ) -> io::Result<()> {
-        let gone = KeptHost::logged_in(self.scope, host, way, place, profile);
+        let mut gone = KeptHost::logged_in(self.scope, host, way, place, profile);
+        gone.unasked = unasked;
         self.places.keep(gone.clone())?;
         self.hosts.insert((gone.host.clone(), gone.way), gone);
         Ok(())

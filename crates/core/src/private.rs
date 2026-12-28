@@ -66,6 +66,32 @@ pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     file.write_all(contents.as_ref())
 }
 
+/// A new file at `path`, the name something is written under before it takes
+/// its place. What a save that was cut short left there is removed first; the
+/// file is always one made here, never what a link at that name leads to.
+pub(crate) fn temporary(path: &Path) -> io::Result<fs::File> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "{} is in the way and cannot be removed: {error}",
+                    path.display()
+                ),
+            ))
+        }
+        _ => {}
+    }
+    fs::File::create_new(path).map_err(|error| match error.kind() {
+        // Not that the file to be saved is there already.
+        io::ErrorKind::AlreadyExists => io::Error::other(format!(
+            "another program is writing {} at this moment; try again",
+            path.display()
+        )),
+        _ => error,
+    })
+}
+
 /// [`fs::create_dir_all`], with every folder it creates 0700 on Unix.
 /// Folders already there are left as they are.
 pub fn make_folders(path: &Path) -> io::Result<()> {

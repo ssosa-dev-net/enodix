@@ -54,6 +54,8 @@ use rustls::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::plain_file;
+
 use super::{
     CaAuthority, CaFileQuestion, ConnectStage, HostKeyAsker, HostKeyDecision, HostKeyQuestion,
     OpenError, TelnetTls,
@@ -123,6 +125,7 @@ impl Trust {
             });
         };
         refuse_network_path(&file)?;
+        refuse_device(&file)?;
         let read = file.clone();
         let (roots, authorities, digest) = tokio::task::spawn_blocking(move || file_roots(&read))
             .await
@@ -221,9 +224,7 @@ pub(crate) fn system_client_config() -> Result<Arc<ClientConfig>, String> {
 /// hands it a hash of their password (as serial port names are refused).
 /// Device paths (`\\?\`, `\\.\`) are refused with them.
 fn refuse_network_path(file: &Path) -> Result<(), OpenError> {
-    let text = file.to_string_lossy();
-    let shared = text.starts_with(r"\\") || text.starts_with("//") || remote_drive(file);
-    if shared {
+    if plain_file::is_share(file) {
         return Err(OpenError::Tls(format!(
             "cannot use the CA file {}: it is on a network share or a device path, and opening it \
              there would sign in to that server with your account; copy it into the workspace \
@@ -234,34 +235,20 @@ fn refuse_network_path(file: &Path) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Whether `file` is on a drive letter mapped to a network share.
-#[cfg(windows)]
-fn remote_drive(file: &Path) -> bool {
-    use std::path::{Component, Prefix};
-    /// `GetDriveTypeW`'s answer for a network drive.
-    const DRIVE_REMOTE: u32 = 4;
-    let Some(Component::Prefix(prefix)) = file.components().next() else {
-        return false;
-    };
-    let letter = match prefix.kind() {
-        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
-        // UNC and device forms: refused by their text already.
-        _ => return true,
-    };
-    let root: Vec<u16> = format!("{}:\\", char::from(letter))
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    // SAFETY: `root` is a NUL-terminated wide string that outlives the call.
-    let kind = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
-    kind == DRIVE_REMOTE
-}
+/// The largest CA file read, in bytes: all the public authorities together
+/// are a tenth of it.
+const MAX_CA_FILE: u64 = 4 * 1024 * 1024;
 
-/// Whether `file` is on a drive letter mapped to a network share: there are
-/// none outside Windows (a network mount is a folder like any other).
-#[cfg(not(windows))]
-fn remote_drive(_file: &Path) -> bool {
-    false
+/// Refuses a CA file whose path names a Windows device (`COM1`), which reading
+/// it would open.
+fn refuse_device(file: &Path) -> Result<(), OpenError> {
+    match super::device_name(&file.to_string_lossy()) {
+        Some(device) => Err(OpenError::Tls(format!(
+            "cannot use the CA file {}: it names the Windows device {device}",
+            file.display()
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The authorities in the CA file `file` (PEM certificates, or one DER),
@@ -276,7 +263,9 @@ fn file_roots(
             file.display()
         ))
     };
-    let bytes = std::fs::read(file).map_err(|error| failed(error.to_string()))?;
+    let bytes = plain_file::refuse_shares_on_the_way(file)
+        .and_then(|()| plain_file::read(file, MAX_CA_FILE))
+        .map_err(|error| failed(error.to_string()))?;
     let digest = CertificateFingerprint::of(&bytes);
     let mut certificates: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bytes)
         .filter_map(Result::ok)

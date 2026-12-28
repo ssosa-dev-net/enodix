@@ -140,7 +140,6 @@ pub(crate) async fn free_space(link: &Link, remote: &str, how: &SpaceCheck) -> F
         Err(reason) => return unknown(format!("{line} could not be run: {reason}")),
     };
     if let Some(error) = error_line(&answer.text, errors.as_deref()) {
-        let error = crate::session::device_text(&error, 200, false);
         return unknown(format!("the device answered {line} with an error: {error}"));
     }
     // Its end is what says the free space: not taken from what came before.

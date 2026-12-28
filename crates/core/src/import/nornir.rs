@@ -34,7 +34,7 @@ use super::{
     ImportedHost, Planned, PreviewOutcome, ReportEntry, PASSWORDS_SKIPPED,
 };
 use crate::names;
-use crate::workspace::depth::nested_deeper_than;
+use crate::workspace::depth::{nested_deeper_than, refuse_expanding};
 use crate::workspace::import::check_import_name;
 use crate::workspace::written::{self, plain, without_marks};
 use crate::workspace::{bad_address, BadAddress};
@@ -180,6 +180,7 @@ pub(super) fn yaml_value(text: &str) -> Result<Value, String> {
     if nested_deeper_than(text, MAX_NESTING) {
         return Err(format!("it is nested deeper than {MAX_NESTING} levels"));
     }
+    refuse_expanding(text)?;
     written::parse(text).map_err(|error| error.to_string())
 }
 

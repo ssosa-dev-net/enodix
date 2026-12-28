@@ -70,6 +70,16 @@ pub const MAX_INCLUDE_DEPTH: usize = 16;
 const MAX_FILES: usize = 500;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// The longest path and the longest host name (or forward) read from a line,
+/// in bytes: every host it applies to gets a copy.
+const MAX_PATH: usize = 4096;
+const MAX_ADDRESS: usize = 1024;
+
+/// How many forwards a host may get, and how many lines left out for a host
+/// are listed one by one.
+const MAX_FORWARDS: usize = 200;
+const MAX_LEFT_OUT: usize = 10_000;
+
 /// A config file that cannot be read.
 #[derive(Debug, thiserror::Error)]
 pub enum SshConfigError {
@@ -161,7 +171,9 @@ impl SshConfig {
     /// As [`SshConfig::read`], with `ssh_dir` as the folder relative
     /// `Include`s start from; `~` stands for its parent.
     pub fn read_in(path: &Path, ssh_dir: &Path) -> Result<Self, SshConfigError> {
-        let text = read_text(path).map_err(SshConfigError::Io)?;
+        let text = super::read_capped(path, MAX_FILE_BYTES)
+            .and_then(|bytes| text_of(&bytes))
+            .map_err(SshConfigError::Io)?;
         let mut config = Self::empty();
         config.ssh_dir = Some(ssh_dir.to_path_buf());
         config.home = ssh_dir.parent().map(Path::to_path_buf);
@@ -350,8 +362,22 @@ impl SshConfig {
         {
             under(&home, rest)
         } else {
-            PathBuf::from(written)
+            let path = PathBuf::from(written);
+            // One in the user's own folders may be named in full.
+            if on_a_share(written)
+                && !(path.starts_with(&ssh_dir) && !ssh_dir.as_os_str().is_empty())
+            {
+                return Err(
+                    "not read: a file on a network share is not opened, as that would \
+                            sign in to its server with your account; copy it to this computer"
+                        .into(),
+                );
+            }
+            path
         };
+        if crate::session::device_name(&path.to_string_lossy()).is_some() {
+            return Err("not read: it is a device, not a file".into());
+        }
         let path = if path.is_absolute() {
             path
         } else {
@@ -506,6 +532,17 @@ impl SshConfig {
                 "{written} uses a token, which the import does not expand"
             ));
         }
+        if written.len() > MAX_PATH {
+            return Err(format!(
+                "the path of the key file is longer than {MAX_PATH} characters"
+            ));
+        }
+        if on_a_share(written) {
+            return Err(format!(
+                "{written} is on a network share, and opening it would sign in to its server with \
+                 your account: copy the key to this computer, or choose it yourself in Logins"
+            ));
+        }
         let path = match written
             .strip_prefix("~/")
             .or_else(|| written.strip_prefix("~\\"))
@@ -534,8 +571,7 @@ impl SshConfig {
     }
 }
 
-/// Whether a written path starts at a root: a drive, a UNC share (followed
-/// as written) or a leading slash.
+/// Whether a written path starts at a root: a drive or a leading slash.
 fn is_absolute(written: &str) -> bool {
     written.starts_with(['/', '\\']) || Path::new(written).is_absolute()
 }
@@ -566,13 +602,20 @@ fn label(path: &Path, ssh_dir: &Path) -> String {
     }
 }
 
-/// The text of a config file, or why it cannot be read.
+/// The text of an included file, or why it cannot be read.
 fn read_text(path: &Path) -> Result<String, String> {
-    let io = |error: std::io::Error| super::read_reason(&error);
-    let size = std::fs::metadata(path).map_err(io)?.len();
-    super::check_size(size, MAX_FILE_BYTES).map_err(|reason| format!("not read: {reason}"))?;
-    let bytes = std::fs::read(path).map_err(io)?;
-    super::sessions::decode_text(&bytes).ok_or_else(|| "not read: it is not a text file".into())
+    let bytes = super::read_found(path, MAX_FILE_BYTES)?;
+    text_of(&bytes)
+}
+
+fn text_of(bytes: &[u8]) -> Result<String, String> {
+    super::sessions::decode_text(bytes).ok_or_else(|| "not read: it is not a text file".into())
+}
+
+/// Whether `path`, written in full in the config, is on a network share:
+/// opening it would sign in to that server with the user's Windows account.
+fn on_a_share(path: &str) -> bool {
+    crate::session::is_network_path(path)
 }
 
 /// One line as keyword and values: `Keyword value`, `Keyword=value`,
@@ -1431,6 +1474,19 @@ impl SshConfigImport {
             values.entry(line.keyword.to_lowercase()).or_insert(line);
         }
         let mut left_out = |line: &Line, keyword: &str, reason: String| {
+            if skipped.len() >= MAX_LEFT_OUT {
+                if skipped.len() == MAX_LEFT_OUT {
+                    skipped.push(ReportEntry {
+                        line: None,
+                        name: "More lines".into(),
+                        host: None,
+                        reason: Some(format!(
+                            "more than {MAX_LEFT_OUT} lines were left out; the rest are not listed"
+                        )),
+                    });
+                }
+                return;
+            }
             skipped.push(ReportEntry {
                 line: Some(line.line),
                 name: config.at(line, &format!("{name}: {keyword}")),
@@ -1443,6 +1499,11 @@ impl SshConfigImport {
             Some(written) => expand_hostname(written, name)?,
             None => name.to_string(),
         };
+        if address.len() > MAX_ADDRESS {
+            return Err(format!(
+                "the HostName is longer than {MAX_ADDRESS} characters"
+            ));
+        }
         match bad_address(&address) {
             None => {}
             Some(BadAddress::Space) => {
@@ -1604,6 +1665,18 @@ impl SshConfigImport {
                     continue;
                 }
             };
+            if settings.forwards.len() == MAX_FORWARDS || spec.len() > MAX_ADDRESS {
+                left_out(
+                    line,
+                    &line.keyword,
+                    if spec.len() > MAX_ADDRESS {
+                        format!("it is longer than {MAX_ADDRESS} characters")
+                    } else {
+                        format!("a host gets at most {MAX_FORWARDS} forwards")
+                    },
+                );
+                continue;
+            }
             let listens = match PortForward::parse("forward", &spec) {
                 Ok(forward) => forward.port,
                 Err(reason) => {

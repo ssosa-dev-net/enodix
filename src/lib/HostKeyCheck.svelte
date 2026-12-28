@@ -5,6 +5,7 @@
   import { giveToCard } from "./keys";
   import type { HostKeyDecision, HostKeyQuestion } from "./session";
   import type { WorkspaceRoot } from "./madeFor";
+  import { visible } from "./visible";
   import { allHosts, resolveSettings } from "./workspace";
 
   interface Props {
@@ -182,9 +183,13 @@
         session, the password sent included. Use it only if you know where it
         comes from. A certificate you trusted for this host before still wins.
       </p>
+      <p data-ca-file-scope>
+        Approve and remember approves this file as it is now for every host that
+        names it, in jobs too.
+      </p>
       <dl>
         <dt>File</dt>
-        <dd><code data-ca-file-path>{caFile.path}</code></dd>
+        <dd><code data-ca-file-path>{visible(caFile.path)}</code></dd>
         <dt>Contents SHA-256</dt>
         <dd>
           <code data-fingerprint="presented">{question.key.fingerprint}</code>
@@ -192,7 +197,7 @@
         {#each caFile.authorities as authority, index (index)}
           <dt>Certificate authority</dt>
           <dd data-ca-file-authority>
-            <span>{authority.subject}</span>
+            <span>{visible(authority.subject)}</span>
             <code>{authority.fingerprint}</code>
           </dd>
         {/each}
@@ -254,8 +259,8 @@
     {/if}
     {#if question.moved && !antiIdle}
       <p class="moved" data-host-key-moved>
-        {question.moved}: its stored login last went to the address before.
-        Connect only if you know why the address changed.
+        {visible(question.moved)}: its stored login last went to the address
+        before. Connect only if you know why the address changed.
       </p>
     {/if}
     {#if question.unvouched}

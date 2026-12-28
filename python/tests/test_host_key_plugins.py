@@ -13,7 +13,7 @@ import paramiko
 
 import enodix
 from enodix._tunnel import direct_host_keys
-from enodix.nornir import EnodixInventory, build_inventory
+from enodix.nornir import EnodixInventory, _logins, build_inventory
 
 from support import BridgeTest
 
@@ -128,6 +128,73 @@ class Plugins(BridgeTest):
         ):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 EnodixInventory(str(self.workspace.root), allow_unchecked_host_keys=value)  # type: ignore[arg-type]
+
+    def test_a_login_a_library_would_send_another_way_is_kept_back(self) -> None:
+        for settings, why in (
+            ("protocol: telnet\njump_host: devices/j1.yaml\n", "through a jump host"),
+            ("protocol: raw\nport: 2001\n", "raw TCP"),
+            ("protocol: telnet\ntelnet_tls: true\n", "telnet over TLS"),
+            (f"port: {self.server.device_port}\nplatform: cisco_ios_telnet\n", "without SSH"),
+        ):
+            with self.subTest(why=why):
+                self.workspace.write("devices/j1.yaml", "address: 127.0.0.9\n")
+                name = f"devices/w-{why.replace(' ', '-').lower()}.yaml"
+                self.workspace.write(
+                    name, f"address: 127.0.0.1\ncredential_profile: lab\n{settings}"
+                )
+                exported = enodix.inventory(self.workspace.root, hosts=[name])
+                login = enodix.credentials(self.workspace.root, "devices/r-pass.yaml")
+                for allow in (False, True, [name]):
+                    with self.assertLogs("enodix", "WARNING") as logs:
+                        host = build_inventory(
+                            exported, {name: login}, allow_unchecked_host_keys=allow
+                        ).hosts[name]
+                    self.assertIn(why, "\n".join(logs.output))
+                    self.assertIn(why, host["enodix"]["login_withheld"])
+                    self.assertFalse(host["enodix"]["host_key_checked"])
+                    for plugin in ("netmiko", "scrapli", "napalm", "telnetlib"):
+                        self.assertIsNone(login_of(host, plugin), plugin)
+                # Named for the host on purpose.
+                host = build_inventory(
+                    exported, {name: login}, allow_unchecked_host_keys={name: ["netmiko"]}
+                ).hosts[name]
+                self.assertEqual(login_of(host, "netmiko"), login["auth"]["password"])
+
+    def test_a_telnet_host_reached_directly_keeps_its_login(self) -> None:
+        self.workspace.write(
+            "devices/t.yaml", "address: 127.0.0.1\ncredential_profile: lab\nprotocol: telnet\n"
+        )
+        exported = enodix.inventory(self.workspace.root, hosts=["devices/t.yaml"])
+        login = enodix.credentials(self.workspace.root, "devices/r-pass.yaml")
+        host = build_inventory(exported, {"devices/t.yaml": login}).hosts["devices/t.yaml"]
+        self.assertEqual(login_of(host, "netmiko"), login["auth"]["password"])
+        self.assertIsNone(host["enodix"]["login_withheld"])
+
+    def test_the_key_is_checked_with_the_script_s_own_login_too(self) -> None:
+        inventory = self.load(credentials=False)
+        host = inventory.hosts["devices/r-pass.yaml"]
+        inventory.defaults.username, inventory.defaults.password = "me", "mine"
+        params = host.get_connection_parameters("netmiko")
+        self.assertEqual((params.username, params.password), ("me", "mine"))
+        self.assertTrue(params.extras["ssh_strict"])
+        self.assertTrue(host.get_connection_parameters("scrapli").extras["auth_strict_key"])
+        self.assertTrue(host["enodix"]["host_key_checked"])
+        self.assertEqual(host["enodix"]["login_plugins"], [])
+
+    def test_a_login_checked_for_another_place_than_the_inventory_s_stops_the_load(self) -> None:
+        name = "devices/r-pass.yaml"
+        exported = enodix.inventory(self.workspace.root, hosts=[name])
+        self.assertEqual(list(_logins(exported)), [name])
+        for key, value in (("address", "203.0.113.9"), ("proxy", "socks5://203.0.113.9:1080")):
+            exported = enodix.inventory(self.workspace.root, hosts=[name])
+            exported["hosts"][0][key] = value
+            with self.assertRaises(enodix.LoginsRefused) as raised:
+                _logins(exported)
+            self.assertIn("changed while", raised.exception.refused[name])
+        exported["hosts"][0]["proxy"] = None
+        exported["hosts"][0]["settings"]["protocol"] = "telnet"
+        with self.assertRaises(enodix.LoginsRefused):
+            _logins(exported)
 
     def test_an_old_binary_that_reports_no_keys_is_said_so(self) -> None:
         root = self.workspace.root

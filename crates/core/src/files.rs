@@ -43,6 +43,7 @@ pub(crate) mod dir_listing;
 mod failed_uploads;
 mod free_space;
 mod local;
+pub(crate) mod local_room;
 mod recorded;
 mod scp;
 mod sftp;

@@ -128,6 +128,9 @@ export type ConnectTarget =
       id: string;
       /** What the user typed; null logs in with the host's profile. */
       credentials: { username: string; password: string } | null;
+      /** Where the form that asked for them said they go: refused if the
+       * host is at another address by now. The port once it was known. */
+      shown?: { address: string; port: number | null };
     }
   /** A host by telnet, whatever its protocol. */
   | { kind: "telnet"; workspace: WorkspaceRoot; id: string }

@@ -78,7 +78,7 @@
         one around it. Where it is pushed was chosen there, perhaps by somebody
         else.
       {:else}
-        This folder is inside another git repository,
+        This folder belongs to another git repository,
         <code>{asked.repository}</code>.
       {/if}
       Nothing is committed there until you allow it. If you do:

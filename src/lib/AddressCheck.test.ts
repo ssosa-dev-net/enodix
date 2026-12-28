@@ -59,6 +59,14 @@ test("it says where the host was and is now, and Stop has the keys", () => {
   expect(ongo).not.toHaveBeenCalled();
 });
 
+test("characters that hide or turn the text are written out", () => {
+  show([{ ...moved, name: "r1\u202E", profile: "lab\u200B" }]);
+  const said = target.textContent!;
+  expect(said).toContain("r1\\u{202E} was 10.0.0.1");
+  expect(said).toContain("credential profile lab\\u{200B}");
+  expect(said).not.toMatch(/[\u202E\u200B]/);
+});
+
 test("Send it there goes on once", () => {
   const { ongo } = show([moved]);
   button("go").click();

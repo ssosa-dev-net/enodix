@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use enodix_core::serve::tftp::{
     TftpEnd, TftpOperation, TftpOptions, TftpOutcome, TftpServer, TftpStatus, FIRST_ANSWER_WAIT,
-    MAX_TRANSFERS_PER_ADDRESS, REQUESTS_PER_ADDRESS,
+    MAX_TRANSFERS, MAX_TRANSFERS_PER_ADDRESS, REQUESTS_PER_ADDRESS,
 };
 use enodix_core::serve::{address_facing, machine_addresses, Peers};
 use enodix_core::session::{
@@ -891,6 +891,32 @@ async fn forged_requests_leave_the_real_device_served() {
     assert!(!server.status().log.iter().any(
         |entry| matches!(&entry.outcome, TftpOutcome::Refused { reason } if reason.contains("busy"))
     ));
+    server.stop().await;
+}
+
+/// Requests nobody answers, from many addresses, do not keep a device out
+/// either: the oldest makes room. Only on Linux is all of 127.0.0.0/8 there.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unanswered_requests_from_many_addresses_leave_the_device_served() {
+    let folder = folder();
+    fs::write(folder.served.join("image.bin"), content(4096)).unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let mut silent = Vec::new();
+    for n in 0..MAX_TRANSFERS {
+        let socket = tokio::net::UdpSocket::bind(format!("127.0.1.{}:0", n + 1))
+            .await
+            .unwrap();
+        let request = tftp::request(1, "image.bin", &[]);
+        socket.send_to(&request, server.address()).await.unwrap();
+        silent.push(socket);
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(server.status().transfers, MAX_TRANSFERS);
+    assert_eq!(
+        tftp::get(server.address(), "image.bin").await,
+        Ok(content(4096))
+    );
     server.stop().await;
 }
 

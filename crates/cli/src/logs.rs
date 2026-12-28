@@ -29,7 +29,8 @@ use serde_json::json;
 
 use crate::credentials::{data_folder, local_folder, PRODUCT};
 use crate::{
-    option_and_value, option_value, print, set_once, unknown_option, Failure, END_OF_OPTIONS, NAME,
+    option_and_value, option_value, print, set_once, unknown_option, warn, Failure, END_OF_OPTIONS,
+    NAME,
 };
 
 const EXPECT: &str = "--expect";
@@ -74,7 +75,7 @@ impl Recording {
         let (copy, syslog) = (&preferences.log_copy_folder, &preferences.log_syslog);
         match read_copy_settings(&folder, copy, syslog) {
             Ok((copy, syslog)) => copies.set(copy, syslog),
-            Err(error) => eprintln!("{NAME}: warning: the record is not copied: {error}"),
+            Err(error) => warn(format!("the record is not copied: {error}")),
         }
         Ok(Self { record, copies })
     }
@@ -106,11 +107,11 @@ impl Drop for Recording {
         ] {
             if let Some(copy) = copy {
                 let why = copy.problem.map(|problem| format!(" ({problem})"));
-                eprintln!(
-                    "{NAME}: warning: the record of the logs, for {}, {what}{}",
+                warn(format!(
+                    "the record of the logs, for {}, {what}{}",
                     copy.target,
                     why.unwrap_or_default()
-                );
+                ));
             }
         }
     }

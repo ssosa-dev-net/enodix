@@ -28,6 +28,7 @@ use enodix_core::credentials::{
     Vault, VaultError, VaultStatus,
 };
 use enodix_core::data_folders::{name_in_use, NameFolders, NameInUse, FORMER_IDENTIFIERS};
+use enodix_core::import::netbox::visible;
 use enodix_core::inventory::Limit;
 use enodix_core::job::script::ScriptTargets;
 use enodix_core::preferences::Preferences;
@@ -107,7 +108,9 @@ impl Opened {
                         if said.insert(lookup.id) {
                             eprintln!(
                                 "{NAME}: asking {} for {} of the profile {}",
-                                lookup.title, lookup.what, lookup.profile
+                                visible(&lookup.title),
+                                lookup.what,
+                                visible(&lookup.profile)
                             );
                         }
                     }
@@ -177,7 +180,7 @@ pub fn host(args: &[String]) -> Result<(), Failure> {
         .host_profile(&id)
         .map_err(|error| Failure::Error(error.to_string()))?;
     print_secret(
-        &HostCredentials::new(id, profile),
+        &HostCredentials::new(id, profile).checked_in(&workspace),
         approval_to_print(&store),
     )
 }
@@ -272,7 +275,7 @@ fn hosts(args: &[String]) -> Result<(), Failure> {
     for id in ids {
         let answer = match profiles.host_profile(&id) {
             Ok(profile) => HostAnswer {
-                login: Some(HostCredentials::new(id.clone(), profile)),
+                login: Some(HostCredentials::new(id.clone(), profile).checked_in(&workspace)),
                 host: id,
                 refused: None,
             },

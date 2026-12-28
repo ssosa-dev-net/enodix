@@ -104,7 +104,7 @@ impl<'a> Driven<'a> {
             self.transfer.read_on(self.now);
         }
         assert!(self.ended() || self.transfer.wants_input(), "it reads on");
-        let _ = self.transfer.take_status();
+        let _ = self.transfer.take_status(self.now);
         let taken = self.transfer.status.bytes;
         assert!(
             // A send counts again what the device asks for again.

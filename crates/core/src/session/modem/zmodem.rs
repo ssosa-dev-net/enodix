@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use super::super::QuestionId;
 use super::{
     crc16, create_new, no_answer, seconds, Allowance, Announced, ReceiveLimits, SendFile, Transfer,
-    TransferDirection, TransferQuestion, TransferState, MAX_RECEIVE_FILES,
+    TransferDirection, TransferQuestion, TransferState, MAX_RECEIVE_FILES, ROOM_CHECK,
 };
 
 const ZPAD: u8 = b'*';
@@ -1303,6 +1303,8 @@ pub(super) struct Receiver {
     asking_since: Instant,
     /// What it may still take (#351).
     allowance: Allowance,
+    /// Bytes written since the disk's room was last looked at.
+    unchecked: u64,
     /// Whether a frame came damaged: the device sends, so the line may be
     /// what is wrong.
     came_damaged: bool,
@@ -1341,6 +1343,7 @@ impl Receiver {
             tries: 0,
             asking_since: Instant::now(),
             allowance: Allowance::new(limits),
+            unchecked: 0,
             came_damaged: false,
             over_total: false,
             held: Vec::new(),
@@ -1630,6 +1633,15 @@ impl Receiver {
             self.over_total = true;
             return transfer.fail(reason);
         }
+        // Nor into the room kept free as it grows.
+        self.unchecked += data.len() as u64;
+        if self.unchecked >= ROOM_CHECK {
+            self.unchecked = 0;
+            if let Some(reason) = self.allowance.no_room(&self.folder, 0) {
+                self.over_total = true;
+                return transfer.fail(format!("{}: {reason}; it is not kept", file.name));
+            }
+        }
         if let Err(reason) = file.write(data) {
             // The disk full, say: what it holds of the file is no use to
             // keep.
@@ -1884,6 +1896,11 @@ pub(super) fn checked_name(given: &[u8]) -> Result<String, &'static str> {
     if name.starts_with('.') && name.to_ascii_lowercase().ends_with(".part") {
         return Err("a name this app keeps for a file cut short");
     }
+    if name.starts_with('.') {
+        // Shells and other programs read hidden files by themselves: the
+        // device must not choose what they find.
+        return Ok(format!("_{name}"));
+    }
     Ok(name.to_string())
 }
 
@@ -1904,7 +1921,7 @@ pub(super) fn refused_name(given: &[u8], reason: &str) -> String {
 mod tests {
     use rand::{Rng, RngExt};
 
-    use super::super::ModemProtocol;
+    use super::super::{ModemProtocol, Side};
     use super::super::{TransferAction, TransferRequest, TransferTimeouts};
     use super::*;
 
@@ -2171,7 +2188,6 @@ mod tests {
         }
         for name in [
             &b"ios.bin"[..],
-            b".hidden",
             b"COM10.bin",
             b"console.log",
             b"r\xc3\xa9sum\xc3\xa9.txt",
@@ -2182,6 +2198,43 @@ mod tests {
                 String::from_utf8_lossy(name)
             );
         }
+        assert_eq!(checked_name(b".profile").unwrap(), "_.profile");
+    }
+
+    /// As XMODEM's and YMODEM's: a file of no stated size stops growing once
+    /// the room to keep free is gone, and is not kept.
+    #[test]
+    fn a_growing_file_stops_once_the_room_to_keep_free_is_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut transfer = transfer(TransferAction::Receive(folder.path().to_owned()), true);
+        let now = Instant::now();
+        let crc = Crc::Sixteen;
+        let mut escaper = Escaper {
+            controls: false,
+            last: 0,
+        };
+        let mut offer = binary_header(Header::flags(ZFILE, ZCBIN), crc, &mut escaper);
+        offer.extend(subpacket(b"image.bin\0", ZCRCW, crc, &mut escaper));
+        transfer.received(&offer, now);
+        transfer.received(&binary_header(Header::at(ZDATA, 0), crc, &mut escaper), now);
+        transfer.received(&subpacket(&[7; 1024], ZCRCG, crc, &mut escaper), now);
+        assert_eq!(transfer.status.bytes, 1024);
+        let Side::ZmodemReceive(receiver) = &mut transfer.side else {
+            panic!("a receive");
+        };
+        receiver.allowance.limits.keep_free = u64::MAX;
+        let mut blocks = 1;
+        while !transfer.ended() {
+            blocks += 1;
+            assert!(blocks <= ROOM_CHECK / 1024, "it was not looked at again");
+            transfer.received(&subpacket(&[7; 1024], ZCRCG, crc, &mut escaper), now);
+            let _ = transfer.take_output();
+        }
+        let TransferState::Failed { reason } = &transfer.status.state else {
+            panic!("{:?}", transfer.status.state);
+        };
+        assert!(reason.contains("not enough free space"), "{reason}");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
     }
 
     fn transfer(action: TransferAction, resume: bool) -> Transfer {
@@ -2264,7 +2317,7 @@ mod tests {
                 let bytes = hostile_chunk(&mut rng);
                 transfer.received(&bytes, now);
                 let _ = transfer.take_output();
-                let _ = transfer.take_status();
+                let _ = transfer.take_status(now);
                 let _ = transfer.take_leftover();
                 if rng.random_bool(0.1) {
                     now += Duration::from_millis(rng.random_range(0..400));

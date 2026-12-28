@@ -110,8 +110,8 @@ use crate::known_hosts::KnownHosts;
 use crate::logging::hex;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
 use crate::session::{
-    login_needing_person, HostOrigin, HostWay, JumpHost, KeyNeeds, Passphrases, SerialTarget,
-    SessionTarget, SshAuth, SshTarget, TelnetTarget,
+    inside, login_needing_person, real_path, HostOrigin, HostWay, JumpHost, KeyNeeds, Passphrases,
+    SerialTarget, SessionTarget, SshAuth, SshTarget, TelnetTarget,
 };
 use crate::steps::StepsPlan;
 use crate::template::{Template, Variables};
@@ -357,6 +357,10 @@ pub struct PlannedFile {
     /// The whole path, to read it from.
     #[serde(skip)]
     path: PathBuf,
+    /// Where that path led when it was planned, links followed: the run
+    /// sends nothing once it leads elsewhere.
+    #[serde(skip)]
+    real: PathBuf,
     /// Its modification time as pre-flight read it (`None` where the
     /// system gives none): with the size, how the run tells that the file
     /// is still the one planned (#137).
@@ -383,6 +387,9 @@ struct PlannedScript {
     run: ScriptRun,
     /// The workspace's credential scope: what the job's token is for (#95).
     scope: String,
+    /// Whether its folder may use what is stored under that scope: if not,
+    /// the token gives out nothing.
+    approved: bool,
     /// The credential profiles the job's token gives out: its hosts' and
     /// their jump hosts' (#95).
     profiles: Vec<String>,
@@ -1950,6 +1957,7 @@ fn plan_hosts(
             folders: workspace.folders_it_controls(),
             run: ScriptRun::File(workspace.script_file(path)?),
             scope: workspace.credential_scope(),
+            approved: profiles.folder_approved(),
             profiles: Vec::new(),
             ways: BTreeMap::new(),
         }),
@@ -1958,17 +1966,20 @@ fn plan_hosts(
             folders: workspace.folders_it_controls(),
             run: ScriptRun::Module(crate::enrich::ENRICH_MODULE),
             scope: workspace.credential_scope(),
+            approved: profiles.folder_approved(),
             profiles: Vec::new(),
             ways: BTreeMap::new(),
         }),
         _ => None,
     };
     let file = match step {
-        JobStep::SendFile { file, .. } => Some(local_file(file)?),
+        JobStep::SendFile { file, .. } => Some(local_file(file, workspace.root())?),
         _ => None,
     };
     let fetch_folder = match step {
-        JobStep::FetchFile { path, folder, .. } => Some(fetch::planned_folder(path, folder)?),
+        JobStep::FetchFile { path, folder, .. } => {
+            Some(fetch::planned_folder(path, folder, workspace.root())?)
+        }
         _ => None,
     };
 
@@ -2014,7 +2025,7 @@ fn plan_hosts(
                 file_runnable(workspace, profiles, &host, &mut routes, destination, name)
             }
             JobStep::FetchFile { path, .. } => {
-                let folder = fetch_folder.as_deref().expect("a fetch plans its folder");
+                let folder = fetch_folder.as_ref().expect("a fetch plans its folder");
                 fetch_runnable(workspace, profiles, &host, &mut routes, path, folder)
             }
             _ => runnable(workspace, profiles, &host, &mut routes, step),
@@ -2091,7 +2102,7 @@ fn plan_hosts(
         script.ways = script_ways(workspace, &plan.hosts);
     }
     if let Some(folder) = &fetch_folder {
-        fetch::assign_folders(folder, &mut plan.hosts);
+        fetch::assign_folders(&folder.path, &mut plan.hosts);
     }
 
     let JobStep::Snippet { name, answers, .. } = step else {
@@ -2557,7 +2568,8 @@ fn reached(protocol: Protocol) -> String {
 
 /// How `host` takes part in a script job (nothing to drive: the script
 /// does) and its platform as written (`""` if none), or why it cannot: its
-/// credential profile is named but not stored, or the store cannot say.
+/// credential profile is named but not stored, the store cannot say, or a
+/// login its script would be handed waits for the user's yes.
 fn script_runnable(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
@@ -2573,6 +2585,11 @@ fn script_runnable(
         }
     }
     let keys = tunnelled(workspace, profiles, host, routes)?;
+    // Here, and not only when the script asks: the job's token gives out the
+    // profiles of its hosts without looking at where each host is.
+    profiles
+        .refuse_waiting_for_script(host)
+        .map_err(SkipReason::from)?;
     let mut work = HostWork::new(keys);
     work.profile = host
         .settings
@@ -2634,14 +2651,34 @@ fn enrich_runnable(
     Ok((work, definition.name.clone()))
 }
 
+/// Where `path` on this computer leads, links followed; why a job may not
+/// use it, if a link in the workspace folder `root` takes it out of there:
+/// whoever writes the workspace chooses where that link points, so nobody
+/// approved that place. A link that stays inside is followed, and so is one
+/// outside the workspace.
+fn led_by_links(path: &std::path::Path, root: &std::path::Path) -> Result<PathBuf, String> {
+    let here = std::env::current_dir().unwrap_or_default();
+    let real = real_path(path, &here);
+    let root = [real_path(root, &here)];
+    let in_workspace = |path: &std::path::Path| inside(&real_path(path, &here), &root).is_some();
+    if !in_workspace(&real) && path.ancestors().any(in_workspace) {
+        return Err(format!(
+            "a link in the workspace folder leads from there to {}: choose that place itself if you mean it",
+            real.display()
+        ));
+    }
+    Ok(real)
+}
+
 /// The local file `path` of a file job: its name and size, or why it
-/// cannot be sent.
-fn local_file(path: &str) -> Result<PlannedFile, PlanError> {
+/// cannot be sent. `root` is the workspace's folder.
+fn local_file(path: &str, root: &std::path::Path) -> Result<PlannedFile, PlanError> {
     let refused = |reason: String| PlanError::LocalFile {
         path: path.to_string(),
         reason,
     };
     let full = PathBuf::from(path);
+    let real = led_by_links(&full, root).map_err(refused)?;
     let metadata = std::fs::metadata(&full).map_err(|error| refused(error.to_string()))?;
     if !metadata.is_file() {
         return Err(refused("it is not a file".into()));
@@ -2654,6 +2691,7 @@ fn local_file(path: &str) -> Result<PlannedFile, PlanError> {
         name,
         size: metadata.len(),
         path: full,
+        real,
         modified: metadata.modified().ok(),
         sha256: None,
     })
@@ -2691,7 +2729,7 @@ fn fetch_runnable(
     host: &ResolvedHost,
     routes: &mut Routes,
     path: &str,
-    folder: &std::path::Path,
+    folder: &fetch::PlannedFolder,
 ) -> Result<(HostWork, String), SkipReason> {
     let id = &host.host.id;
     let profile = file_login(profiles, host, routes)?;
@@ -2714,7 +2752,8 @@ fn fetch_runnable(
     work.profile = Some(profile);
     work.fetch = Some(fetch::FetchWork {
         remote,
-        folder: folder.to_path_buf(),
+        folder: folder.path.clone(),
+        real: folder.real.clone(),
         dir: String::new(),
     });
     work.definition = definition;
@@ -2909,7 +2948,11 @@ fn script_profiles(workspace: &Workspace, hosts: &[PlannedHost]) -> Vec<String> 
         let Some(host) = workspace.resolve_host(&planned.id) else {
             continue;
         };
-        let chain = workspace.jump_chain(&host).unwrap_or_default();
+        // A serial console goes through none, so none was looked at.
+        let chain = match host.settings.protocol.value {
+            Protocol::Serial => Vec::new(),
+            _ => workspace.jump_chain(&host).unwrap_or_default(),
+        };
         for each in std::iter::once(&host).chain(chain.iter()) {
             if let Some(profile) = &each.settings.credential_profile {
                 if !profiles.contains(&profile.value) {

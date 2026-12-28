@@ -15,6 +15,7 @@ mod break_sequence;
 pub(crate) mod connection;
 mod encoding;
 mod forward;
+pub(crate) use forward::is_full;
 mod forward_connection;
 mod hop_channel;
 mod input;
@@ -364,7 +365,12 @@ impl SessionTarget {
         let (auth, jumps) = match self {
             Self::Ssh(target) => (Some(&mut target.auth), &mut target.jump_hosts),
             Self::Telnet(target) | Self::Raw(target) => (None, &mut target.jump_hosts),
-            Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => return Vec::new(),
+            // The device's own login is the system client's to ask for.
+            Self::SystemSsh(target) => match &mut target.host.jumps {
+                Some(jumps) => (None, &mut jumps.jump_hosts),
+                None => return Vec::new(),
+            },
+            Self::Serial(_) | Self::Local(_) => return Vec::new(),
         };
         auth.into_iter()
             .chain(jumps.iter_mut().map(|jump| &mut jump.auth))
@@ -2081,6 +2087,8 @@ struct Inner {
     multi_send: MultiSendSessions,
     /// The sessions snippet steps run on now (#111).
     step_runs: SessionSet,
+    /// Those with a script's text on their line.
+    script_lines: SessionSet,
     /// The connections to jump hosts its sessions share (#125).
     shared_jumps: SharedJumps,
     /// What the logins that nobody sits at ask before they send a stored
@@ -2334,6 +2342,7 @@ impl SessionManager {
                 group_line_pause: GROUP_LINE_PAUSE,
                 multi_send: MultiSendSessions::default(),
                 step_runs: SessionSet::default(),
+                script_lines: SessionSet::default(),
                 shared_jumps: SharedJumps::new(),
                 login_gate: LoginGate::new(LoginMethods::in_memory()),
                 serial_claims: Mutex::default(),
@@ -2438,6 +2447,13 @@ impl SessionManager {
     /// [`crate::steps::StepRuns`]): no anti-idle string is typed into one.
     pub fn step_run_sessions(&self) -> SessionSet {
         self.inner.step_runs.clone()
+    }
+
+    /// The sessions with text of a script's on their line, no Enter after it
+    /// yet (kept by [`crate::script_sessions::ScriptSessions`]): an anti-idle
+    /// string typed into one could run it, unseen.
+    pub(crate) fn script_line_sessions(&self) -> &SessionSet {
+        &self.inner.script_lines
     }
 
     /// The connections to jump hosts its sessions share (#125): give it to
@@ -3269,6 +3285,9 @@ impl SessionManager {
         let channel_x11 = entry.channel_agent;
         let multi_send = self.inner.multi_send.clone();
         let step_runs = self.inner.step_runs.clone();
+        let script_lines = self.inner.script_lines.clone();
+        // Of the connection before this one.
+        script_lines.remove(id);
         let moves: Arc<[crate::credentials::AddressChange]> = entry
             .origin
             .as_ref()
@@ -3331,6 +3350,7 @@ impl SessionManager {
                 id,
                 multi_send,
                 step_runs,
+                script_lines,
                 moves,
                 login_answers,
                 lock_gate,
@@ -3600,6 +3620,17 @@ impl SessionManager {
     /// differently) is written like this, and never begins or ends the
     /// group's line.
     pub fn write_to_sessions(&self, sessions: &[SessionId], bytes: &[u8]) -> Fanout {
+        self.write_unless(sessions, bytes, None)
+    }
+
+    /// [`Self::write_to_sessions`], what the device has not got yet dropped
+    /// once `withdrawn` turns true: it may wait behind a file transfer.
+    pub(crate) fn write_unless(
+        &self,
+        sessions: &[SessionId],
+        bytes: &[u8],
+        withdrawn: Option<watch::Receiver<bool>>,
+    ) -> Fanout {
         let open = self.inner.sessions();
         let mut fanout = Fanout::default();
         for &id in sessions {
@@ -3608,9 +3639,10 @@ impl SessionManager {
                 .filter(|session| session.connected.load(Ordering::Acquire));
             let input = session.map(|session| session.input.hold(bytes.to_vec()));
             let written = match (session, input) {
-                (Some(session), Some(Ok(input))) => {
-                    session.commands.send(Command::Write(input)).is_ok()
-                }
+                (Some(session), Some(Ok(input))) => session
+                    .commands
+                    .send(Command::Write(input.unless(withdrawn.clone())))
+                    .is_ok(),
                 (_, Some(Err(_))) => {
                     fanout.full.push(id);
                     false
@@ -4365,6 +4397,7 @@ struct Link {
     id: SessionId,
     multi_send: MultiSendSessions,
     step_runs: SessionSet,
+    script_lines: SessionSet,
     /// The hosts on the way at another address than their stored profile
     /// last logged in at (#93): a host-key question about one says so.
     moves: Arc<[crate::credentials::AddressChange]>,
@@ -4715,12 +4748,13 @@ impl Link {
     /// The anti-idle string to send the device now, as input in the
     /// device's encoding and counted against no queue; `None` while the
     /// session is in the multi-send group or snippet steps run on it
-    /// (#111), or waits for its log (#176). Asked right before the bytes are
-    /// written.
+    /// (#111), or a script's text stands on its line, or it waits for its log
+    /// (#176). Asked right before the bytes are written.
     fn anti_idle_input(&self, bytes: &[u8]) -> Option<Input> {
         let not_logged = |log: &RequiredLog| !log.is_there();
         if self.multi_send.contains(self.id)
             || self.step_runs.contains(self.id)
+            || self.script_lines.contains(self.id)
             || self.required_log.as_ref().is_some_and(not_logged)
         {
             return None;

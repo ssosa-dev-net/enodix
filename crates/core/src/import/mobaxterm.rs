@@ -36,6 +36,7 @@ use super::{cap_reason, read_capped, read_reason};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
 use crate::workspace::Settings;
+use crate::workspace::MOST_FOLDER_LEVELS;
 
 /// The largest file read, in bytes, and the most sessions kept.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -111,6 +112,8 @@ impl MobaXterm {
                         .split('\\')
                         .map(|name| name.trim().to_string())
                         .filter(|name| !name.is_empty())
+                        // One more than is read says that it is too deep.
+                        .take(MOST_FOLDER_LEVELS + 1)
                         .collect();
                 }
                 "ImgNum" => {}

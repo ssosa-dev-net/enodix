@@ -900,6 +900,22 @@ pub(super) fn refused_group(
     })
 }
 
+/// The names of a device's list, fit to be shown: the device was not
+/// identified when it sent them. A name is printable ASCII, 64 characters at
+/// most (RFC 4251), and no device has nearly this many.
+pub(super) fn readable_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    names
+        .map(|name| {
+            name.chars()
+                .filter(char::is_ascii_graphic)
+                .take(64)
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .take(256)
+        .collect()
+}
+
 /// The device's offer, read from the start of what it sent: its version
 /// line, then its key-exchange init. `None` if that is not all there.
 pub(super) fn parse_offer(bytes: &[u8]) -> Option<AlgorithmLists> {
@@ -913,13 +929,7 @@ pub(super) fn parse_offer(bytes: &[u8]) -> Option<AlgorithmLists> {
         let length = usize::try_from(u32::from_be_bytes(lists.get(..4)?.try_into().ok()?)).ok()?;
         let names = std::str::from_utf8(lists.get(4..4 + length)?).ok()?;
         lists = &lists[4 + length..];
-        Some(
-            names
-                .split(',')
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .collect(),
-        )
+        Some(readable_names(names.split(',')))
     };
     let key_exchange = next()?
         .into_iter()
@@ -971,6 +981,17 @@ mod tests {
                 assert!(!OUTDATED.iter().any(|each| each.name == name), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_devices_names_are_shown_without_what_is_no_name() {
+        let long = "x".repeat(1000);
+        let names = ["aes128-ctr", "\x1b[31mred\x07", "", "\u{202e}", &long];
+        assert_eq!(
+            readable_names(names.into_iter()),
+            ["aes128-ctr".to_owned(), "[31mred".into(), "x".repeat(64)]
+        );
+        assert_eq!(readable_names(["a"; 1000].into_iter()).len(), 256);
     }
 
     #[test]

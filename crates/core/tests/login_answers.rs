@@ -1071,6 +1071,116 @@ async fn a_stored_enable_secret_does_not_follow_a_moved_telnet_host() {
     assert!(lab.profiles().host_session(&r1, HostWay::Telnet).is_ok());
 }
 
+/// What waits before the telnet session to `r1.yaml` is opened.
+fn telnet_waits(lab: &Lab) -> Option<String> {
+    match lab
+        .profiles()
+        .host_session(&HostId::new("r1.yaml"), HostWay::Telnet)
+    {
+        Ok(_) => None,
+        Err(ProfileError::AddressChanged(changes)) => {
+            // The yes to what was shown lets it go on.
+            lab.profiles()
+                .accept_address(&changes.host, &changes.changes)
+                .unwrap();
+            assert!(lab
+                .profiles()
+                .host_session(&changes.host, HostWay::Telnet)
+                .is_ok());
+            Some(changes.changes[0].to_string())
+        }
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn enter_enable_turned_on_after_a_move_nobody_was_asked_about_waits() {
+    let answering = "platform: ios\nanswer_login: true\n";
+    let mut lab = Lab::new(&[("r1.yaml", telnet_host(2301, answering))]);
+    lab.profile_with(
+        "lab",
+        ProfileAuth::Agent {
+            key: None,
+            only_this_key: false,
+        },
+        Some(ENABLE_SECRET),
+    );
+    assert_eq!(telnet_waits(&lab), None);
+    // Where it was first: turning enable mode on asks nothing.
+    lab.rewrite("r1.yaml", &telnet_host(2301, ENABLE));
+    assert_eq!(telnet_waits(&lab), None);
+    lab.rewrite("r1.yaml", &telnet_host(2302, answering));
+    assert_eq!(telnet_waits(&lab), None);
+    assert_eq!(telnet_waits(&lab), None);
+    lab.rewrite("r1.yaml", &telnet_host(2302, ENABLE));
+    assert_eq!(
+        telnet_waits(&lab).as_deref(),
+        Some("r1 at 127.0.0.1 port 2302 was not confirmed when it moved there, as its login sent no secret then, and would now be sent one of the profile lab")
+    );
+}
+
+#[test]
+fn a_telnet_login_waits_when_its_jump_hosts_change() {
+    let jump = |address: &str| format!("address: {address}\ncredential_profile: key\n");
+    let mut lab = Lab::new(&[
+        ("r1.yaml", telnet_host(23, ANSWER)),
+        ("j1.yaml", jump("10.0.0.1")),
+        ("j2.yaml", jump("10.0.0.2")),
+    ]);
+    lab.profile_with(
+        "key",
+        ProfileAuth::Agent {
+            key: None,
+            only_this_key: false,
+        },
+        None,
+    );
+    let through = |jump: &str| telnet_host(23, &format!("{ANSWER}jump_host: {jump}\n"));
+    assert_eq!(telnet_waits(&lab), None);
+    lab.rewrite("r1.yaml", &through("j1.yaml"));
+    assert_eq!(
+        telnet_waits(&lab).as_deref(),
+        Some("r1 was 127.0.0.1 port 23 directly and is now 127.0.0.1 port 23 through the jump host 10.0.0.1")
+    );
+    lab.rewrite("r1.yaml", &through("j2.yaml"));
+    assert!(telnet_waits(&lab)
+        .unwrap()
+        .ends_with("the jump host 10.0.0.2"));
+    // The jump host itself moves; its own login, by a key, does not wait.
+    lab.rewrite("j2.yaml", &jump("10.0.0.3"));
+    assert!(telnet_waits(&lab).unwrap().contains("10.0.0.3"));
+    lab.rewrite("r1.yaml", &telnet_host(23, ANSWER));
+    assert!(telnet_waits(&lab).unwrap().ends_with("port 23 directly"));
+}
+
+#[test]
+fn a_telnet_place_kept_before_jump_hosts_were_recorded_asks_nothing_once() {
+    let jump = |address: &str| format!("address: {address}\n");
+    let mut lab = Lab::new(&[
+        (
+            "r1.yaml",
+            telnet_host(23, &format!("{ANSWER}jump_host: j1.yaml\n")),
+        ),
+        ("j1.yaml", jump("10.0.0.1")),
+    ]);
+    let data = TempDir::new().unwrap();
+    lab.places = LoginPlaces::in_data_folder(data.path());
+    let file = data.path().join("login-places.json");
+    let scope = lab.workspace.credential_scope();
+    fs::write(
+        &file,
+        format!(
+            r#"{{"noted": ["{scope}"], "hosts": [{{"workspace": "{scope}", "host": "r1.yaml",
+            "way": "telnet", "address": "127.0.0.1", "port": 23, "profile": "lab"}}]}}"#
+        ),
+    )
+    .unwrap();
+    assert_eq!(telnet_waits(&lab), None);
+    assert!(fs::read_to_string(&file).unwrap().contains("10.0.0.1"));
+    lab.rewrite("j1.yaml", &jump("10.0.0.2"));
+    assert!(telnet_waits(&lab).is_some());
+}
+
 #[tokio::test]
 async fn without_an_enable_secret_no_enable_is_sent() {
     let server = TestTelnetServer::start().await;

@@ -14,11 +14,15 @@
 //! is deleted (a new identifier is then given the next time it is opened).
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde_norway::{Mapping, Value};
 
-use super::{io_error, read_mapping, EditError, OpenError, Problem, Workspace};
+use super::{
+    io_error, read_mapping, there_unless_refused, EditError, OpenError, Problem, Workspace,
+};
+use crate::plain_file;
 
 /// The file at the workspace root that holds its identifier.
 pub const WORKSPACE_FILE: &str = "_workspace.yaml";
@@ -44,7 +48,7 @@ const HEADER: &str = "\
 /// a file that cannot be read or holds a bad identifier is a [`Problem`].
 pub(super) fn load_id(root: &Path, problems: &mut Vec<Problem>) -> Option<String> {
     let path = root.join(WORKSPACE_FILE);
-    if !path.is_file() {
+    if !there_unless_refused(&path) {
         return None;
     }
     match read_mapping(&path).and_then(|document| id_in(&document)) {
@@ -76,8 +80,10 @@ pub(crate) fn read_workspace_id(root: &Path) -> Result<Option<String>, String> {
     if !there(root)? {
         return Err("the folder is not there".into());
     }
-    if !there(&root.join(WORKSPACE_FILE))? {
-        return Ok(None);
+    match plain_file::metadata(&root.join(WORKSPACE_FILE)) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
     }
     read_mapping(&root.join(WORKSPACE_FILE)).and_then(|document| id_in(&document))
 }
@@ -151,7 +157,7 @@ impl Workspace {
     pub fn ensure_id(&mut self) -> Result<&str, EditError> {
         if self.id.is_none() {
             let path = self.root.join(WORKSPACE_FILE);
-            if path.exists() {
+            if there_unless_refused(&path) || path.exists() {
                 let document = read_mapping(&path).and_then(|document| {
                     id_in(&document)?;
                     Ok(document)
@@ -207,8 +213,13 @@ impl Workspace {
 fn write_new_id_file(root: &Path) -> std::io::Result<()> {
     let path = root.join(WORKSPACE_FILE);
     let temporary = root.join(format!(".{WORKSPACE_FILE}.tmp"));
-    fs::write(&temporary, format!("{HEADER}{ID}: {}\n", new_id()))
-        .and_then(|()| fs::rename(&temporary, &path))
+    let mut out = crate::private::temporary(&temporary)?;
+    out.write_all(format!("{HEADER}{ID}: {}\n", new_id()).as_bytes())
+        .and_then(|()| {
+            // Windows renames no file that is open.
+            drop(out);
+            fs::rename(&temporary, &path)
+        })
         .inspect_err(|_| {
             let _ = fs::remove_file(&temporary);
         })
