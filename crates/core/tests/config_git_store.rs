@@ -456,6 +456,8 @@ fn a_committed_link_to_another_repository_is_asked_about() {
     }
     assert_eq!(store.outer_repository(&mine), Ok(None));
 
+    #[cfg(not(unix))]
+    let _ = repo;
     #[cfg(unix)]
     {
         fs::remove_dir_all(&folder).unwrap();
