@@ -1312,15 +1312,17 @@ mod tests {
         assert_eq!(mode("r1.cfg"), 0o600);
     }
 
-    /// The file is far larger than the memory a test may take.
+    /// The file is far larger than the memory a test may take. On Windows it
+    /// takes its whole length on the disk.
     #[test]
     fn a_kept_file_of_another_length_is_not_read() {
         let folder = tempfile::TempDir::new().unwrap();
         let root = folder.path().canonicalize().unwrap();
         let held = open_folder_creating(&root, &[]).unwrap();
         let holds = |name: &str, bytes: &[u8]| plain_file_holds(&root, &held, name, bytes).unwrap();
+        let length = if cfg!(windows) { 1 << 32 } else { 1 << 40 };
         File::create(root.join("large.cfg"))
-            .and_then(|file| file.set_len(1 << 40))
+            .and_then(|file| file.set_len(length))
             .unwrap();
         assert!(!holds("large.cfg", b"hostname r1\n"));
         fs::write(root.join("r1.cfg"), "hostname r1\n").unwrap();

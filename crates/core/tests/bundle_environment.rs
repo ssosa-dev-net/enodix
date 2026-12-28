@@ -1,7 +1,9 @@
 //! Programs the app starts do not inherit what an AppImage's runtime set
 //! for the app (#114): with its `PYTHONHOME` and `PYTHONPATH` the system's
 //! Python could not even start ("No module named 'encodings'"), so the
-//! AppImage found no Python. A local shell gets none of it either.
+//! AppImage found no Python. A local shell gets none of it either. Only Linux
+//! has AppImages: on Windows an `APPDIR` is another program's, and what it
+//! holds is passed on as it is.
 //!
 //! A test binary of its own: it changes this process's environment, as
 //! the AppImage's runtime does before the app starts.
@@ -41,7 +43,7 @@ fn set_the_bundles_variables() {
     std::env::set_var("ENODIX_KEEP_ME", "kept");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_local_shell_started_from_an_appimage_gets_none_of_the_bundles_variables() {
     use enodix_core::session::{
@@ -76,11 +78,12 @@ async fn a_local_shell_started_from_an_appimage_gets_none_of_the_bundles_variabl
 }
 
 #[test]
-fn a_python_started_from_an_appimage_gets_none_of_the_bundles_variables() {
+fn a_python_gets_none_of_an_appimages_variables_and_keeps_another_programs() {
     started_from_an_appimage();
     let folder = TempDir::new().unwrap();
 
-    // It answers as Python only with none of the bundle in its environment.
+    // It answers as Python only with none of the bundle in its environment;
+    // on Windows, only with all of it.
     let answer = serde_json::json!({
         "probe": 1,
         "version": [3, 12, 0],
@@ -92,9 +95,8 @@ fn a_python_started_from_an_appimage_gets_none_of_the_bundles_variables() {
         folder.path(),
         "python3",
         &format!(
-            "if defined PYTHONHOME (echo leaked PYTHONHOME & exit /b 1)\r\n\
-             if defined PYTHONPATH (echo leaked PYTHONPATH & exit /b 1)\r\n\
-             if not \"%LD_LIBRARY_PATH%\"==\"/opt/keep\" (echo LD_LIBRARY_PATH=%LD_LIBRARY_PATH% & exit /b 1)\r\n\
+            "if not defined PYTHONHOME (echo lost PYTHONHOME & exit /b 1)\r\n\
+             if not defined PYTHONPATH (echo lost PYTHONPATH & exit /b 1)\r\n\
              if not \"%ENODIX_KEEP_ME%\"==\"kept\" (echo lost ENODIX_KEEP_ME & exit /b 1)\r\n\
              echo {answer}"
         ),
