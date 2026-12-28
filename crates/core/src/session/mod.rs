@@ -4748,8 +4748,10 @@ impl Link {
     }
 
     /// `answer` as input in the device's encoding, counted against no
-    /// queue; wiped when dropped, as the writers wipe what they wrote.
+    /// queue; wiped when dropped, as the writers wipe what they wrote. Its
+    /// Enter ends whatever a script left on the line.
     fn login_input(&self, answer: &login_answer::Answer) -> zeroize::Zeroizing<Vec<u8>> {
+        self.script_lines.remove(self.id);
         zeroize::Zeroizing::new(self.encoding.encode(&answer.text))
     }
 

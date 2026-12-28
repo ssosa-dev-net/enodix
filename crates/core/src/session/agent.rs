@@ -395,16 +395,18 @@ pub(super) async fn connect_stream(
     }
     let mut problems = Vec::new();
     for endpoint in endpoints {
+        let connect = async || match &endpoint {
+            Endpoint::Socket(path) => connect_socket(path).await,
+            Endpoint::Pageant => connect_pageant().await,
+        };
         let bound = async {
-            let mut client = match &endpoint {
-                Endpoint::Socket(path) => connect_socket(path).await?,
-                Endpoint::Pageant => connect_pageant().await?,
-            };
+            let mut client = connect().await?;
+            // An agent that knows nothing of servers has no key that is for
+            // some of them only. It says no, or hangs up, as the one of older
+            // Windows may.
             match client.bind_session(binding, true).await {
-                // An agent that knows nothing of servers says no, and has no
-                // key that is for some of them only.
                 Ok(()) | Err(russh::keys::Error::AgentFailure) => Ok(client.into_inner()),
-                Err(error) => Err(error),
+                Err(_) => connect().await.map(|client| client.into_inner()),
             }
         };
         match tokio::time::timeout(FORWARD_LIST_TIMEOUT, bound).await {

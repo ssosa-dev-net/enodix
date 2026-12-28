@@ -35,8 +35,9 @@ Security
 - An import or sync writes no hosts into a folder that is a link, a saved file
   job does not follow a link that leads out of the workspace, and fetched
   files go only to the folder shown when the job was planned [732].
-- A scheduled file job puts only the reviewed content in place, also if the
-  file changes while it is sent [732].
+- A scheduled file job reads the file again right before it goes over one on a
+  device, and checks a copy sent over SFTP again before it takes its place, so
+  that only the reviewed content is put there [732].
 - Reviewing a schedule shows every line each host will be sent, and the file a
   file job moves; the lines of a job and the plan of `enodix-cli` write out
   control characters and invisible ones [732].

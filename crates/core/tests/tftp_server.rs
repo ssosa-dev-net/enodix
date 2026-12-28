@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use enodix_core::serve::tftp::{
     TftpEnd, TftpOperation, TftpOptions, TftpOutcome, TftpServer, TftpStatus, FIRST_ANSWER_WAIT,
-    MAX_TRANSFERS, MAX_TRANSFERS_PER_ADDRESS, REQUESTS_PER_ADDRESS,
+    MAX_TRANSFERS_PER_ADDRESS, REQUESTS_PER_ADDRESS,
 };
 use enodix_core::serve::{address_facing, machine_addresses, Peers};
 use enodix_core::session::{
@@ -884,7 +884,7 @@ async fn forged_requests_leave_the_real_device_served() {
         .log
         .iter()
         .filter(|entry| {
-            matches!(&entry.outcome, TftpOutcome::Failed { reason, .. } if reason.contains("replaced"))
+            matches!(&entry.outcome, TftpOutcome::Failed { reason, .. } if reason.contains("took its place"))
         })
         .count();
     assert_eq!(replaced, forged.len());
@@ -899,6 +899,7 @@ async fn forged_requests_leave_the_real_device_served() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn unanswered_requests_from_many_addresses_leave_the_device_served() {
+    use enodix_core::serve::tftp::MAX_TRANSFERS;
     let folder = folder();
     fs::write(folder.served.join("image.bin"), content(4096)).unwrap();
     let server = start(options(&folder, Peers::Any)).await;

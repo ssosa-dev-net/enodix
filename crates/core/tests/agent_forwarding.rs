@@ -147,6 +147,44 @@ async fn a_forwarded_connection_is_bound_to_its_server_first() {
     assert_eq!(first[before].last(), Some(&1), "it is a forwarded one");
 }
 
+/// An agent that hangs up when told of the server, as one that does not know
+/// the request may, is still reached.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_that_hangs_up_on_being_told_the_server_is_forwarded() {
+    let server = TestSshServer::start().await;
+    let agent = TestAgent::start(&[server.client_key().clone()]).await;
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("agent");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let behind = agent.path().to_path_buf();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut agent = tokio::net::UnixStream::connect(&behind).await.unwrap();
+            tokio::spawn(async move {
+                let mut start = [0; 5];
+                client.read_exact(&mut start).await.unwrap();
+                if start[4] == 27 {
+                    return;
+                }
+                agent.write_all(&start).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut agent).await;
+            });
+        }
+    });
+    let manager = support::manager();
+    let target = SshTarget {
+        username: USERNAME.into(),
+        auth: SshAuth::Agent(SshAgent::At(path)),
+        agent_forwarding: true,
+        ..server.target()
+    };
+    let (id, mut events) = connected_to(&manager, target).await;
+    manager.write(id, b"agent\r".to_vec()).unwrap();
+    output_ending_with(&mut events, format!("{AGENT_KEYS}1\r\n").as_bytes()).await;
+}
+
 /// A device gets so many connections to the agent at once; when one ends,
 /// there is room again.
 #[tokio::test]

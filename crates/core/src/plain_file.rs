@@ -76,18 +76,15 @@ pub(crate) fn refuse_shares(path: &Path) -> io::Result<()> {
     // In full, as a `..` in the link counts from where the folder really is.
     let folder = crate::app_state::resolved_path(path.parent().unwrap_or(Path::new("")));
     match path.file_name() {
-        Some(name) if leads_to_share(folder, Path::new(name)) => Err(on_a_share()),
-        _ => Ok(()),
+        Some(name) => follow(folder, Path::new(name)),
+        None => Ok(()),
     }
 }
 
 /// [`refuse_shares`] for a full path that somebody else wrote: any folder on
 /// the way may be the link.
 pub(crate) fn refuse_shares_on_the_way(path: &Path) -> io::Result<()> {
-    if leads_to_share(PathBuf::new(), path) {
-        return Err(on_a_share());
-    }
-    Ok(())
+    follow(PathBuf::new(), path)
 }
 
 fn on_a_share() -> io::Error {
@@ -97,10 +94,10 @@ fn on_a_share() -> io::Error {
     )
 }
 
-/// Whether following `path` from the folder `at` meets a link to a network
+/// Fails if following `path` from the folder `at` meets a link to a network
 /// share. Each part is looked at only once the parts before it are known to
 /// lead to none.
-fn leads_to_share(mut at: PathBuf, path: &Path) -> bool {
+fn follow(mut at: PathBuf, path: &Path) -> io::Result<()> {
     let parts = |path: &Path| -> Vec<PathBuf> {
         path.components()
             .rev()
@@ -130,15 +127,16 @@ fn leads_to_share(mut at: PathBuf, path: &Path) -> bool {
             continue;
         };
         if links > MOST_LINKS {
-            return true;
+            let why = format!("more than {MOST_LINKS} links lead to it, or they lead in a circle");
+            return Err(io::Error::other(why));
         }
         if is_share(&target) && !same_volume(&target, &at) {
-            return true;
+            return Err(on_a_share());
         }
         at.pop();
         rest.extend(parts(&target));
     }
-    false
+    Ok(())
 }
 
 /// Whether `path` is, by its text and its drive's kind, on a network share or

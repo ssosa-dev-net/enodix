@@ -177,6 +177,7 @@
   async function review() {
     busy = true;
     formError = null;
+    sentOpen = {};
     try {
       plan = await planSchedule(
         workspace,
@@ -289,7 +290,7 @@
 
   /** The groups of [`sent`] the user opened or closed. Only what is open is
    * drawn: thousands of hosts can each have lines of their own. */
-  const sentOpen = $state<Record<string, boolean>>({});
+  let sentOpen = $state<Record<string, boolean>>({});
   const isOpen = (host: PlannedHost) => sentOpen[host.id] ?? sent.length <= 20;
 </script>
 

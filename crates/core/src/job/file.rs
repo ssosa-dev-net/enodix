@@ -634,7 +634,8 @@ impl Sender {
         let remote = remote(host);
         // SCP, and SFTP where the device cannot rename, write over the file
         // there as they go, so a pinned file is read again whole; a copy
-        // beside it is compared before it takes its place. A file gone is the engine's to say (it names the file).
+        // beside it is compared before it takes its place. A file gone is the
+        // engine's to say (it names the file).
         let whole = self.file.sha256.is_some()
             && (self.overwrite || ready.link.protocol() == Protocol::Scp);
         let file = self.file.clone();

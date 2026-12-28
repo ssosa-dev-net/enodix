@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use enodix_core::approvals::Approvals;
 use enodix_core::credentials::{AgentAccess, JobGrant};
 use enodix_core::layout::InputOrigin;
 use enodix_core::paste::{PasteRules, PasteSafety, SessionNow};
@@ -127,7 +128,10 @@ impl Lab {
     fn new() -> Self {
         let temp = TempDir::new().unwrap();
         let root = temp.path().join("ws");
-        let manager = SessionManager::new(known_hosts());
+        // The text one test's anti-idle types.
+        let approvals = Approvals::in_memory();
+        approvals.approve_anti_idle_text("Q").unwrap();
+        let manager = SessionManager::new(known_hosts()).with_approvals(approvals);
         let records = Arc::new(SessionRecords::new());
         let host = Arc::new(Host {
             manager: manager.clone(),
@@ -332,14 +336,14 @@ async fn a_line_left_on_a_console_is_still_there_after_a_reconnect() {
     let target = TelnetTarget {
         anti_idle: Some(AntiIdle {
             every: Duration::from_millis(100),
-            send: Some(AntiIdleText::new("\r")),
+            send: Some(AntiIdleText::new("Q")),
         }),
         ..server.target()
     };
     let (id, mut events) = lab.manager.open(SessionTarget::Telnet(target), SIZE);
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
-    consume(events);
+    let shown = consume(events);
     let record = SessionRecord {
         host: Some(HostId::new("r1.yaml")),
         workspace: Some(lab.root.clone()),
@@ -348,7 +352,7 @@ async fn a_line_left_on_a_console_is_still_there_after_a_reconnect() {
     lab.records.record(id, record);
     let (_grant, run) = lab.run();
     lab.granted(&run, &["r1"]).await;
-    while server.lines().is_empty() {
+    while !shown.text().contains('Q') {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     lab.scripts.send(&run, id, "relo", false).await.unwrap();
@@ -362,10 +366,9 @@ async fn a_line_left_on_a_console_is_still_there_after_a_reconnect() {
     };
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
-    consume(events);
-    let entered = server.lines().len();
+    let shown = consume(events);
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(server.lines().len(), entered, "nothing enters that line");
+    assert!(!shown.text().contains('Q'), "{}", shown.text());
     let (_grant, later) = lab.run();
     lab.granted(&later, &["r1"]).await;
     let scripts = lab.scripts.clone();
