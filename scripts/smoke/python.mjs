@@ -415,6 +415,8 @@ export async function scriptDrivesASession({
     await until("the Jobs folder in the tree", () => exists(folderRow));
     await expandFolder(evaluate, folderRow);
     await until("session-telnet in the tree", () => exists(hostRow));
+    // The script would be handed its folder's login: that waits for a yes.
+    await sendWaitingLogins(evaluate, "session-telnet");
     await clickOn(hostRow);
     await showDetails(evaluate);
     await until("session-telnet's way in", () =>
