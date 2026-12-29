@@ -259,8 +259,14 @@ async fn a_link_cut_mid_command_ends_the_session_as_lost_after_what_had_arrived(
     let (rest, reason) = output_until_closed(&mut events, NOTICED).await;
 
     assert_eq!(reason, CloseReason::ConnectionLost);
-    // What arrived is the start of the listing, in order.
-    let listing = [b"lines 200000\r\n".as_slice(), &numbered_lines(200_000)].concat();
+    // What arrived is the start of the listing, in order. On a busy computer
+    // all of it can be on its way before the cut, with the prompt after it.
+    let listing = [
+        b"lines 200000\r\n".as_slice(),
+        &numbered_lines(200_000),
+        PROMPT,
+    ]
+    .concat();
     let received = [start, rest].concat();
     assert!(
         listing.starts_with(&received),
