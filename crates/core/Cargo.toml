@@ -117,12 +117,12 @@ libc = "0.2"
 # with a prompt that has no timeout and holds a lock meanwhile, which the
 # app must never do. Pure Rust (zbus, and the RustCrypto ciphers of its
 # session): nothing of the desktop is needed to build it. zbus for a
-# connection whose calls time out, 6.9 at least (RUSTSEC-2026-0724), and the
+# connection whose calls time out, 6.10 at least (RUSTSEC-2026-0740), and the
 # runtime it uses, for calls that wait: the version zbus takes.
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "6", features = ["crypto-rust"] }
-zbus = { version = "6.9", default-features = false, features = ["default-rt", "proxy"] }
-zruntime = { version = "0.2.5", default-features = false, features = ["helper"] }
+zbus = { version = "6.10", default-features = false, features = ["default-rt", "proxy"] }
+zruntime = { version = "0.3", default-features = false, features = ["helper"] }
 
 [features]
 # Builds the credential agent's escape tests (`tests/credential_agent_escapes.rs`),
