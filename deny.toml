@@ -42,13 +42,6 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; zbus 5 comes with tauri-plugin-opener" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; zbus 5 comes with tauri-plugin-opener" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; zbus 5 comes with tauri-plugin-opener" },
-  # zbus before 6.9: one message with an unknown header field cuts the program
-  # off from D-Bus. The plugin uses its zbus 5 only to show a file in the file
-  # manager (`reveal_items_in_dir`), which enodix never calls and does not
-  # allow its windows to. This covers every zbus in the tree, so enodix's own
-  # must stay at 6.9 or later (`crates/core/Cargo.toml`, `src-tauri/Cargo.toml`).
-  # Goes with the three above.
-  { id = "RUSTSEC-2026-0724", reason = "fixed in zbus 6.9, which enodix itself uses; zbus 5 comes with tauri-plugin-opener, whose D-Bus code enodix never runs" },
 ]
 
 [licenses]
