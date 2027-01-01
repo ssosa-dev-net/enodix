@@ -7,7 +7,7 @@ workspace, add a host and connect, in about ten minutes.
 
 | Guide                                         | What it covers                                                                  |
 | --------------------------------------------- | ------------------------------------------------------------------------------- |
-| [Install, update and uninstall](guide/install.md) | Installers, checksums, SmartScreen, updates, silent installs, removing everything |
+| [Install, update and uninstall](guide/install.md) | WinGet, installers, checksums, SmartScreen, updates, silent installs, removing everything |
 | [The inventory](guide/inventory.md)           | Workspace folders, host files, inherited settings, tags, filters, platforms    |
 | [Coming from another client](guide/coming-from-another-client.md) | What SecureCRT, MobaXterm, PuTTY and Termius have that enodix does not |
 | [Sessions](guide/sessions.md)                 | SSH, telnet and serial, tabs and split panes, jump hosts, logs, highlighting   |

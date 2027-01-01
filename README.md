@@ -134,6 +134,18 @@ NAPALM, for you to review. Python is optional.
 
 ## Install
 
+On Windows, enodix 0.10.1 was the first version accepted into the
+[WinGet community repository](https://github.com/microsoft/winget-pkgs/pull/487613).
+Once the package is visible in the WinGet source, install it from PowerShell:
+
+```powershell
+winget install --id ssosa-dev-net.enodix --exact --source winget
+```
+
+If WinGet cannot find it, refresh the source with
+`winget source update --name winget` and try again, or download the installer
+from GitHub. The portable copy and Linux packages are downloads as before.
+
 | You have                   | Download                                                                     |
 | -------------------------- | ---------------------------------------------------------------------------- |
 | Windows 10 or 11 (64-bit)  | `enodix_<version>_x64-setup.exe`: installs for your user, no admin rights    |
@@ -142,7 +154,7 @@ NAPALM, for you to review. Python is optional.
 | Linux (x86_64)             | `.deb`, `.rpm` or `.AppImage`: supported, see [Linux](docs/guide/linux.md)   |
 | Linux on ARM64             | `_arm64.deb`, `.aarch64.rpm` or `_aarch64.AppImage`                          |
 
-Get them from the [latest release](https://github.com/ssosa-dev-net/enodix/releases/latest).
+Get the files from the [latest release](https://github.com/ssosa-dev-net/enodix/releases/latest).
 Releases are not code-signed yet, so Windows SmartScreen may warn the first
 time: check the download against `SHA256SUMS.txt`, then choose **More info**,
 **Run anyway**. The app checks for updates at start and installs one only
