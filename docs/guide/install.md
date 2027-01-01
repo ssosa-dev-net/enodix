@@ -2,7 +2,9 @@
 
 How to get enodix onto a computer, check what you downloaded, keep it up to
 date and take it off again, including the switches an IT team needs for a
-silent install. Download the files from the repository's **Releases** page.
+silent install. On Windows you can use WinGet once the package is visible
+in its source, or download the files from the repository's
+[Releases page](https://github.com/ssosa-dev-net/enodix/releases/latest).
 
 ## What to download
 
@@ -110,6 +112,33 @@ ARM64 Python the setup says so before it installs anything. An x64
 Python 3.10 still works (it runs under emulation, with x64 builds), and so
 does an interpreter of your own, into which the app installs nothing.
 Everywhere else, Python 3.10 or newer is enough.
+
+### Install with WinGet
+
+The first enodix version accepted into the WinGet community repository was
+0.10.1 ([the merged submission](https://github.com/microsoft/winget-pkgs/pull/487613)).
+In PowerShell, check that the package is available, then install it:
+
+```powershell
+winget show --id ssosa-dev-net.enodix --exact --source winget
+winget install --id ssosa-dev-net.enodix --exact --source winget
+```
+
+WinGet selects the applicable x64 or ARM64 installer and checks its SHA-256
+against the package manifest. It uses the same per-user installer as the
+GitHub release, not the portable copy. The installer is not Authenticode-signed:
+the SmartScreen warning and any organisation policy still apply. WinGet
+acceptance is not a Microsoft Store listing or a code signature.
+
+If the package is not found, refresh the source:
+
+```powershell
+winget source update --name winget
+```
+
+Then try `winget show` again. Publishing a merged manifest to the WinGet
+catalog can take time; if it is still missing, or a newer release is not
+listed yet, use the GitHub release installer instead.
 
 ### "Windows protected your PC" (SmartScreen)
 
@@ -227,6 +256,16 @@ Updates are signed: the app installs only a download signed with the
 project's release key, or with its spare key if your version knows one (kept
 for the day the release key is lost).
 
+If you prefer to update the installed Windows app with WinGet, run:
+
+```powershell
+winget upgrade --id ssosa-dev-net.enodix --exact --source winget
+```
+
+That uses the installer for the latest version in the WinGet source, which
+may be behind the GitHub release. The app's own update check still works
+as described above.
+
 ### Turn the update check off
 
 Open **Settings** (the gear at the foot of the rail, or Ctrl+,) and clear
@@ -290,6 +329,13 @@ starts. An update keeps them as they are, and so does the uninstall the
 installer runs when you upgrade with **Uninstall before installing**.
 On Linux the package manager removes it ([enodix on Linux](linux.md),
 "Remove it").
+
+When WinGet can identify your installed copy, you can also uninstall it
+from PowerShell:
+
+```powershell
+winget uninstall --id ssosa-dev-net.enodix --exact --source winget
+```
 
 Your data stays, so a later install finds it again, unless you tick
 **Also delete settings, saved logins and the vault, ...** on the uninstall

@@ -605,18 +605,39 @@ the `v`. Each part can be left out. Running it again is safe: PyPI skips a
 version it already has, and Komac stops if a pull request for the version
 is open.
 
-Until the package is in winget (its first version accepted, see below) the
-winget job looks for `manifests/s/ssosa-dev-net/enodix/` in
-`microsoft/winget-pkgs`, finds nothing and ends green with a notice (and the
-same text in the run's summary), without Komac. It takes that 404 as "not
-there yet" only after the same path rule finds
+The first enodix package, 0.10.1, was accepted into the community repository
+on 31 December 2026
+([microsoft/winget-pkgs#487613](https://github.com/microsoft/winget-pkgs/pull/487613)).
+Its default-locale manifest includes the product's public privacy URL,
+`https://github.com/ssosa-dev-net/enodix/blob/main/docs/trust.md`.
+
+The winget job still has its pre-acceptance check: it looks for
+`manifests/s/ssosa-dev-net/enodix/` in `microsoft/winget-pkgs`. If it finds
+nothing it ends green with a notice (and the same text in the run's
+summary), without Komac. It takes that 404 as "not there yet" only after
+the same path rule finds
 `manifests/m/Microsoft/WindowsTerminal/`: if the rule or the repository
 changed, or GitHub refuses that check (a 403 or a rate limit), the job
 fails instead of staying green for ever. Any other answer from GitHub fails
 it too, and so does no answer: each request waits at most 30 seconds and is
-tried three times in all, with a short pause between tries. Once the first version is accepted, run Distribute again for each
-version that was missed (winget only). Nothing the user reads (README,
-`docs/guide/install.md`) may tell people to install with winget before that.
+tried three times in all, with a short pause between tries. With the first
+manifest merged, future versions can use the Komac update path. Removing the
+now-unneeded green-on-missing-package branch is tracked in
+[#364](https://github.com/ssosa-dev-net/enodix/issues/364); it has not been
+removed yet.
+
+Merging a pull request and publishing it to the WinGet source are separate
+steps. After each merge, look for the publication confirmation on the pull
+request, or refresh the source and check the version from Windows (here,
+0.10.1):
+
+```powershell
+winget source update --name winget
+winget show --id ssosa-dev-net.enodix --exact --source winget --version 0.10.1
+```
+
+Do not claim catalog availability until publishing is confirmed. If a
+release has not reached the catalog, the GitHub release remains available.
 
 PyPI refuses a wheel whose metadata it does not accept, most often a
 classifier not on <https://pypi.org/classifiers/> (`scripts/build-wheel.mjs`
@@ -630,14 +651,14 @@ not on PyPI.
   owner `ssosa-dev-net`, repository `enodix`, workflow `distribute.yml`,
   environment `pypi`. The first upload creates the project. Until then the
   name is not reserved: someone else could still register it.
-- **winget**: the first version is submitted by hand (Komac can only
-  update a package that is already there): a pull request on
-  `microsoft/winget-pkgs` with the three manifests of
+- **winget**: the first version was submitted by hand (Komac can only
+  update a package that is already there) through the pull request linked
+  above, with three manifests under
   `manifests/s/ssosa-dev-net/enodix/<version>/`, from a fork of that
-  repository under your account, which Komac then reuses. On the first pull
-  request, Microsoft's bot asks you to accept its contributor licence
-  agreement. Then a classic personal access token of the same account with
-  the `public_repo` scope only, as the secret `WINGET_TOKEN` of the
+  repository under the maintainer's account, which Komac reuses.
+  Microsoft's contributor licence agreement was accepted for that
+  submission. The workflow needs a classic personal access token of the
+  same account with the `public_repo` scope only, as the secret `WINGET_TOKEN` of the
   `winget` environment. It can push to every public repository of the
   account, enodix included: give it an expiry date, and replace it when it
   expires (the winget job then fails with a 401).
