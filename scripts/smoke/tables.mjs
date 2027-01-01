@@ -15,7 +15,7 @@ import {
   closeTabOf,
   fail,
   mouseClick,
-  sendWaitingLogins,
+  sendWaitingProfile,
   showDetails,
   showSideView,
   until,
@@ -74,7 +74,11 @@ export async function resultTables({ evaluate, screenshot, step }) {
   try {
     await showSideView(evaluate, "hosts");
     await until("the Tables folder in the tree", () => exists(folderRow));
-    await sendWaitingLogins(evaluate, "the Tables hosts");
+    await sendWaitingProfile(evaluate, "jobs-login", [
+      "Tables/tbl-r1.yaml",
+      "Tables/tbl-r2.yaml",
+      "Tables/tbl-r3.yaml",
+    ]);
     await showSideView(evaluate, "snippets");
     await until("the snippet for the table", () =>
       exists('[data-snippet="Table check"]'),
