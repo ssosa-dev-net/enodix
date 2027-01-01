@@ -8,9 +8,11 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { JSDOM } from "jsdom";
 import ts from "typescript";
 
 import { AREAS } from "./areas.mjs";
+import { sendWaitingLogins, sendWaitingProfile } from "./helpers.mjs";
 import { groupsOf, planned } from "./plan.mjs";
 import { stateIndex } from "./start.mjs";
 
@@ -98,6 +100,152 @@ test("no file of the smoke test uses a name it does not have", () => {
         `${file.fileName}:${file.getLineAndCharacterOfPosition(start).line + 1}: ${ts.flattenDiagnosticMessageText(messageText, " ")}`,
     );
   assert.deepEqual(wrong, []);
+});
+
+// A stand-in for the real notice and shell around a reload/approval. The
+// DOM stays folded and stale after the yes until the next refresh; when the
+// test tries to reach that old Review button, it disappears. Mouse geometry
+// is stubbed, but the helper still drives real DOM controls.
+function waitingNotice(hosts, initiallyReady, otherProfile = false) {
+  const dom = new JSDOM("", { runScripts: "outside-only" });
+  const { window } = dom;
+  const { document } = window;
+  const clicks = [];
+  const checked = [];
+  let ready = initiallyReady;
+  let approved = false;
+  let hit;
+  let stale = false;
+  let approvalVisible = false;
+
+  const show = (open = false) => {
+    const shown = ready ? hosts : hosts.slice(0, 1);
+    document.body.innerHTML = `<aside data-logins-waiting>
+      <p class="title">${shown.length + Number(otherProfile)} stored logins wait for your yes</p>
+      <button data-logins-waiting-action="review" aria-expanded="${open}">Review</button>
+      ${
+        open
+          ? `<section data-logins-waiting-profile="jobs-login"><details>
+        <summary>Profile</summary><ul>${shown.map((host) => `<li data-logins-waiting-change="${host}"></li>`).join("")}</ul>
+      </details><button data-logins-waiting-accept disabled>Send</button></section>`
+          : ""
+      }
+      ${
+        open && otherProfile
+          ? `<section data-logins-waiting-profile="another-profile"><details>
+        <summary>Another profile</summary><ul><li data-logins-waiting-change="other/r1.yaml"></li></ul>
+      </details><button data-logins-waiting-accept>Send</button></section>`
+          : ""
+      }
+    </aside>`;
+    document.querySelector("button").onclick = () => {
+      clicks.push("review");
+      show(true);
+    };
+    if (open) {
+      document.querySelector("summary").onclick = () => {
+        clicks.push("open");
+        document.querySelector("[data-logins-waiting-accept]").disabled = false;
+      };
+      document.querySelector("[data-logins-waiting-accept]").onclick = () => {
+        clicks.push("accept");
+        approved = true;
+        stale = true;
+        show();
+      };
+      if (otherProfile) {
+        document.querySelector(
+          '[data-logins-waiting-profile="another-profile"] button',
+        ).onclick = () => {
+          clicks.push("unrelated accept");
+        };
+      }
+      // Existing tests only exercise the intended profile, and its button
+      // remains the first approval control.
+    }
+  };
+  show();
+  window.HTMLElement.prototype.scrollIntoView = function () {
+    // An IPC refresh drops the old card while a second review click is
+    // about to be located, as the failure's missing control describes.
+    if (stale && this.matches("[data-logins-waiting-action=review]")) {
+      document.body.innerHTML = "";
+    }
+    hit = this;
+  };
+  window.HTMLElement.prototype.getBoundingClientRect = () => ({
+    x: 10,
+    y: 10,
+    left: 10,
+    top: 10,
+    right: 30,
+    bottom: 30,
+  });
+  document.elementFromPoint = () => hit;
+  window.__TAURI_INTERNALS__ = {
+    invoke(command, args) {
+      if (command === "logins_waiting") {
+        const waiting = (ready ? hosts : hosts.slice(0, 1)).map((host) => ({
+          host,
+          profile: "jobs-login",
+        }));
+        if (otherProfile)
+          waiting.push({ host: "other/r1.yaml", profile: "another-profile" });
+        if (!ready) {
+          ready = true;
+          show();
+        }
+        return waiting;
+      }
+      if (command === "workspace_current") return { root: "workspace" };
+      assert.equal(command, "host_login");
+      checked.push(args.id);
+      // The first post-click read still says the approval is pending.
+      // The helper must wait until the real ready response for every host.
+      const visible = approved && approvalVisible;
+      approvalVisible = approved;
+      return visible
+        ? { kind: "profile", profile: "jobs-login" }
+        : { kind: "moved" };
+    },
+  };
+  const evaluate = async (expression) => window.eval(expression);
+  evaluate.devtools = {
+    async send(method, { expression, type }) {
+      if (method === "Runtime.evaluate")
+        return { result: { value: await evaluate(expression) } };
+      if (type === "mouseReleased") hit.click();
+    },
+  };
+  return { evaluate, clicks, checked, close: () => dom.window.close() };
+}
+
+test("the table fixture waits for every new login and does not review a stale card after its yes", async () => {
+  const hosts = [
+    "Tables/tbl-r1.yaml",
+    "Tables/tbl-r2.yaml",
+    "Tables/tbl-r3.yaml",
+  ];
+  const old = waitingNotice(hosts, true);
+  try {
+    // The previous helper tries to click the folded but stale notice again.
+    await assert.rejects(
+      sendWaitingLogins(old.evaluate, "the Tables hosts"),
+      /review.*not on screen/,
+    );
+    assert.deepEqual(old.clicks, ["review", "open", "accept"]);
+  } finally {
+    old.close();
+  }
+
+  const fixture = waitingNotice(hosts, false, true);
+  try {
+    await sendWaitingProfile(fixture.evaluate, "jobs-login", hosts);
+    assert.deepEqual(fixture.clicks, ["review", "open", "accept"]);
+    assert.deepEqual(fixture.checked, [hosts[0], ...hosts]);
+  } finally {
+    fixture.close();
+  }
 });
 
 /** Whether `position` is in an import (of node:fs and the like). */

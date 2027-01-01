@@ -1297,6 +1297,68 @@ export async function sendWaitingLogins(evaluate, what) {
   }
 }
 
+/**
+ * Approves the known new hosts of one profile, through the bottom notice.
+ * The tree can show a new folder before all its files have been read, and
+ * the notice refreshes asynchronously after a reload or a yes. In a test
+ * that knows exactly what it added, wait for that state rather than for
+ * any notice, and finish when the shell can actually use those logins.
+ */
+export async function sendWaitingProfile(evaluate, profile, hosts) {
+  const json = (value) => JSON.stringify(value);
+  const card = "[data-logins-waiting]";
+  const review = `${card} [data-logins-waiting-action=review]`;
+  const group = `${card} [data-logins-waiting-profile=${json(profile)}]`;
+  const accept = `${group} [data-logins-waiting-accept]`;
+  const expected = [...hosts].sort();
+  const same = (ids) => json([...ids].sort()) === json(expected);
+  const listed = () =>
+    evaluate(
+      `[...document.querySelectorAll(${json(group + " [data-logins-waiting-change]")})].map((host) => host.dataset.loginsWaitingChange)`,
+    );
+  await until(
+    `all the new ${profile} logins waiting and the notice refreshed`,
+    async () => {
+      const waiting = await invokeShell(evaluate, "logins_waiting");
+      const ofProfile = waiting.filter((change) => change.profile === profile);
+      if (!same(ofProfile.map((change) => change.host))) return false;
+      return evaluate(`(() => {
+      const card = document.querySelector(${json(card)});
+      const review = document.querySelector(${json(review)});
+      return !!review && review.getAttribute("aria-expanded") === "false" &&
+        parseInt(card.querySelector(".title")?.textContent ?? "", 10) === ${waiting.length};
+    })()`);
+    },
+  );
+
+  await mouseClick(evaluate, review);
+  await until(`the exact ${profile} list`, async () => same(await listed()));
+  await mouseClick(evaluate, `${group} summary`);
+  await until(
+    `the exact opened ${profile} list ready to send`,
+    async () =>
+      same(await listed()) &&
+      evaluate(`document.querySelector(${json(accept)})?.disabled === false`),
+  );
+  await mouseClick(evaluate, accept);
+
+  // The notice may fold while another refresh is in flight. Don't try to
+  // review it again: the intended approval is done only when every new
+  // host can use the stored profile, not when a button has disappeared.
+  const workspace = await openRoot(evaluate);
+  await until(`all the new ${profile} logins approved`, async () => {
+    for (const id of expected) {
+      const login = await invokeShell(evaluate, "host_login", {
+        workspace,
+        id,
+        protocol: null,
+      });
+      if (login?.kind !== "profile" || login.profile !== profile) return false;
+    }
+    return true;
+  });
+}
+
 /** Clicks `selector` with the mouse if it is on the page. */
 export async function mouseClickIfThere(evaluate, selector) {
   if (await evaluate(`!!document.querySelector(${JSON.stringify(selector)})`))
