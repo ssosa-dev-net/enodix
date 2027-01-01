@@ -185,15 +185,24 @@ function waitingNotice(hosts, initiallyReady, otherProfile = false) {
   window.__TAURI_INTERNALS__ = {
     invoke(command, args) {
       if (command === "logins_waiting") {
-        const waiting = (ready ? hosts : hosts.slice(0, 1)).map((host) => ({
-          host,
-          profile: "jobs-login",
-        }));
+        const waiting = (approved ? [] : ready ? hosts : hosts.slice(0, 1)).map(
+          (host) => ({
+            host,
+            profile: "jobs-login",
+          }),
+        );
         if (otherProfile)
           waiting.push({ host: "other/r1.yaml", profile: "another-profile" });
         if (!ready) {
           ready = true;
           show();
+        }
+        if (approved) {
+          // A refresh eventually removes the old group, without removing
+          // an unrelated profile that still legitimately waits.
+          document.body.innerHTML = otherProfile
+            ? `<aside data-logins-waiting><p class="title">1 stored login waits for your yes</p><button data-logins-waiting-action="review" aria-expanded="false">Review</button></aside>`
+            : "";
         }
         return waiting;
       }

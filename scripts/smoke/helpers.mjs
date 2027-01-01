@@ -1357,6 +1357,18 @@ export async function sendWaitingProfile(evaluate, profile, hosts) {
     }
     return true;
   });
+  // It must catch up with the new state, rather than hiding a stuck notice.
+  // Other profiles may still be waiting (or their notice was dismissed).
+  await until(`the notice refreshed after sending ${profile}`, async () => {
+    const waiting = await invokeShell(evaluate, "logins_waiting");
+    return evaluate(`(() => {
+      const card = document.querySelector(${json(card)});
+      if (!card) return true;
+      const review = document.querySelector(${json(review)});
+      return !!review && review.getAttribute("aria-expanded") === "false" &&
+        parseInt(card.querySelector(".title")?.textContent ?? "", 10) === ${waiting.length};
+    })()`);
+  });
 }
 
 /** Clicks `selector` with the mouse if it is on the page. */
