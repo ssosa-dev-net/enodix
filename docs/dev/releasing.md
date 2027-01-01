@@ -611,20 +611,16 @@ on 31 December 2026
 Its default-locale manifest includes the product's public privacy URL,
 `https://github.com/ssosa-dev-net/enodix/blob/main/docs/trust.md`.
 
-The winget job still has its pre-acceptance check: it looks for
-`manifests/s/ssosa-dev-net/enodix/` in `microsoft/winget-pkgs`. If it finds
-nothing it ends green with a notice (and the same text in the run's
-summary), without Komac. It takes that 404 as "not there yet" only after
-the same path rule finds
-`manifests/m/Microsoft/WindowsTerminal/`: if the rule or the repository
-changed, or GitHub refuses that check (a 403 or a rate limit), the job
-fails instead of staying green for ever. Any other answer from GitHub fails
-it too, and so does no answer: each request waits at most 30 seconds and is
-tried three times in all, with a short pause between tries. With the first
-manifest merged, future versions can use the Komac update path. Removing the
-now-unneeded green-on-missing-package branch is tracked in
-[#364](https://github.com/ssosa-dev-net/enodix/issues/364); it has not been
-removed yet.
+The winget job now requires the existing package at
+`manifests/s/ssosa-dev-net/enodix/` in `microsoft/winget-pkgs` before
+running Komac. A 200 allows the update to proceed; a 404 fails the job
+and names the package and path to check. Other HTTP responses and network
+errors also fail the job with their own diagnostics, so a missing package,
+refused request or connection failure cannot silently skip distribution.
+Each request has a 30-second timeout and up to two retries. The pre-acceptance
+skip has been removed ([#364](https://github.com/ssosa-dev-net/enodix/issues/364)).
+`npm run test:release-gate` also runs the preflight against simulated HTTP
+and network failures, without publishing anything.
 
 Merging a pull request and publishing it to the WinGet source are separate
 steps. After each merge, look for the publication confirmation on the pull
